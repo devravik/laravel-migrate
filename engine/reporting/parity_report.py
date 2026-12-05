@@ -187,7 +187,7 @@ def build_parity_report(
     }
 
     md_lines = [
-        "# Laravel Migrate — Parity & Readiness Report",
+        "# Laravel Migrate - Parity & Readiness Report",
         "",
         f"- **Workspace**: `{ws}`",
         f"- **Active Target**: `{state.get('active_target') or 'unspecified'}`",

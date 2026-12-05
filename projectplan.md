@@ -397,11 +397,11 @@ Output: A separately deployable target application with a traceable migration re
 
 One thing we must not promise is mathematically perfect equivalence for every possible execution. That cannot be established by a finite set of tests. What we can engineer is rigorous, evidence-backed parity across discovered features, captured behaviour, representative workflows, security boundaries and database state transitions.
 
-**I would freeze this architecture before writing the plugin.** The first implementation should be the local project orchestrator and behaviour capture/verification engine—not the Go or Rust generator.
+**I would freeze this architecture before writing the plugin.** The first implementation should be the local project orchestrator and behaviour capture/verification engine-not the Go or Rust generator.
 
 
 
-# **Revised architecture: Laravel Migrate — framework-native, agent-guided migration**
+# **Revised architecture: Laravel Migrate - framework-native, agent-guided migration**
 
 The architecture should use **Laravel Go and Laravel Rust's own agent instructions, built-in skills, framework documentation and project conventions as the authority for target implementation**.
 
@@ -439,27 +439,27 @@ When the migration starts, Claude should inspect the target environment and disc
 
 **Framework intelligence bootstrap**
 
-**Step 1 — Detect target**
+**Step 1 - Detect target**
 
 Laravel Go or Laravel Rust; existing project or new project.
 
-**Step 2 — Initialize or inspect target**
+**Step 2 - Initialize or inspect target**
 
 Use the official Laravel CLI and preserve existing project files.
 
-**Step 3 — Read AGENTS.md**
+**Step 3 - Read AGENTS.md**
 
 Load the target's own agent instructions and project conventions.
 
-**Step 4 — Discover built-in skills**
+**Step 4 - Discover built-in skills**
 
 Load relevant skills from the target project's `.agents/skills/` directory.
 
-**Step 5 — Read exact version documentation**
+**Step 5 - Read exact version documentation**
 
 Use the documentation locations and APIs specified by the framework's own skills.
 
-**Step 6 — Build target capability profile**
+**Step 6 - Build target capability profile**
 
 Record verified APIs, supported features, limitations, coding rules, commands and testing conventions.
 
@@ -725,7 +725,7 @@ This is how we should interpret SOLID: **apply its principles to improve the cod
 
 The migration planner should now have two independent stages.
 
-**Stage A — Source understanding**
+**Stage A - Source understanding**
 
 Understand what the PHP application does, including:
 
@@ -737,7 +737,7 @@ Understand what the PHP application does, including:
 - Existing frontend.
 - Tests and operational behaviour.
 
-**Stage B — Target-native design**
+**Stage B - Target-native design**
 
 For each source feature, Claude must consult the target framework's own skills and documentation and design an idiomatic implementation.
 
@@ -986,22 +986,22 @@ Useful official references:
 
 I would change the development order to this:
 
-1. **M1 — Claude Code plugin foundation**
+1. **M1 - Claude Code plugin foundation**
 
    Build the plugin, commands, orchestrator, persistent state, source detection and target project detection.
-2. **M2 — Framework intelligence**
+2. **M2 - Framework intelligence**
 
    Build automatic discovery of `AGENTS.md`, `.agents/skills/`, framework versions, exact documentation and target conventions. Test this against both official frameworks.
-3. **M3 — Behaviour capture and verification**
+3. **M3 - Behaviour capture and verification**
 
    Build action contracts, database snapshots, deterministic replay, response comparison and workflow verification.
-4. **M4 — Go migration adapter**
+4. **M4 - Go migration adapter**
 
    Build native Go planning and implementation using Laravel Go's instructions, skills and documentation.
-5. **M5 — Rust migration adapter**
+5. **M5 - Rust migration adapter**
 
    Build native Rust planning and implementation using Laravel Rust's instructions, skills and documentation.
-6. **M6 — Architecture and production readiness**
+6. **M6 - Architecture and production readiness**
 
    Add automated code review, security checks, performance tests, deployment generation and cutover procedures.
 

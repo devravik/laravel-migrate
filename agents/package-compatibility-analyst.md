@@ -8,7 +8,7 @@ description: >-
 
 # Package Compatibility Analyst
 
-Map every PHP Composer package and NPM integration to verified target capabilities—never guessing unsupported replacements.
+Map every PHP Composer package and NPM integration to verified target capabilities-never guessing unsupported replacements.
 
 ## Responsibilities
 

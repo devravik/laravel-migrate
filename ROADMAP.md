@@ -1,4 +1,4 @@
-# Laravel Migrate — Implementation Roadmap
+# Laravel Migrate - Implementation Roadmap
 
 This roadmap tracks pending improvements and hardening items after the initial M1–M6 foundation, ordered by priority so each item can be implemented, tested, and committed cleanly one by one.
 
@@ -17,7 +17,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
 ## Pending Improvements (Next Up)
 
 ### 1. Real-World Validation Against Live `laravel new --go` & `laravel new --rust` Apps
-- **Status**: `[x]` Completed — validated against real `laravel new --go` (`go.laravel.com v0.2.0`) and `laravel new --rust` (`laravel-rust 0.2`) outputs (`Laravel CLI 0.4.0`), fixed `go.laravel.com` detection, clean command extraction, `upgrading` skill mapping, and `os.walk` pruning in `check_php_independence`.
+- **Status**: `[x]` Completed - validated against real `laravel new --go` (`go.laravel.com v0.2.0`) and `laravel new --rust` (`laravel-rust 0.2`) outputs (`Laravel CLI 0.4.0`), fixed `go.laravel.com` detection, clean command extraction, `upgrading` skill mapping, and `os.walk` pruning in `check_php_independence`.
 - **Priority**: High
 - **Target Files**:
   - `engine/project-discovery/discover.py`
@@ -33,7 +33,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - `framework-intelligence/discover.py` extracts exact versions, skills, and commands cleanly.
 
 ### 2. PostgreSQL & MySQL Schema + Row-Delta Parity Support
-- **Status**: `[x]` Completed — added `parse_sql_ddl_schema` (PostgreSQL `pg_dump` & MySQL `mysqldump`), `snapshot_postgres`, `snapshot_mysql`, `parse-ddl` CLI, and `--output` support on `compare-schemas` / `compare-deltas`.
+- **Status**: `[x]` Completed - added `parse_sql_ddl_schema` (PostgreSQL `pg_dump` & MySQL `mysqldump`), `snapshot_postgres`, `snapshot_mysql`, `parse-ddl` CLI, and `--output` support on `compare-schemas` / `compare-deltas`.
 - **Priority**: High
 - **Target Files**:
   - `engine/database-comparator/compare_database.py`
@@ -48,7 +48,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Normalized schema comparison and delta diffing work for SQLite, PostgreSQL DDL/exports, and MySQL DDL/exports with unit tests covering all three.
 
 ### 3. Deeper Laravel PHP Introspection (`php artisan` Integration)
-- **Status**: `[x]` Completed — added grouped/prefixed/middleware route parsing, `Route::resource` / `apiResource` expansion, FormRequest rules, Policy abilities, Eloquent model details, and optional read-only `--run-artisan` (`php artisan route:list --json`) with clean static fallback.
+- **Status**: `[x]` Completed - added grouped/prefixed/middleware route parsing, `Route::resource` / `apiResource` expansion, FormRequest rules, Policy abilities, Eloquent model details, and optional read-only `--run-artisan` (`php artisan route:list --json`) with clean static fallback.
 - **Priority**: High
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
@@ -61,7 +61,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Grouped and resource routes, middleware, and model/table metadata are accurately inventoried both statically and via `artisan`.
 
 ### 4. Multi-Step Authenticated Flows, Side Effects & CLI Parity
-- **Status**: `[x]` Completed — added shared `HttpSessionClient` with `CookieJar` + template variable extraction (`json:`/`header:`/`cookie:`), `workflow` contracts, `X-Dispatched-Jobs`/`_meta` side-effect parity checks, and `cli` capture & replay parity.
+- **Status**: `[x]` Completed - added shared `HttpSessionClient` with `CookieJar` + template variable extraction (`json:`/`header:`/`cookie:`), `workflow` contracts, `X-Dispatched-Jobs`/`_meta` side-effect parity checks, and `cli` capture & replay parity.
 - **Priority**: High
 - **Target Files**:
   - `engine/contract-store/contracts.py`
@@ -75,7 +75,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - End-to-end test verifies multi-step authenticated flow (`login -> protected endpoint -> logout`) and CLI parity against mock/local servers.
 
 ### 5. CLI Consistency & Seamless `/laravel-migrate:verify` Aggregation
-- **Status**: `[x]` Completed — added `--output` flags to `adapter.py run-gates` and `generator.py verify`, added `compare-all` in `compare_database.py`, added `--update-state` reconciliation in `parity_report.py`, and updated `skills/verify/SKILL.md`.
+- **Status**: `[x]` Completed - added `--output` flags to `adapter.py run-gates` and `generator.py verify`, added `compare-all` in `compare_database.py`, added `--update-state` reconciliation in `parity_report.py`, and updated `skills/verify/SKILL.md`.
 - **Priority**: Medium
 - **Target Files**:
   - `engine/target-adapters/adapter.py`
@@ -89,7 +89,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Running `/laravel-migrate:verify` commands produces all JSON inputs cleanly and updates `parity-report.{json,md}` and `state.json`.
 
 ### 6. Standalone `skills.sh` (`npx skills add`) Portability
-- **Status**: `[x]` Completed — added `scripts/resolve-engine.sh`, standalone `LARAVEL_MIGRATE_ROOT` fallback instructions in all 4 `SKILL.md` files, and `skills.sh` documentation in `README.md`.
+- **Status**: `[x]` Completed - added `scripts/resolve-engine.sh`, standalone `LARAVEL_MIGRATE_ROOT` fallback instructions in all 4 `SKILL.md` files, and `skills.sh` documentation in `README.md`.
 - **Priority**: Medium
 - **Target Files**:
   - `skills/{audit,plan,migrate,verify}/SKILL.md`
@@ -101,7 +101,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Skills provide deterministic fallback instructions when invoked outside a full plugin directory.
 
 ### 7. GitHub Actions CI & Remote Release
-- **Status**: `[x]` Completed — added `.github/workflows/ci.yml` (`bash -n` + `unittest`), pushed `main` to `origin`, and verified `npx skills add devravik/laravel-migration --list`.
+- **Status**: `[x]` Completed - added `.github/workflows/ci.yml` (`bash -n` + `unittest`), pushed `main` to `origin`, and verified `npx skills add devravik/laravel-migration --list`.
 - **Priority**: Medium
 - **Target Files**:
   - `.github/workflows/ci.yml`
@@ -113,7 +113,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - CI passes on `main`, and `skills.sh` / `npx skills add` resolves all skills cleanly.
 
 ### 8. Static Security & Pragmatic SOLID Target Scanner + Hermes Plugin Wrapper
-- **Status**: `[x]` Completed — added `engine/target-adapters/security_scan.py` (wired into `skills/verify/SKILL.md`), Hermes native plugin wrapper (`hermes/plugin.yaml`, `hermes/__init__.py`, `scripts/install-agents.sh`), and unit tests.
+- **Status**: `[x]` Completed - added `engine/target-adapters/security_scan.py` (wired into `skills/verify/SKILL.md`), Hermes native plugin wrapper (`hermes/plugin.yaml`, `hermes/__init__.py`, `scripts/install-agents.sh`), and unit tests.
 - **Priority**: Low
 - **Target Files**:
   - `engine/target-adapters/security_scan.py` (new)
@@ -126,10 +126,10 @@ This roadmap tracks pending improvements and hardening items after the initial M
 
 ---
 
-## Phase 2 — Complete Subsystem Coverage
+## Phase 2 - Complete Subsystem Coverage
 
 ### 9. Deep Laravel PHP Subsystem Audit (`audit_laravel.py`)
-- **Status**: `[x]` Completed — added deterministic audit extraction for console command signatures, schedules, mails, notification channels, Blade views, inbound/outbound webhooks, Gates/roles/inline route auth middleware, observers, event-listener bindings, job queues, broadcast channels, and storage disks.
+- **Status**: `[x]` Completed - added deterministic audit extraction for console command signatures, schedules, mails, notification channels, Blade views, inbound/outbound webhooks, Gates/roles/inline route auth middleware, observers, event-listener bindings, job queues, broadcast channels, and storage disks.
 - **Priority**: High
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
@@ -145,7 +145,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - All subsystem details are deterministically emitted into `inventory.json` and summarized in `audit-report.md` without modifying source PHP files.
 
 ### 10. Subsystem-Aware Migration Planner & Expanded Package Registry (`planner.py`)
-- **Status**: `[x]` Completed — expanded `KNOWN_PACKAGE_CAPABILITIES`, included all subsystem files in planning, and added explicit dependency-ordered feature plans for `roles_permissions`, `console`, `scheduler`, `notifications_mail`, `webhooks`, `broadcasting`, and `storage`.
+- **Status**: `[x]` Completed - expanded `KNOWN_PACKAGE_CAPABILITIES`, included all subsystem files in planning, and added explicit dependency-ordered feature plans for `roles_permissions`, `console`, `scheduler`, `notifications_mail`, `webhooks`, `broadcasting`, and `storage`.
 - **Priority**: High
 - **Target Files**:
   - `engine/migration-planner/planner.py`
@@ -158,7 +158,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - `plan.json` and `migration-plan.md` include all discovered non-HTTP subsystems with target skill mappings and layout hints.
 
 ### 11. Subsystem Contracts & Side-Effect Parity (`capture.py` & `runner.py`)
-- **Status**: `[x]` Completed — added auto-synthesized `cli` contracts in `from-audit`, mail/notification/webhook side-effect assertions, and HMAC-SHA256 webhook request signing via `secret_env`.
+- **Status**: `[x]` Completed - added auto-synthesized `cli` contracts in `from-audit`, mail/notification/webhook side-effect assertions, and HMAC-SHA256 webhook request signing via `secret_env`.
 - **Priority**: High
 - **Target Files**:
   - `engine/behaviour-capture/capture.py`
@@ -172,7 +172,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - End-to-end tests verify auto-synthesized CLI contracts, mail/notification/webhook side-effect assertions, and HMAC-SHA256 signed webhook capture/replay.
 
 ### 12. Schedule-Aware Deployment & Subsystem Security Checks (`generator.py` & `security_scan.py`)
-- **Status**: `[x]` Completed — enriched `generator.py` with `--audit-inventory` (`cron` schedule comments, custom `--queue=` worker flags, S3/broadcast env keys), added constant-time webhook signature verification checks in `security_scan.py`, and updated `skills/migrate/SKILL.md`.
+- **Status**: `[x]` Completed - enriched `generator.py` with `--audit-inventory` (`cron` schedule comments, custom `--queue=` worker flags, S3/broadcast env keys), added constant-time webhook signature verification checks in `security_scan.py`, and updated `skills/migrate/SKILL.md`.
 - **Priority**: Medium
 - **Target Files**:
   - `engine/deployment-generator/generator.py`
@@ -189,7 +189,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - All unit/integration tests and CI pass with complete subsystem coverage.
 
 ### 13. Historical Migration Timeline Replication & Dual-DB Verification
-- **Status**: `[x]` Completed — added chronological PHP migration operation parser (`migration_history` & `effective_schema`) in `audit_laravel.py`, priority-1 `database_migrations` feature planning in `planner.py`, `verify_migration_history` / `compare-migrations` in `compare_database.py`, and updated `references/database-equivalence.md`, `agents/database-analyst.md`, and `skills/{plan,migrate,verify}/SKILL.md`.
+- **Status**: `[x]` Completed - added chronological PHP migration operation parser (`migration_history` & `effective_schema`) in `audit_laravel.py`, priority-1 `database_migrations` feature planning in `planner.py`, `verify_migration_history` / `compare-migrations` in `compare_database.py`, and updated `references/database-equivalence.md`, `agents/database-analyst.md`, and `skills/{plan,migrate,verify}/SKILL.md`.
 - **Priority**: High
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
@@ -206,7 +206,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Chronological multi-migration timelines (create -> alter -> drop -> rename) produce accurate `effective_schema`, priority-1 plans, and `compare-migrations` passes/fails as expected.
 
 ### 14. Third-Party Package Advisor, Live Version Check & Informed Approval / Scope-Change Gates
-- **Status**: `[x]` Completed — added `engine/source-analysis/package_advisor.py` (Go/Rust alternatives, `proxy.golang.org` & `crates.io` latest version lookup, and custom-implementation/sidecar recommendations), integrated into `audit_laravel.py` & `planner.py`, and enforced `approve-plan`, `propose-scope-change`, and `check-plan-gate` in `state_manager.py` and `hooks/scripts/safety-guard.py`.
+- **Status**: `[x]` Completed - added `engine/source-analysis/package_advisor.py` (Go/Rust alternatives, `proxy.golang.org` & `crates.io` latest version lookup, and custom-implementation/sidecar recommendations), integrated into `audit_laravel.py` & `planner.py`, and enforced `approve-plan`, `propose-scope-change`, and `check-plan-gate` in `state_manager.py` and `hooks/scripts/safety-guard.py`.
 - **Priority**: High
 - **Target Files**:
   - `engine/source-analysis/package_advisor.py`
@@ -223,10 +223,10 @@ This roadmap tracks pending improvements and hardening items after the initial M
 
 ---
 
-## Phase 3 — Production Cutover, Cryptographic Parity & Deep Edge-Case Hardening
+## Phase 3 - Production Cutover, Cryptographic Parity & Deep Edge-Case Hardening
 
 ### 15. Production Data-Format & Cryptographic Compatibility Audit
-- **Status**: `[x]` Completed — added `inspect_data_compatibility` & `$table->morphs` parsing in `audit_laravel.py`, `data_compatibility` safeguards & feature planning in `planner.py`, rules in `references/database-equivalence.md` & `skills/plan/SKILL.md`, and unit tests.
+- **Status**: `[x]` Completed - added `inspect_data_compatibility` & `$table->morphs` parsing in `audit_laravel.py`, `data_compatibility` safeguards & feature planning in `planner.py`, rules in `references/database-equivalence.md` & `skills/plan/SKILL.md`, and unit tests.
 - **Priority**: Critical
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
@@ -242,7 +242,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Sample PHP app with polymorphic models, `encrypted` casts, `SoftDeletes`, and signed URLs produces accurate `data_compatibility` findings in `audit` and mandatory compatibility tasks in `plan.json`.
 
 ### 16. Deeper Config, Frontend Stack (Inertia / Livewire / Vite) & Query Audit
-- **Status**: `[x]` Completed — added `inspect_config_frontend_and_queries`, balanced `Schedule::call` closure parsing, `livewire/livewire` + `tightenco/ziggy` package entries, planner Livewire/Inertia/rate-limiter/raw-SQL propagation, and unit tests.
+- **Status**: `[x]` Completed - added `inspect_config_frontend_and_queries`, balanced `Schedule::call` closure parsing, `livewire/livewire` + `tightenco/ziggy` package entries, planner Livewire/Inertia/rate-limiter/raw-SQL propagation, and unit tests.
 - **Priority**: High
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
@@ -257,7 +257,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Deep audit accurately extracts config policies, frontend stack classification (Inertia/Livewire/Blade/Vite), seeders, rate limiters, and raw SQL/trigger/view hazards without modifying source PHP files.
 
 ### 17. Strict Laravel JSON Serialization, Pagination & Header Parity (`runner.py`)
-- **Status**: `[x]` Completed — added `parse_set_cookie_attributes` & `set_cookies` extraction in `contracts.py`, header/cookie/pagination/422-envelope capture in `capture.py`, nil-slice/`decimal`-precision/`422`/pagination/header/cookie assertions in `runner.py`, and unit tests.
+- **Status**: `[x]` Completed - added `parse_set_cookie_attributes` & `set_cookies` extraction in `contracts.py`, header/cookie/pagination/422-envelope capture in `capture.py`, nil-slice/`decimal`-precision/`422`/pagination/header/cookie assertions in `runner.py`, and unit tests.
 - **Priority**: High
 - **Target Files**:
   - `engine/contract-store/contracts.py`
@@ -271,7 +271,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Unit tests prove `runner.py` catches Go-style `null` vs `[]` slices, decimal formatting loss, missing `422` validation keys, and header mismatches while passing exact Laravel-equivalent JSON/headers.
 
 ### 18. Applied `migrations` Table Reconciliation & Reference Seeder Parity
-- **Status**: `[x]` Completed — added `extract_applied_migrations`, `compare_applied_migrations`, and `compare-applied-migrations` CLI in `compare_database.py`, `reference_seeders` planning in `planner.py`, and unit tests.
+- **Status**: `[x]` Completed - added `extract_applied_migrations`, `compare_applied_migrations`, and `compare-applied-migrations` CLI in `compare_database.py`, `reference_seeders` planning in `planner.py`, and unit tests.
 - **Priority**: High
 - **Target Files**:
   - `engine/database-comparator/compare_database.py`
@@ -285,7 +285,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - `compare-database.py` detects mismatched or unrecorded applied `migrations` rows on SQLite/Postgres/MySQL fixtures and confirms clean reconciliation when matched.
 
 ### 19. Pre-Cutover Drain Checklist & Observability Readiness (`generator.py` & `parity_report.py`)
-- **Status**: `[x]` Completed — added `cutover-checklist.md` generation & observability verification in `generator.py`, optional cutover/security check aggregation in `parity_report.py`, updated `skills/verify/SKILL.md`, and unit tests.
+- **Status**: `[x]` Completed - added `cutover-checklist.md` generation & observability verification in `generator.py`, optional cutover/security check aggregation in `parity_report.py`, updated `skills/verify/SKILL.md`, and unit tests.
 - **Priority**: Medium-High
 - **Target Files**:
   - `engine/deployment-generator/generator.py`
@@ -300,10 +300,10 @@ This roadmap tracks pending improvements and hardening items after the initial M
 
 ---
 
-## Phase 4 — Enterprise Scale, API Fidelity, Media, Shadow Traffic & Test Parity
+## Phase 4 - Enterprise Scale, API Fidelity, Media, Shadow Traffic & Test Parity
 
 ### 20. Eloquent API Resources, Serialization Modifiers & UUID/ULID Key Audit
-- **Status**: `[x]` Completed — added `inspect_api_resources` and `$hidden`/`$visible`/`$appends`/`$with`/`key_strategy` extraction in `audit_laravel.py`, `api_serialization_contracts` in `planner.py`, and unit tests.
+- **Status**: `[x]` Completed - added `inspect_api_resources` and `$hidden`/`$visible`/`$appends`/`$with`/`key_strategy` extraction in `audit_laravel.py`, `api_serialization_contracts` in `planner.py`, and unit tests.
 - **Priority**: High
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
@@ -317,7 +317,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Audit reports Resource wire fields, `$hidden`/`$appends` serialization rules, and UUID/ULID key strategies accurately without modifying source PHP files.
 
 ### 21. Multi-Tenancy, Multi-DB Connections & Read/Write Splitting Audit
-- **Status**: `[x]` Completed — added `inspect_tenancy_and_connections` in `audit_laravel.py`, `multi_tenancy` planning in `planner.py`, `tenant_scope_missing` advisory scan in `security_scan.py`, and unit tests.
+- **Status**: `[x]` Completed - added `inspect_tenancy_and_connections` in `audit_laravel.py`, `multi_tenancy` planning in `planner.py`, `tenant_scope_missing` advisory scan in `security_scan.py`, and unit tests.
 - **Priority**: High
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
@@ -332,7 +332,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Multi-DB connections, read/write splits, and multi-tenancy traits/scopes are extracted cleanly into `inventory.json` and `plan.json`.
 
 ### 22. Multipart Uploads, Binary/CSV/PDF Downloads & Broadcast Auth Contracts
-- **Status**: `[x]` Completed — added RFC 7578 `multipart/form-data` encoding and SHA-256/byte-length tracking in `contracts.py`, download/CSV/`/broadcasting/auth` contract capture in `capture.py`, download/`Content-Disposition`/CSV-header verification in `runner.py`, and unit tests.
+- **Status**: `[x]` Completed - added RFC 7578 `multipart/form-data` encoding and SHA-256/byte-length tracking in `contracts.py`, download/CSV/`/broadcasting/auth` contract capture in `capture.py`, download/`Content-Disposition`/CSV-header verification in `runner.py`, and unit tests.
 - **Priority**: Medium-High
 - **Target Files**:
   - `engine/contract-store/contracts.py`
@@ -346,7 +346,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Unit tests capture and replay multipart file uploads, binary/CSV downloads with `Content-Disposition` checks, and `/broadcasting/auth` contracts end-to-end.
 
 ### 23. PHPUnit / Pest Test-Case Inventory & 1:1 Coverage Mapping
-- **Status**: `[x]` Completed — added `inspect_test_cases` (PHPUnit `test_*`/`@test`/`#[Test]` + Pest `it`/`test`) in `audit_laravel.py`, per-feature `source_test_cases` mapping in `planner.py`, `_compute_test_translation_coverage` in `parity_report.py`, and unit tests.
+- **Status**: `[x]` Completed - added `inspect_test_cases` (PHPUnit `test_*`/`@test`/`#[Test]` + Pest `it`/`test`) in `audit_laravel.py`, per-feature `source_test_cases` mapping in `planner.py`, `_compute_test_translation_coverage` in `parity_report.py`, and unit tests.
 - **Priority**: Medium-High
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
@@ -360,7 +360,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - `audit` outputs structured `test_cases` metadata and `parity_report.py` reports test translation coverage without breaking existing summary schemas.
 
 ### 24. Shadow Read-Only Replay, Reverse-Rollback Check & Target CI/License Gate
-- **Status**: `[x]` Completed — added read-only `shadow_replay` + `--shadow-source-url` CLI in `runner.py`, `crates.io` `license`/`yanked` metadata extraction in `package_advisor.py`, native Go/Rust `deployment/ci/ci.yml` generation in `generator.py`, and unit tests.
+- **Status**: `[x]` Completed - added read-only `shadow_replay` + `--shadow-source-url` CLI in `runner.py`, `crates.io` `license`/`yanked` metadata extraction in `package_advisor.py`, native Go/Rust `deployment/ci/ci.yml` generation in `generator.py`, and unit tests.
 - **Priority**: Medium
 - **Target Files**:
   - `engine/differential-runner/runner.py`

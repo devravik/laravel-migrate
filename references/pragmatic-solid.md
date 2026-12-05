@@ -9,7 +9,7 @@ Apply SOLID principles to improve maintainability and testability **without figh
 | **Single Responsibility** | Keep HTTP handlers lean; move multi-step business logic (e.g. payment orchestration, order creation) into cohesive service/operation functions or jobs. |
 | **Open/Closed** | Extend behaviour via focused domain components, listeners, or strategies rather than patching unrelated handlers. |
 | **Liskov Substitution** | Any alternate implementation of a gateway or contract interface must preserve identical error, transaction, and behavioural semantics. |
-| **Interface Segregation** | Define small, focused interfaces/traits only where multiple implementations or real test seams exist—never create 1-to-1 repository interfaces for every model. |
+| **Interface Segregation** | Define small, focused interfaces/traits only where multiple implementations or real test seams exist-never create 1-to-1 repository interfaces for every model. |
 | **Dependency Inversion** | Decouple core business rules from external HTTP/payment/storage providers where helpful, while letting models and queries use native framework idioms directly. |
 
 ## Architecture Review Checklist

@@ -14,7 +14,7 @@ Validate that the migrated target application compiles cleanly, passes native ch
 
 - Confirm `.laravel-migrate/state.json` identifies the PHP source and Go/Rust target.
 - If `<plugin-root>/engine` is not adjacent to this skill (e.g. `npx skills add`), resolve `LARAVEL_MIGRATE_ROOT` via `$LARAVEL_MIGRATE_ROOT` or `~/.local/share/laravel-migrate`.
-- **Database safety**: Execute verification only against isolated test databases or cloned baselines—never against production.
+- **Database safety**: Execute verification only against isolated test databases or cloned baselines-never against production.
 - **Honest status reporting**: Classify every feature and gate strictly as `verified`, `partially_verified`, `unverified`, `blocked`, or `failed`. Never skip a failed check silently.
 
 ## Verification Gates

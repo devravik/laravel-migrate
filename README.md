@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="assets/banner.webp" alt="Laravel Migrate — PHP to Rust and Go" width="680" />
+<img src="assets/banner.webp" alt="Laravel Migrate - PHP to Rust and Go" width="680" />
 
 # Laravel Migrate
 
-**Deterministic, agent-driven migration toolkit for porting production Laravel PHP applications to native Laravel Go or Laravel Rust — with zero production data loss.**
+**Deterministic, agent-driven migration toolkit for porting production Laravel PHP applications to native Laravel Go or Laravel Rust - with zero production data loss.**
 
 [![CI](https://github.com/devravik/laravel-migration/actions/workflows/ci.yml/badge.svg)](https://github.com/devravik/laravel-migration/actions/workflows/ci.yml)
 [![skills.sh](https://img.shields.io/badge/skills.sh-npx%20skills%20add-black?logo=npm)](https://skills.sh/)
@@ -19,7 +19,7 @@
 
 ## Why Not Naive AI Rewrites?
 
-Asking an AI coding assistant to *"rewrite my Laravel app in Go or Rust"* looks fast for the first hour—and breaks silently in production:
+Asking an AI coding assistant to *"rewrite my Laravel app in Go or Rust"* looks fast for the first hour-and breaks silently in production:
 
 | Risk | Naive AI Translation | With **Laravel Migrate** |
 | :--- | :--- | :--- |
@@ -89,7 +89,7 @@ flowchart LR
 
 | Stage | Skill | What Happens | Saved Artifacts (`.laravel-migrate/`) |
 | :--- | :--- | :--- | :--- |
-| **Audit** | `audit` | Inventories routes, FormRequests, models, chronological migrations, subsystems, third-party packages + live Go/Rust versions, frontend stack (Inertia/Livewire/Blade/Vite), and data/crypto hazards—without touching PHP files. | `state.json`, `source-fingerprint.json`, `audit/{inventory,packages,package-recommendations,database}.json`, `audit/audit-report.md` |
+| **Audit** | `audit` | Inventories routes, FormRequests, models, chronological migrations, subsystems, third-party packages + live Go/Rust versions, frontend stack (Inertia/Livewire/Blade/Vite), and data/crypto hazards-without touching PHP files. | `state.json`, `source-fingerprint.json`, `audit/{inventory,packages,package-recommendations,database}.json`, `audit/audit-report.md` |
 | **Plan** | `plan` | Verifies or initializes sibling `*-go` / `*-rust` app, reads its live `AGENTS.md` + `.agents/skills/`, builds a dependency-ordered backlog starting with historical `database_migrations`, and requires explicit developer sign-off (`approve-plan`). | `framework-intelligence/{go,rust}/`, `contracts/`, `plans/{go,rust}/{plan.json,migration-plan.md}` |
 | **Migrate** | `migrate` | Implements vertical slices following target framework skills and Pragmatic SOLID. Lifecycle hooks halt target edits if any unapproved package, feature, or schema deviation is needed (`propose-scope-change`). | Native target code + tests, updated `state.json` checkpoints |
 | **Verify** | `verify` | Runs native build/fmt/lint/tests, static security scan (raw SQL, hardcoded secrets, non-constant-time webhook HMACs), PHP-independence check, differential HTTP/CLI contract replay, schema + row-delta + applied `migrations` table checks, and generates deployment + `cutover-checklist.md`. | `verification/{native-gates,security-scan,differential-results,database-parity,migration-history,applied-migrations,deployment-check}.json`, `reports/parity-report.{json,md}` |
@@ -98,7 +98,7 @@ flowchart LR
 
 ## Production-Hardened Coverage
 
-Everything needed for real production Laravel applications—not toy CRUD demos:
+Everything needed for real production Laravel applications-not toy CRUD demos:
 
 - **Deep PHP Subsystem Extraction**
   - Routes (including grouped/prefixed/middleware & `Route::resource` / `apiResource`, plus optional `--run-artisan`), FormRequest rules, Policies, Gates (`Gate::define`, `Gate::before`), Spatie RBAC (`HasRoles`), Artisan commands (`$signature`, `$description`), scheduled tasks & closures (`routes/console.php`, `Kernel.php`), Mailables, multi-channel Notifications, Blade views, Observers, Event-Listener bindings, queue details, Broadcast channels, and Flysystem/S3 disks.
@@ -120,11 +120,11 @@ Everything needed for real production Laravel applications—not toy CRUD demos:
 
 Enforced deterministically by [safety-guard.py](hooks/scripts/safety-guard.py) across Claude Code (`hooks/hooks.json`) and Antigravity (`hooks.json`):
 
-1. **Source PHP Directory is Strictly Read-Only** — Any edit/write inside the audited PHP app is blocked automatically.
-2. **Plan Sign-Off Lock** — Writes inside Go/Rust target directories are blocked until `approve-plan` succeeds (and blocked again if `plan.json` SHA-256 changes after approval).
-3. **Out-of-Plan Scope Lock** — Discovering an unapproved package, feature, or schema change pauses target writes until the developer is informed and confirms (`propose-scope-change --confirm`).
-4. **Production Database Protection** — Destructive DB commands (`migrate:fresh`, `migrate:reset`, `db:wipe`, `DROP DATABASE`, `TRUNCATE`) are blocked; parity checks run only on isolated database clones.
-5. **Honest Status Reporting** — Every gate reports strictly as `verified`, `partially_verified`, `unverified`, `blocked`, or `failed`—never silently skipped.
+1. **Source PHP Directory is Strictly Read-Only** - Any edit/write inside the audited PHP app is blocked automatically.
+2. **Plan Sign-Off Lock** - Writes inside Go/Rust target directories are blocked until `approve-plan` succeeds (and blocked again if `plan.json` SHA-256 changes after approval).
+3. **Out-of-Plan Scope Lock** - Discovering an unapproved package, feature, or schema change pauses target writes until the developer is informed and confirms (`propose-scope-change --confirm`).
+4. **Production Database Protection** - Destructive DB commands (`migrate:fresh`, `migrate:reset`, `db:wipe`, `DROP DATABASE`, `TRUNCATE`) are blocked; parity checks run only on isolated database clones.
+5. **Honest Status Reporting** - Every gate reports strictly as `verified`, `partially_verified`, `unverified`, `blocked`, or `failed`-never silently skipped.
 
 ---
 
@@ -202,4 +202,4 @@ agy plugin validate .
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT - see [LICENSE](LICENSE).

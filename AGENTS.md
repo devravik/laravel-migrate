@@ -1,4 +1,4 @@
-# Laravel Migrate — Universal Agent Instructions
+# Laravel Migrate - Universal Agent Instructions
 
 Laravel Migrate is a local, agentic migration toolkit for porting existing **Laravel PHP** applications to native **Laravel Go** or **Laravel Rust** with deterministic verification and zero production data loss.
 

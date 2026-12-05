@@ -1,4 +1,4 @@
-# Laravel Migrate — Gemini CLI Instructions
+# Laravel Migrate - Gemini CLI Instructions
 
 Follow the universal instructions in `AGENTS.md` as the primary specification.
 
