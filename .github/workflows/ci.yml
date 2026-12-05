@@ -74,3 +74,50 @@ jobs:
 
       - name: Run compiled Rust E2E verification
         run: python3 -m unittest tests.test_e2e_real_laravel_migration.TestRealCompiledE2EMigration.test_e2e_compiled_rust_binary_differential_replay -v
+
+  live-postgres-docker-and-php-interop:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: pdo_sqlite, sqlite3, openssl
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.25"
+
+      - name: Install PostgreSQL client tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Run live PHP cryptographic & serialization interop tests
+        run: python3 -m unittest tests.test_live_php_interop -v
+
+      - name: Run live PostgreSQL catalog/sequence parity & Docker runtime probe
+        env:
+          TEST_POSTGRES_DSN: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+          TEST_DOCKER_RUNTIME: "1"
+        run: python3 -m unittest tests.test_live_postgres_and_docker_runtime -v
