@@ -297,3 +297,78 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Verify cutover artifacts, secret/key parity placeholders, health endpoint coverage, and observability readiness inside `generator.py verify` and aggregate them cleanly in `parity_report.py`.
 - **Acceptance Criteria**:
   - Deployment generator emits a complete, app-specific `cutover-checklist.md` and `generator.py verify` + `parity_report.py` validate cutover and observability readiness cleanly.
+
+---
+
+## Phase 4 — Enterprise Scale, API Fidelity, Media, Shadow Traffic & Test Parity
+
+### 20. Eloquent API Resources, Serialization Modifiers & UUID/ULID Key Audit
+- **Status**: `[ ]` Pending
+- **Priority**: High
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+  - `engine/migration-planner/planner.py`
+  - `tests/test_discovery_and_audit.py`
+- **Scope**:
+  - Inventory `app/Http/Resources/**/*.php` (`JsonResource`, `ResourceCollection`, `toArray` keys, conditional `when()` / `whenLoaded()` hints).
+  - Extract `$hidden`, `$visible`, `$appends`, `$with`, `HasUuids`, `HasUlids`, `$incrementing`, and `$keyType` across `app/Models/**/*.php`.
+  - Flag hidden/leaked field hazards and API Resource response contracts in `plan.json` and `migration-plan.md`.
+- **Acceptance Criteria**:
+  - Audit reports Resource wire fields, `$hidden`/`$appends` serialization rules, and UUID/ULID key strategies accurately without modifying source PHP files.
+
+### 21. Multi-Tenancy, Multi-DB Connections & Read/Write Splitting Audit
+- **Status**: `[ ]` Pending
+- **Priority**: High
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+  - `engine/migration-planner/planner.py`
+  - `engine/target-adapters/security_scan.py`
+  - `tests/test_discovery_and_audit.py`
+- **Scope**:
+  - Parse `config/database.php` named connections (`mysql`, `pgsql`, read/write `sticky` hosts) and `DB::connection(...)` / model `$connection` overrides across `app/`.
+  - Detect multi-tenancy patterns (`tenancy/tenancy`, `spatie/laravel-multitenancy`, `tenant_id` global scopes, subdomain tenant middleware) and surface tenant-isolation verification tasks in `plan.json`.
+  - Flag un-scoped/suspicious tenant table access patterns cleanly when multi-tenancy is enabled.
+- **Acceptance Criteria**:
+  - Multi-DB connections, read/write splits, and multi-tenancy traits/scopes are extracted cleanly into `inventory.json` and `plan.json`.
+
+### 22. Multipart Uploads, Binary/CSV/PDF Downloads & Broadcast Auth Contracts
+- **Status**: `[ ]` Pending
+- **Priority**: Medium-High
+- **Target Files**:
+  - `engine/contract-store/contracts.py`
+  - `engine/behaviour-capture/capture.py`
+  - `engine/differential-runner/runner.py`
+  - `tests/test_m3_contracts_db_and_replay.py`
+- **Scope**:
+  - Add `multipart/form-data` upload support (`files` field spec) in `HttpSessionClient.execute`.
+  - Support binary/PDF/CSV download parity assertions (`Content-Disposition`, byte-length bounds, SHA-256 or CSV header row parity) and `/broadcasting/auth` channel handshake contracts.
+- **Acceptance Criteria**:
+  - Unit tests capture and replay multipart file uploads, binary/CSV downloads with `Content-Disposition` checks, and `/broadcasting/auth` contracts end-to-end.
+
+### 23. PHPUnit / Pest Test-Case Inventory & 1:1 Coverage Mapping
+- **Status**: `[ ]` Pending
+- **Priority**: Medium-High
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+  - `engine/migration-planner/planner.py`
+  - `engine/reporting/parity_report.py`
+  - `tests/test_discovery_and_audit.py`
+- **Scope**:
+  - Extract individual PHPUnit `public function test_*` / `@test` methods and Pest `it('...')` / `test('...')` test case names across `tests/Feature` and `tests/Unit`.
+  - Map discovered source test cases onto `plan.json` feature entries and report Go/Rust native test translation coverage in `parity-report.json` / `parity-report.md`.
+- **Acceptance Criteria**:
+  - `audit` outputs structured `test_cases` metadata and `parity_report.py` reports test translation coverage without breaking existing summary schemas.
+
+### 24. Shadow Read-Only Replay, Reverse-Rollback Check & Target CI/License Gate
+- **Status**: `[ ]` Pending
+- **Priority**: Medium
+- **Target Files**:
+  - `engine/differential-runner/runner.py`
+  - `engine/source-analysis/package_advisor.py`
+  - `engine/deployment-generator/generator.py`
+  - `tests/test_m4_m6_planner_adapters_and_deployment.py`
+- **Scope**:
+  - Add read-only `shadow-replay` mode in `runner.py` comparing a live PHP baseline URL directly against a target Go/Rust URL over `GET`/`HEAD` route/log samples (checking status, JSON parity, headers, and latency ratio).
+  - Add optional CI workflow generation (`deployment/ci/ci.yml` for Go `go test -race` / Rust `cargo clippy && cargo test`) and `crates.io` license/yanked metadata checks in `package_advisor.py`.
+- **Acceptance Criteria**:
+  - Shadow-replay diffs live PHP vs target responses directly, `crates.io` license/yanked fields propagate when online/mocked, and CI workflow generation + verification pass unit tests.
