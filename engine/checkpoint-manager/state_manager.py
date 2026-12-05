@@ -65,6 +65,15 @@ FINGERPRINT_PATTERNS = (
     "resources/**/*",
     "public/**/*",
     "tests/**/*.php",
+    "Modules/**/*.php",
+    "packages/**/*.php",
+    "src/**/*.php",
+    "domain/**/*.php",
+    "config/*.yaml",
+    "config/*.yml",
+    "config/*.json",
+    "Makefile",
+    "scripts/**/*",
 )
 
 
@@ -76,6 +85,18 @@ _TARGET_FINGERPRINT_PATTERNS: dict[str, tuple[str, ...]] = {
         ".env.example",
         "Dockerfile*",
         "docker-compose*.yml",
+        "docker-compose*.yaml",
+        "Makefile",
+        "scripts/**/*",
+        "deployment/**/*",
+        "config/**/*",
+        "**/*.sql",
+        "**/*.toml",
+        "**/*.yaml",
+        "**/*.yml",
+        "**/*.json",
+        "**/*.conf",
+        "certs/**/*",
     ),
     "rust": (
         "Cargo.toml",
@@ -84,8 +105,87 @@ _TARGET_FINGERPRINT_PATTERNS: dict[str, tuple[str, ...]] = {
         ".env.example",
         "Dockerfile*",
         "docker-compose*.yml",
+        "docker-compose*.yaml",
+        "Makefile",
+        "scripts/**/*",
+        "deployment/**/*",
+        "config/**/*",
+        "**/*.sql",
+        "**/*.toml",
+        "**/*.yaml",
+        "**/*.yml",
+        "**/*.json",
+        "**/*.conf",
+        "certs/**/*",
     ),
 }
+
+_SECRET_ENV_KEY_RE = re.compile(r"(?:SECRET|PASSWORD|PASS|TOKEN|KEY|CREDENTIAL|PRIVATE|AUTH|DSN)", re.IGNORECASE)
+
+
+def _compute_nonsecret_config_digest(root: Path) -> str:
+    """M67: Digest non-secret config entries & secret key names without storing secret values."""
+    entries: list[str] = []
+    for rel in (".env.example", "deployment/production.env.example", ".env"):
+        p = root / rel
+        if not p.is_file():
+            continue
+        for raw_line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            key = k.strip()
+            if _SECRET_ENV_KEY_RE.search(key):
+                entries.append(f"{rel}:{key}=<REDACTED>")
+            else:
+                entries.append(f"{rel}:{key}={v.strip()}")
+    return hashlib.sha256("\n".join(sorted(entries)).encode("utf-8")).hexdigest()
+
+
+def _resolve_fingerprint_patterns(
+    base: tuple[str, ...],
+    workspace: Path | None,
+    config_section: str,
+    extra_patterns: tuple[str, ...] | list[str] | None = None,
+) -> list[str]:
+    patterns = list(base)
+    if workspace is not None:
+        mig = workspace / ".laravel-migrate"
+        cfg_file = mig / "fingerprint-config.json"
+        if cfg_file.is_file():
+            try:
+                cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                for p in cfg.get(config_section) or []:
+                    if isinstance(p, str) and p.strip():
+                        patterns.append(p.strip())
+                for p in cfg.get("extra_patterns") or []:
+                    if isinstance(p, str) and p.strip():
+                        patterns.append(p.strip())
+            except (OSError, json.JSONDecodeError, TypeError):
+                pass
+        if config_section == "source_patterns":
+            inv_file = mig / "audit" / "inventory.json"
+            if inv_file.is_file():
+                try:
+                    inv = json.loads(inv_file.read_text(encoding="utf-8"))
+                    for d in inv.get("custom_source_dirs") or []:
+                        if isinstance(d, str) and d.strip():
+                            patterns.append(f"{d.strip().rstrip('/')}/**/*.php")
+                    for p in inv.get("extra_fingerprint_patterns") or []:
+                        if isinstance(p, str) and p.strip():
+                            patterns.append(p.strip())
+                except (OSError, json.JSONDecodeError, TypeError):
+                    pass
+    if extra_patterns:
+        for p in extra_patterns:
+            if isinstance(p, str) and p.strip():
+                patterns.append(p.strip())
+    deduped: list[str] = []
+    for p in patterns:
+        if p not in deduped:
+            deduped.append(p)
+    return deduped
 
 
 def _digest_file_map(files: dict[str, str]) -> str:
@@ -94,18 +194,30 @@ def _digest_file_map(files: dict[str, str]) -> str:
     ).hexdigest()
 
 
-def compute_target_fingerprint(target_dir: Path, kind: str) -> dict[str, Any]:
-    """M51: Compute deterministic SHA-256 fingerprint of target Go/Rust source & config files."""
+def compute_target_fingerprint(
+    target_dir: Path,
+    kind: str,
+    *,
+    workspace: Path | None = None,
+    extra_patterns: tuple[str, ...] | list[str] | None = None,
+) -> dict[str, Any]:
+    """M51/M67: Compute deterministic SHA-256 fingerprint of target Go/Rust source, config & deployment files."""
     if kind not in _TARGET_FINGERPRINT_PATTERNS:
         raise ValueError(f"Unsupported target kind: {kind}")
     files: dict[str, str] = {}
     root = target_dir.resolve()
-    for pattern in _TARGET_FINGERPRINT_PATTERNS[kind]:
+    patterns = _resolve_fingerprint_patterns(
+        _TARGET_FINGERPRINT_PATTERNS[kind],
+        workspace,
+        f"target_patterns_{kind}",
+        extra_patterns=extra_patterns,
+    )
+    for pattern in patterns:
         for file_path in sorted(root.glob(pattern)):
             if not file_path.is_file():
                 continue
             rel = file_path.relative_to(root).as_posix()
-            if any(part in (".git", "vendor", "target", "node_modules") for part in Path(rel).parts):
+            if any(part in (".git", "vendor", "target", "node_modules", ".laravel-migrate") for part in Path(rel).parts):
                 continue
             if rel not in files:
                 files[rel] = hashlib.sha256(file_path.read_bytes()).hexdigest()
@@ -114,6 +226,8 @@ def compute_target_fingerprint(target_dir: Path, kind: str) -> dict[str, Any]:
         "target_kind": kind,
         "target_path": str(root),
         "generated_at": utc_now(),
+        "patterns": patterns,
+        "nonsecret_config_sha256": _compute_nonsecret_config_digest(root),
         "file_count": len(files),
         "aggregate_sha256": _digest_file_map(files),
         "files": files,
@@ -123,12 +237,17 @@ def compute_target_fingerprint(target_dir: Path, kind: str) -> dict[str, Any]:
 def _write_target_fingerprint_unlocked(ws: Path, kind: str, target_dir: Path) -> dict[str, Any] | None:
     if not target_dir.is_dir() or kind not in _TARGET_FINGERPRINT_PATTERNS:
         return None
-    fp = compute_target_fingerprint(target_dir, kind)
+    fp = compute_target_fingerprint(target_dir, kind, workspace=ws)
     atomic_write_json(ws / ".laravel-migrate" / "target-fingerprint.json", fp)
     return fp
 
 
-def record_target_fingerprint(workspace: Path, kind: str | None = None) -> dict[str, Any]:
+def record_target_fingerprint(
+    workspace: Path,
+    kind: str | None = None,
+    *,
+    extra_patterns: tuple[str, ...] | list[str] | None = None,
+) -> dict[str, Any]:
     """Record or refresh .laravel-migrate/target-fingerprint.json under exclusive lock."""
     ws = workspace.resolve()
     with workspace_lock(ws, holder="target_fingerprint"):
@@ -140,13 +259,13 @@ def record_target_fingerprint(workspace: Path, kind: str | None = None) -> dict[
         t_path_raw = t_info.get("path")
         if not t_path_raw or not Path(str(t_path_raw)).is_dir():
             raise FileNotFoundError(f"Target directory not found for '{k}': {t_path_raw}")
-        fp = compute_target_fingerprint(Path(str(t_path_raw)), k)
+        fp = compute_target_fingerprint(Path(str(t_path_raw)), k, workspace=ws, extra_patterns=extra_patterns)
         atomic_write_json(ws / ".laravel-migrate" / "target-fingerprint.json", fp)
         return fp
 
 
 def check_target_drift(workspace: Path, *, fail_closed: bool = False) -> dict[str, Any]:
-    """M51: Detect uncheckpointed modifications to the target Go/Rust codebase."""
+    """M51/M67: Detect uncheckpointed modifications to target Go/Rust code, config, and deployment inputs."""
     ws = workspace.resolve()
     fp_path = ws / ".laravel-migrate" / "target-fingerprint.json"
     if not fp_path.is_file():
@@ -162,7 +281,12 @@ def check_target_drift(workspace: Path, *, fail_closed: bool = False) -> dict[st
         target_path = Path(str(saved["target_path"]))
         if not target_path.is_dir():
             raise FileNotFoundError(f"Target directory does not exist: {target_path}")
-        current = compute_target_fingerprint(target_path, str(saved["target_kind"]))
+        current = compute_target_fingerprint(
+            target_path,
+            str(saved["target_kind"]),
+            workspace=ws,
+            extra_patterns=saved.get("patterns"),
+        )
     except (OSError, json.JSONDecodeError, ValueError, TypeError, FileNotFoundError) as exc:
         if fail_closed:
             return {
@@ -180,12 +304,17 @@ def check_target_drift(workspace: Path, *, fail_closed: bool = False) -> dict[st
     added = sorted(set(new_files) - set(old_files))
     removed = sorted(set(old_files) - set(new_files))
     modified = sorted(k for k in (set(old_files) & set(new_files)) if old_files[k] != new_files[k])
-    drifted = bool(added or removed or modified)
+    cfg_drifted = bool(
+        saved.get("nonsecret_config_sha256")
+        and saved.get("nonsecret_config_sha256") != current.get("nonsecret_config_sha256")
+    )
+    drifted = bool(added or removed or modified or cfg_drifted)
     return {
         "has_drift": drifted,
         "drifted": drifted,
         "configured": True,
         "target_kind": saved["target_kind"],
+        "config_drifted": cfg_drifted,
         "saved_sha256": saved.get("aggregate_sha256"),
         "current_sha256": current.get("aggregate_sha256"),
         "added_files": added,
@@ -458,16 +587,27 @@ def resume_from_crash(workspace: Path) -> dict[str, Any]:
     }
 
 
-def compute_source_fingerprint(source_dir: Path) -> dict[str, Any]:
-    """Compute SHA-256 fingerprint of key Laravel PHP source files."""
+def compute_source_fingerprint(
+    source_dir: Path,
+    *,
+    workspace: Path | None = None,
+    extra_patterns: tuple[str, ...] | list[str] | None = None,
+) -> dict[str, Any]:
+    """Compute SHA-256 fingerprint of key Laravel PHP source files (M67: configurable & inventory-derived)."""
     if not source_dir.is_dir():
         raise FileNotFoundError(f"Source directory does not exist: {source_dir}")
     files: dict[str, str] = {}
-    for pattern in FINGERPRINT_PATTERNS:
+    patterns = _resolve_fingerprint_patterns(
+        FINGERPRINT_PATTERNS,
+        workspace,
+        "source_patterns",
+        extra_patterns=extra_patterns,
+    )
+    for pattern in patterns:
         for file_path in sorted(source_dir.glob(pattern)):
             if file_path.is_file():
                 rel = file_path.relative_to(source_dir).as_posix()
-                if rel in files:
+                if rel in files or any(part in (".git", "vendor", "node_modules") for part in Path(rel).parts):
                     continue
                 digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
                 files[rel] = digest
@@ -478,6 +618,7 @@ def compute_source_fingerprint(source_dir: Path) -> dict[str, Any]:
         "schema_version": 1,
         "source_path": str(source_dir.resolve()),
         "generated_at": utc_now(),
+        "patterns": patterns,
         "file_count": len(files),
         "aggregate_sha256": aggregate,
         "files": files,
@@ -564,7 +705,7 @@ def init_workspace(
         atomic_write_json(state_path, state)
 
         if source_path and source_path.is_dir():
-            fp = compute_source_fingerprint(source_path)
+            fp = compute_source_fingerprint(source_path, workspace=ws)
             atomic_write_json(mig_dir / "source-fingerprint.json", fp)
 
         act_t = str(state.get("active_target") or "")
@@ -668,7 +809,11 @@ def check_source_drift(workspace: Path, *, fail_closed: bool = False) -> dict[st
             raise ValueError(f"Corrupt source fingerprint digest in {fp_path}")
 
         source_path = Path(str(saved["source_path"]))
-        current = compute_source_fingerprint(source_path)
+        current = compute_source_fingerprint(
+            source_path,
+            workspace=ws,
+            extra_patterns=saved.get("patterns"),
+        )
     except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
         if fail_closed:
             return {

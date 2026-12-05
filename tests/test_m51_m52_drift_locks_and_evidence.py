@@ -181,6 +181,60 @@ class TestM51AndM52(unittest.TestCase):
                         expected_boundary_id="state.files_and_object_storage",
                     )
 
+    def test_m67_configurable_inventory_fingerprints_and_nonsecret_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php, go_tgt = self._init_project(ws)
+            mig = ws / ".laravel-migrate"
+            (php / "Modules" / "Billing").mkdir(parents=True)
+            (php / "Modules" / "Billing" / "Invoice.php").write_text("<?php class Invoice {}\n", encoding="utf-8")
+            (php / "CustomDomain").mkdir(parents=True)
+            (php / "CustomDomain" / "Rule.php").write_text("<?php class Rule {}\n", encoding="utf-8")
+            (mig / "audit").mkdir(parents=True, exist_ok=True)
+            (mig / "audit" / "inventory.json").write_text(
+                json.dumps({"custom_source_dirs": ["CustomDomain"]}),
+                encoding="utf-8",
+            )
+            (mig / "fingerprint-config.json").write_text(
+                json.dumps({"target_patterns_go": ["infra/**/*.hcl"]}),
+                encoding="utf-8",
+            )
+
+            (go_tgt / "deployment").mkdir(parents=True)
+            (go_tgt / "deployment" / "schema.sql").write_text("SELECT 1;\n", encoding="utf-8")
+            (go_tgt / "infra").mkdir(parents=True)
+            (go_tgt / "infra" / "main.hcl").write_text('region = "us-east-1"\n', encoding="utf-8")
+            (go_tgt / ".env").write_text("APP_ENV=staging\nDB_PASSWORD=super_secret_pw_123\n", encoding="utf-8")
+
+            # Refresh fingerprints with inventory + config extensions
+            src_fp = state_mod.compute_source_fingerprint(php, workspace=ws)
+            state_mod.atomic_write_json(mig / "source-fingerprint.json", src_fp)
+            tgt_fp = state_mod.record_target_fingerprint(ws, "go")
+
+            self.assertIn("Modules/Billing/Invoice.php", src_fp["files"])
+            self.assertIn("CustomDomain/Rule.php", src_fp["files"])
+            self.assertIn("deployment/schema.sql", tgt_fp["files"])
+            self.assertIn("infra/main.hcl", tgt_fp["files"])
+            # Secret values MUST NEVER be stored in target-fingerprint.json!
+            fp_raw = (mig / "target-fingerprint.json").read_text(encoding="utf-8")
+            self.assertNotIn("super_secret_pw_123", fp_raw)
+
+            # Mutating CustomDomain PHP triggers source drift
+            (php / "CustomDomain" / "Rule.php").write_text("<?php class Rule { /* v2 */ }\n", encoding="utf-8")
+            self.assertTrue(state_mod.check_source_drift(ws)["has_drift"])
+            (php / "CustomDomain" / "Rule.php").write_text("<?php class Rule {}\n", encoding="utf-8")
+            self.assertFalse(state_mod.check_source_drift(ws)["has_drift"])
+
+            # Mutating SQL, HCL, or non-secret .env config triggers target drift
+            (go_tgt / "deployment" / "schema.sql").write_text("SELECT 2;\n", encoding="utf-8")
+            self.assertTrue(state_mod.check_target_drift(ws)["has_drift"])
+            (go_tgt / "deployment" / "schema.sql").write_text("SELECT 1;\n", encoding="utf-8")
+
+            (go_tgt / ".env").write_text("APP_ENV=production\nDB_PASSWORD=super_secret_pw_123\n", encoding="utf-8")
+            td_cfg = state_mod.check_target_drift(ws)
+            self.assertTrue(td_cfg["has_drift"])
+            self.assertTrue(td_cfg["config_drifted"])
+
 
 if __name__ == "__main__":
     unittest.main()

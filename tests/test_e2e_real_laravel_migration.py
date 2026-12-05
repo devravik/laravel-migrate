@@ -587,7 +587,7 @@ class TestScaffoldedLaravelFrameworkE2E(unittest.TestCase):
                     cwd=str(ws),
                     capture_output=True,
                     text=True,
-                    timeout=90,
+                    timeout=240,
                     check=False,
                 )
             except subprocess.TimeoutExpired:
@@ -836,7 +836,7 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
             )
 
             try:
-                proc = subprocess.run([laravel_bin, "new", "--rust", "orders-php-rust"], cwd=str(ws), capture_output=True, text=True, timeout=180, check=False)
+                proc = subprocess.run([laravel_bin, "new", "--rust", "orders-php-rust"], cwd=str(ws), capture_output=True, text=True, timeout=240, check=False)
             except subprocess.TimeoutExpired:
                 self.skipTest("Timed out waiting for `laravel new --rust` network scaffold.")
             rust_app = ws / "orders-php-rust"

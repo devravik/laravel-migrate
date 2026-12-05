@@ -156,6 +156,7 @@ def _configure_php_orders_app(app_dir: Path, pg_dsn: str) -> None:
         "SESSION_DRIVER=array\n"
         "CACHE_STORE=array\n"
         "QUEUE_CONNECTION=sync\n"
+        "WEBHOOK_SECRET=whsec_m38_live_secret\n"
     )
     (app_dir / ".env").write_text(env_text, encoding="utf-8")
     (app_dir / ".env.example").write_text(env_text, encoding="utf-8")
@@ -195,6 +196,29 @@ def _configure_php_orders_app(app_dir: Path, pg_dsn: str) -> None:
         encoding="utf-8",
     )
 
+    (app_dir / "database" / "migrations" / "2026_12_05_000002_create_webhook_events_table.php").write_text(
+        "<?php\n\n"
+        "use Illuminate\\Database\\Migrations\\Migration;\n"
+        "use Illuminate\\Database\\Schema\\Blueprint;\n"
+        "use Illuminate\\Support\\Facades\\Schema;\n\n"
+        "return new class extends Migration {\n"
+        "    public function up(): void\n"
+        "    {\n"
+        "        Schema::create('webhook_events', function (Blueprint $table) {\n"
+        "            $table->id();\n"
+        "            $table->string('event_id', 128)->unique();\n"
+        "            $table->text('payload');\n"
+        "            $table->timestamps();\n"
+        "        });\n"
+        "    }\n"
+        "    public function down(): void\n"
+        "    {\n"
+        "        Schema::dropIfExists('webhook_events');\n"
+        "    }\n"
+        "};\n",
+        encoding="utf-8",
+    )
+
     (app_dir / "app" / "Models" / "Order.php").write_text(
         "<?php\n\n"
         "namespace App\\Models;\n\n"
@@ -202,6 +226,17 @@ def _configure_php_orders_app(app_dir: Path, pg_dsn: str) -> None:
         "class Order extends Model\n"
         "{\n"
         "    protected $fillable = ['sku', 'quantity', 'unit_price'];\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    (app_dir / "app" / "Models" / "WebhookEvent.php").write_text(
+        "<?php\n\n"
+        "namespace App\\Models;\n\n"
+        "use Illuminate\\Database\\Eloquent\\Model;\n\n"
+        "class WebhookEvent extends Model\n"
+        "{\n"
+        "    protected $fillable = ['event_id', 'payload'];\n"
         "}\n",
         encoding="utf-8",
     )
@@ -248,12 +283,105 @@ def _configure_php_orders_app(app_dir: Path, pg_dsn: str) -> None:
         encoding="utf-8",
     )
 
+    (app_dir / "app" / "Http" / "Controllers" / "FileParityController.php").write_text(
+        "<?php\n\n"
+        "namespace App\\Http\\Controllers;\n\n"
+        "use Illuminate\\Http\\Request;\n"
+        "use Illuminate\\Http\\Response;\n"
+        "use Illuminate\\Http\\JsonResponse;\n"
+        "use Illuminate\\Support\\Facades\\Storage;\n\n"
+        "class FileParityController extends Controller\n"
+        "{\n"
+        "    public function upload(Request $request): JsonResponse\n"
+        "    {\n"
+        "        $name = basename((string) $request->input('filename', 'blob.bin'));\n"
+        "        $raw = base64_decode((string) $request->input('content_b64', ''), true);\n"
+        "        if ($name === '' || $raw === false) {\n"
+        "            return response()->json(['message' => 'invalid file payload'], 422);\n"
+        "        }\n"
+        "        $rel = 'uploads/' . $name;\n"
+        "        Storage::disk('local')->put($rel, $raw);\n"
+        "        $expires = time() + 300;\n"
+        "        $secret = (string) env('APP_KEY', '');\n"
+        "        $sig = hash_hmac('sha256', $rel . '|' . $expires, $secret);\n"
+        "        $signed = '/api/files/signed?path=' . rawurlencode($rel) . '&expires=' . $expires . '&signature=' . $sig;\n"
+        "        return response()->json([\n"
+        "            'path' => $rel,\n"
+        "            'sha256' => hash('sha256', $raw),\n"
+        "            'size' => strlen($raw),\n"
+        "            'signed_url' => $signed,\n"
+        "        ], 201);\n"
+        "    }\n\n"
+        "    public function downloadSigned(Request $request): Response|JsonResponse\n"
+        "    {\n"
+        "        $rel = (string) $request->query('path', '');\n"
+        "        $expires = (int) $request->query('expires', '0');\n"
+        "        $sig = (string) $request->query('signature', '');\n"
+        "        if ($rel === '' || str_contains($rel, '..') || $expires < time()) {\n"
+        "            return response()->json(['message' => 'Invalid or expired signature'], 403);\n"
+        "        }\n"
+        "        $secret = (string) env('APP_KEY', '');\n"
+        "        $expected = hash_hmac('sha256', $rel . '|' . $expires, $secret);\n"
+        "        if (!hash_equals($expected, $sig)) {\n"
+        "            return response()->json(['message' => 'Invalid signature'], 403);\n"
+        "        }\n"
+        "        if (!Storage::disk('local')->exists($rel)) {\n"
+        "            return response()->json(['message' => 'Not found'], 404);\n"
+        "        }\n"
+        "        $data = Storage::disk('local')->get($rel);\n"
+        "        return response($data, 200, ['Content-Type' => 'application/octet-stream', 'X-File-SHA256' => hash('sha256', $data)]);\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    (app_dir / "app" / "Http" / "Controllers" / "WebhookParityController.php").write_text(
+        "<?php\n\n"
+        "namespace App\\Http\\Controllers;\n\n"
+        "use App\\Models\\WebhookEvent;\n"
+        "use Illuminate\\Http\\JsonResponse;\n"
+        "use Illuminate\\Http\\Request;\n"
+        "use Illuminate\\Support\\Facades\\DB;\n\n"
+        "class WebhookParityController extends Controller\n"
+        "{\n"
+        "    public function handle(Request $request): JsonResponse\n"
+        "    {\n"
+        "        $raw = $request->getContent();\n"
+        "        $sig = (string) $request->header('X-Webhook-Signature', '');\n"
+        "        $secret = (string) env('WEBHOOK_SECRET', '');\n"
+        "        $expected = hash_hmac('sha256', $raw, $secret);\n"
+        "        if ($sig === '' || !hash_equals($expected, $sig)) {\n"
+        "            return response()->json(['message' => 'Invalid webhook signature'], 401);\n"
+        "        }\n"
+        "        $data = json_decode($raw, true);\n"
+        "        $eventId = is_array($data) ? (string) ($data['event_id'] ?? '') : '';\n"
+        "        if ($eventId === '') {\n"
+        "            return response()->json(['message' => 'Missing event_id'], 422);\n"
+        "        }\n"
+        "        return DB::transaction(function () use ($eventId, $raw) {\n"
+        "            $existing = WebhookEvent::query()->where('event_id', $eventId)->first();\n"
+        "            if ($existing) {\n"
+        "                return response()->json(['status' => 'processed', 'duplicate' => true, 'event_id' => $eventId], 200);\n"
+        "            }\n"
+        "            WebhookEvent::create(['event_id' => $eventId, 'payload' => $raw]);\n"
+        "            return response()->json(['status' => 'processed', 'duplicate' => false, 'event_id' => $eventId], 201);\n"
+        "        });\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
     (app_dir / "routes" / "api.php").write_text(
         "<?php\n\n"
+        "use App\\Http\\Controllers\\FileParityController;\n"
         "use App\\Http\\Controllers\\OrderController;\n"
+        "use App\\Http\\Controllers\\WebhookParityController;\n"
         "use Illuminate\\Support\\Facades\\Route;\n\n"
         "Route::get('/orders', [OrderController::class, 'index']);\n"
-        "Route::post('/orders', [OrderController::class, 'store']);\n",
+        "Route::post('/orders', [OrderController::class, 'store']);\n"
+        "Route::post('/files', [FileParityController::class, 'upload']);\n"
+        "Route::get('/files/signed', [FileParityController::class, 'downloadSigned']);\n"
+        "Route::post('/webhooks/orders', [WebhookParityController::class, 'handle']);\n",
         encoding="utf-8",
     )
 
@@ -458,14 +586,349 @@ class TestM38RealLaravelPostgresMigration(unittest.TestCase):
                 gen_rust = scaffold_mod.generate_from_audit(mig / "audit", rust_app, "rust", allow_overwrite=True)
                 self.assertIn("orders", gen_go["tables_migrated"])
                 self.assertIn("orders", gen_rust["tables_migrated"])
+                self.assertIn("webhook_events", gen_go["tables_migrated"])
+                self.assertIn("webhook_events", gen_rust["tables_migrated"])
+
+                # M61: Install native Go & Rust handlers for storage upload/signed-URL + HMAC-verified idempotent webhooks
+                (go_app / "handlers" / "files").mkdir(parents=True, exist_ok=True)
+                (go_app / "handlers" / "files" / "files.go").write_text(
+                    'package files\n\n'
+                    'import (\n'
+                    '\t"bytes"\n'
+                    '\t"crypto/hmac"\n'
+                    '\t"crypto/sha256"\n'
+                    '\t"encoding/base64"\n'
+                    '\t"encoding/hex"\n'
+                    '\t"net/url"\n'
+                    '\t"os"\n'
+                    '\t"path/filepath"\n'
+                    '\t"strconv"\n'
+                    '\t"strings"\n'
+                    '\t"time"\n\n'
+                    '\t"go.laravel.com/web"\n'
+                    ')\n\n'
+                    'type uploadInput struct {\n'
+                    '\tFilename   string `json:"filename"`\n'
+                    '\tContentB64 string `json:"content_b64"`\n'
+                    '}\n\n'
+                    'func computeHMAC(msg, secret string) string {\n'
+                    '\tmac := hmac.New(sha256.New, []byte(secret))\n'
+                    '\tmac.Write([]byte(msg))\n'
+                    '\treturn hex.EncodeToString(mac.Sum(nil))\n'
+                    '}\n\n'
+                    'func Upload(r *web.Request) *web.Response {\n'
+                    '\tin, err := r.Bind[uploadInput]()\n'
+                    '\tif err != nil {\n'
+                    '\t\treturn web.JSON(map[string]string{"message": "invalid file payload"}).WithStatus(422)\n'
+                    '\t}\n'
+                    '\tname := filepath.Base(strings.TrimSpace(in.Filename))\n'
+                    '\tif name == "" || name == "." || name == "/" {\n'
+                    '\t\treturn web.JSON(map[string]string{"message": "invalid filename"}).WithStatus(422)\n'
+                    '\t}\n'
+                    '\traw, err := base64.StdEncoding.DecodeString(in.ContentB64)\n'
+                    '\tif err != nil {\n'
+                    '\t\treturn web.JSON(map[string]string{"message": "invalid base64"}).WithStatus(422)\n'
+                    '\t}\n'
+                    '\trel := "uploads/" + name\n'
+                    '\tdiskPath := filepath.Join("storage", "app", rel)\n'
+                    '\tif err := os.MkdirAll(filepath.Dir(diskPath), 0o755); err != nil {\n'
+                    '\t\treturn web.JSON(map[string]string{"message": err.Error()}).WithStatus(500)\n'
+                    '\t}\n'
+                    '\tif err := os.WriteFile(diskPath, raw, 0o600); err != nil {\n'
+                    '\t\treturn web.JSON(map[string]string{"message": err.Error()}).WithStatus(500)\n'
+                    '\t}\n'
+                    '\tsum := sha256.Sum256(raw)\n'
+                    '\texpires := strconv.FormatInt(time.Now().Unix()+300, 10)\n'
+                    '\tsig := computeHMAC(rel+"|"+expires, os.Getenv("APP_KEY"))\n'
+                    '\tsigned := "/api/files/signed?path=" + url.QueryEscape(rel) + "&expires=" + expires + "&signature=" + sig\n'
+                    '\treturn web.JSON(map[string]any{\n'
+                    '\t\t"path":       rel,\n'
+                    '\t\t"sha256":     hex.EncodeToString(sum[:]),\n'
+                    '\t\t"size":       len(raw),\n'
+                    '\t\t"signed_url": signed,\n'
+                    '\t}).WithStatus(201)\n'
+                    '}\n\n'
+                    'func DownloadSigned(r *web.Request) *web.Response {\n'
+                    '\tq := r.URL.Query()\n'
+                    '\trel := q.Get("path")\n'
+                    '\texpStr := q.Get("expires")\n'
+                    '\tsig := q.Get("signature")\n'
+                    '\texp, err := strconv.ParseInt(expStr, 10, 64)\n'
+                    '\tif rel == "" || strings.Contains(rel, "..") || err != nil || exp < time.Now().Unix() {\n'
+                    '\t\treturn web.JSON(map[string]string{"message": "Invalid or expired signature"}).WithStatus(403)\n'
+                    '\t}\n'
+                    '\texpected := computeHMAC(rel+"|"+expStr, os.Getenv("APP_KEY"))\n'
+                    '\tif !hmac.Equal([]byte(expected), []byte(sig)) {\n'
+                    '\t\treturn web.JSON(map[string]string{"message": "Invalid signature"}).WithStatus(403)\n'
+                    '\t}\n'
+                    '\tdata, err := os.ReadFile(filepath.Join("storage", "app", rel))\n'
+                    '\tif err != nil {\n'
+                    '\t\treturn web.JSON(map[string]string{"message": "Not found"}).WithStatus(404)\n'
+                    '\t}\n'
+                    '\tsum := sha256.Sum256(data)\n'
+                    '\treturn web.Attachment(filepath.Base(rel), bytes.NewReader(data)).WithHeader("X-File-SHA256", hex.EncodeToString(sum[:]))\n'
+                    '}\n',
+                    encoding="utf-8",
+                )
+                (go_app / "handlers" / "webhooks").mkdir(parents=True, exist_ok=True)
+                (go_app / "handlers" / "webhooks" / "webhooks.go").write_text(
+                    'package webhooks\n\n'
+                    'import (\n'
+                    '\t"context"\n'
+                    '\t"crypto/hmac"\n'
+                    '\t"crypto/sha256"\n'
+                    '\t"database/sql"\n'
+                    '\t"encoding/hex"\n'
+                    '\t"encoding/json"\n'
+                    '\t"errors"\n'
+                    '\t"io"\n'
+                    '\t"os"\n\n'
+                    '\t"go.laravel.com/db"\n'
+                    '\t"go.laravel.com/web"\n'
+                    ')\n\n'
+                    'func HandleOrders(r *web.Request) *web.Response {\n'
+                    '\traw, err := io.ReadAll(r.Body)\n'
+                    '\tif err != nil {\n'
+                    '\t\treturn web.JSON(map[string]string{"message": "read error"}).WithStatus(400)\n'
+                    '\t}\n'
+                    '\tsig := r.Header.Get("X-Webhook-Signature")\n'
+                    '\tmac := hmac.New(sha256.New, []byte(os.Getenv("WEBHOOK_SECRET")))\n'
+                    '\tmac.Write(raw)\n'
+                    '\texpected := hex.EncodeToString(mac.Sum(nil))\n'
+                    '\tif len(sig) == 0 || !hmac.Equal([]byte(expected), []byte(sig)) {\n'
+                    '\t\treturn web.JSON(map[string]string{"message": "Invalid webhook signature"}).WithStatus(401)\n'
+                    '\t}\n'
+                    '\tvar body map[string]any\n'
+                    '\t_ = json.Unmarshal(raw, &body)\n'
+                    '\teventID, _ := body["event_id"].(string)\n'
+                    '\tif eventID == "" {\n'
+                    '\t\treturn web.JSON(map[string]string{"message": "Missing event_id"}).WithStatus(422)\n'
+                    '\t}\n'
+                    '\tdup, err := db.TransactionValue(r, func(tx context.Context) (bool, error) {\n'
+                    '\t\t_, qErr := db.SelectOne[int64](tx, "SELECT id FROM webhook_events WHERE event_id = $1 LIMIT 1", eventID)\n'
+                    '\t\tif qErr == nil {\n'
+                    '\t\t\treturn true, nil\n'
+                    '\t\t}\n'
+                    '\t\tif !errors.Is(qErr, sql.ErrNoRows) {\n'
+                    '\t\t\treturn false, qErr\n'
+                    '\t\t}\n'
+                    '\t\t_, insErr := db.Exec(tx, "INSERT INTO webhook_events (event_id, payload, created_at, updated_at) VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)", eventID, string(raw))\n'
+                    '\t\treturn false, insErr\n'
+                    '\t})\n'
+                    '\tif err != nil {\n'
+                    '\t\treturn web.JSON(map[string]string{"message": err.Error()}).WithStatus(500)\n'
+                    '\t}\n'
+                    '\tstatus := 201\n'
+                    '\tif dup {\n'
+                    '\t\tstatus = 200\n'
+                    '\t}\n'
+                    '\treturn web.JSON(map[string]any{"status": "processed", "duplicate": dup, "event_id": eventID}).WithStatus(status)\n'
+                    '}\n',
+                    encoding="utf-8",
+                )
+                go_mod_name = "app"
+                for line in (go_app / "go.mod").read_text(encoding="utf-8").splitlines():
+                    if line.startswith("module "):
+                        go_mod_name = line.split()[1].strip()
+                        break
+                gen_api_go = (go_app / "routes" / "laravel_migrate_generated.go").read_text(encoding="utf-8")
+                gen_api_go = gen_api_go.replace(
+                    f'"{go_mod_name}/handlers/orders"',
+                    f'"{go_mod_name}/handlers/files"\n\t"{go_mod_name}/handlers/orders"\n\t"{go_mod_name}/handlers/webhooks"',
+                ).replace(
+                    'api.Get("/orders", orders.Index)',
+                    'api.Get("/orders", orders.Index)\n\tapi.Post("/files", files.Upload)\n\tapi.Get("/files/signed", files.DownloadSigned)\n\tapi.Post("/webhooks/orders", webhooks.HandleOrders)',
+                )
+                (go_app / "routes" / "laravel_migrate_generated.go").write_text(gen_api_go, encoding="utf-8")
+
+                # Rust native files + signed URL + HMAC webhook handlers
+                _rs_crypto_helpers = (
+                    "fn sha256_raw(input: &[u8]) -> [u8; 32] {\n"
+                    "    const K: [u32; 64] = [\n"
+                    "        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n"
+                    "        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,\n"
+                    "        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,\n"
+                    "        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,\n"
+                    "        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,\n"
+                    "        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,\n"
+                    "        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,\n"
+                    "        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,\n"
+                    "    ];\n"
+                    "    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n"
+                    "    let mut data = input.to_vec();\n"
+                    "    let bit_len = (data.len() as u64).wrapping_mul(8);\n"
+                    "    data.push(0x80);\n"
+                    "    while (data.len() % 64) != 56 { data.push(0); }\n"
+                    "    data.extend_from_slice(&bit_len.to_be_bytes());\n"
+                    "    for chunk in data.chunks_exact(64) {\n"
+                    "        let mut w = [0u32; 64];\n"
+                    "        for i in 0..16 { w[i] = u32::from_be_bytes([chunk[i*4], chunk[i*4+1], chunk[i*4+2], chunk[i*4+3]]); }\n"
+                    "        for i in 16..64 {\n"
+                    "            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);\n"
+                    "            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);\n"
+                    "            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);\n"
+                    "        }\n"
+                    "        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;\n"
+                    "        for i in 0..64 {\n"
+                    "            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);\n"
+                    "            let ch = (e & f) ^ ((!e) & g);\n"
+                    "            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);\n"
+                    "            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);\n"
+                    "            let maj = (a & b) ^ (a & c) ^ (b & c);\n"
+                    "            let t2 = s0.wrapping_add(maj);\n"
+                    "            hh = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);\n"
+                    "        }\n"
+                    "        for (acc, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) { *acc = acc.wrapping_add(v); }\n"
+                    "    }\n"
+                    "    let mut out = [0u8; 32];\n"
+                    "    for (i, v) in h.iter().enumerate() { out[i*4..i*4+4].copy_from_slice(&v.to_be_bytes()); }\n"
+                    "    out\n"
+                    "}\n"
+                    "fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {\n"
+                    "    let mut k = [0u8; 64];\n"
+                    "    if key.len() > 64 { let d = sha256_raw(key); k[..32].copy_from_slice(&d); } else { k[..key.len()].copy_from_slice(key); }\n"
+                    "    let mut ipad = vec![0x36u8; 64];\n"
+                    "    let mut opad = vec![0x5cu8; 64];\n"
+                    "    for i in 0..64 { ipad[i] ^= k[i]; opad[i] ^= k[i]; }\n"
+                    "    ipad.extend_from_slice(msg);\n"
+                    "    let inner = sha256_raw(&ipad);\n"
+                    "    opad.extend_from_slice(&inner);\n"
+                    "    sha256_raw(&opad).iter().map(|b| format!(\"{b:02x}\")).collect()\n"
+                    "}\n"
+                    "fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {\n"
+                    "    a.len() == b.len() && a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0\n"
+                    "}\n"
+                )
+                (rust_app / "src" / "http" / "handlers" / "files.rs").write_text(
+                    "use laravel::http::{Request, Response};\n"
+                    "use laravel::prelude::*;\n"
+                    "use serde_json::json;\n"
+                    "use std::path::{Component, Path, PathBuf};\n"
+                    "use std::time::{SystemTime, UNIX_EPOCH};\n\n"
+                    + _rs_crypto_helpers
+                    + "\nfn b64_decode(s: &str) -> Result<Vec<u8>, ()> {\n"
+                    "    let tbl = |c: u8| -> Option<u8> {\n"
+                    "        match c { b'A'..=b'Z' => Some(c - b'A'), b'a'..=b'z' => Some(c - b'a' + 26), b'0'..=b'9' => Some(c - b'0' + 52), b'+' => Some(62), b'/' => Some(63), _ => None }\n"
+                    "    };\n"
+                    "    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();\n"
+                    "    if bytes.len() % 4 != 0 { return Err(()); }\n"
+                    "    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);\n"
+                    "    for ch in bytes.chunks_exact(4) {\n"
+                    "        let a = tbl(ch[0]).ok_or(())?;\n"
+                    "        let b = tbl(ch[1]).ok_or(())?;\n"
+                    "        out.push((a << 2) | (b >> 4));\n"
+                    "        if ch[2] != b'=' { let c = tbl(ch[2]).ok_or(())?; out.push((b << 4) | (c >> 2)); if ch[3] != b'=' { let d = tbl(ch[3]).ok_or(())?; out.push((c << 6) | d); } }\n"
+                    "    }\n"
+                    "    Ok(out)\n"
+                    "}\n"
+                    "fn pct_decode(s: &str) -> String {\n"
+                    "    let b = s.as_bytes(); let mut out = Vec::with_capacity(b.len()); let mut i = 0;\n"
+                    "    while i < b.len() {\n"
+                    "        if b[i] == b'%' && i + 2 < b.len() { if let (Some(h), Some(l)) = ((b[i+1] as char).to_digit(16), (b[i+2] as char).to_digit(16)) { out.push((h * 16 + l) as u8); i += 3; continue; } }\n"
+                    "        out.push(if b[i] == b'+' { b' ' } else { b[i] }); i += 1;\n"
+                    "    }\n"
+                    "    String::from_utf8_lossy(&out).into_owned()\n"
+                    "}\n"
+                    "fn pct_encode(s: &str) -> String {\n"
+                    "    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b\"-_.~\".contains(&b) { String::from(b as char) } else { format!(\"%{b:02X}\") }).collect()\n"
+                    "}\n"
+                    "pub async fn upload(request: Request) -> laravel::Result<Response> {\n"
+                    "    let raw_body = request.content().cloned().unwrap_or_default();\n"
+                    "    let val: serde_json::Value = serde_json::from_slice(&raw_body).unwrap_or(json!({}));\n"
+                    "    let fname = Path::new(val[\"filename\"].as_str().unwrap_or(\"\")).file_name().and_then(|n| n.to_str()).unwrap_or(\"\").to_string();\n"
+                    "    let b64 = val[\"content_b64\"].as_str().unwrap_or(\"\");\n"
+                    "    let Ok(bytes) = b64_decode(b64) else { return Ok(Response::new(Json(json!({\"message\":\"invalid base64\"}))).with_status(422)); };\n"
+                    "    if fname.is_empty() { return Ok(Response::new(Json(json!({\"message\":\"invalid filename\"}))).with_status(422)); }\n"
+                    "    let rel = format!(\"uploads/{fname}\");\n"
+                    "    let dest = PathBuf::from(\"storage/app\").join(&rel);\n"
+                    "    if let Some(p) = dest.parent() { std::fs::create_dir_all(p)?; }\n"
+                    "    std::fs::write(&dest, &bytes)?;\n"
+                    "    let sum_hex: String = sha256_raw(&bytes).iter().map(|b| format!(\"{b:02x}\")).collect();\n"
+                    "    let exp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() + 300;\n"
+                    "    let key = std::env::var(\"APP_KEY\").unwrap_or_default();\n"
+                    "    let sig = hmac_sha256_hex(key.as_bytes(), format!(\"{rel}|{exp}\").as_bytes());\n"
+                    "    let signed = format!(\"/api/files/signed?path={}&expires={exp}&signature={sig}\", pct_encode(&rel));\n"
+                    "    Ok(Response::new(Json(json!({\"path\": rel, \"sha256\": sum_hex, \"size\": bytes.len(), \"signed_url\": signed}))).with_status(201))\n"
+                    "}\n"
+                    "pub async fn download_signed(request: Request) -> laravel::Result<Response> {\n"
+                    "    let qs = request.uri().query().unwrap_or(\"\");\n"
+                    "    let (mut rel, mut exp_s, mut sig) = (String::new(), String::new(), String::new());\n"
+                    "    for pair in qs.split('&') {\n"
+                    "        if let Some((k, v)) = pair.split_once('=') {\n"
+                    "            match k { \"path\" => rel = pct_decode(v), \"expires\" => exp_s = pct_decode(v), \"signature\" => sig = pct_decode(v), _ => {} }\n"
+                    "        }\n"
+                    "    }\n"
+                    "    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();\n"
+                    "    let exp_ok = exp_s.parse::<u64>().map(|e| e >= now).unwrap_or(false);\n"
+                    "    let safe_path = !rel.is_empty() && Path::new(&rel).components().all(|c| matches!(c, Component::Normal(_)));\n"
+                    "    if !safe_path || !exp_ok {\n"
+                    "        return Ok(Response::new(Json(json!({\"message\":\"Invalid or expired signature\"}))).with_status(403));\n"
+                    "    }\n"
+                    "    let key = std::env::var(\"APP_KEY\").unwrap_or_default();\n"
+                    "    let expected = hmac_sha256_hex(key.as_bytes(), format!(\"{rel}|{exp_s}\").as_bytes());\n"
+                    "    if !constant_time_eq(expected.as_bytes(), sig.as_bytes()) {\n"
+                    "        return Ok(Response::new(Json(json!({\"message\":\"Invalid signature\"}))).with_status(403));\n"
+                    "    }\n"
+                    "    let Ok(bytes) = std::fs::read(PathBuf::from(\"storage/app\").join(&rel)) else {\n"
+                    "        return Ok(Response::new(Json(json!({\"message\":\"Not found\"}))).with_status(404));\n"
+                    "    };\n"
+                    "    let sum_hex: String = sha256_raw(&bytes).iter().map(|b| format!(\"{b:02x}\")).collect();\n"
+                    "    Ok(Response::new(bytes).with_header(\"content-type\", \"application/octet-stream\").with_header(\"x-file-sha256\", sum_hex))\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                (rust_app / "src" / "http" / "handlers" / "webhooks.rs").write_text(
+                    "use laravel::db;\n"
+                    "use laravel::http::{Request, Response};\n"
+                    "use laravel::prelude::*;\n"
+                    "use serde_json::json;\n\n"
+                    + _rs_crypto_helpers
+                    + "\npub async fn handle_orders(request: Request) -> laravel::Result<Response> {\n"
+                    "    let raw = request.content().cloned().unwrap_or_default();\n"
+                    "    let sig = request.header(\"x-webhook-signature\").unwrap_or(\"\").to_string();\n"
+                    "    let secret = std::env::var(\"WEBHOOK_SECRET\").unwrap_or_default();\n"
+                    "    let expected = hmac_sha256_hex(secret.as_bytes(), &raw);\n"
+                    "    if sig.is_empty() || !constant_time_eq(expected.as_bytes(), sig.as_bytes()) {\n"
+                    "        return Ok(Response::new(Json(json!({\"message\":\"Invalid webhook signature\"}))).with_status(401));\n"
+                    "    }\n"
+                    "    let raw_str = String::from_utf8_lossy(&raw).into_owned();\n"
+                    "    let val: serde_json::Value = serde_json::from_slice(&raw).unwrap_or(json!({}));\n"
+                    "    let event_id = val[\"event_id\"].as_str().unwrap_or(\"\").to_string();\n"
+                    "    if event_id.is_empty() {\n"
+                    "        return Ok(Response::new(Json(json!({\"message\":\"Missing event_id\"}))).with_status(422));\n"
+                    "    }\n"
+                    "    let dup = db::transaction(async |_| -> laravel::Result<bool> {\n"
+                    "        let existing: Option<i64> = db::query!(\"SELECT id FROM webhook_events WHERE event_id = {event_id} LIMIT 1\").scalar::<i64>().await?;\n"
+                    "        if existing.is_some() { return Ok(true); }\n"
+                    "        db::query!(\"INSERT INTO webhook_events (event_id, payload, created_at, updated_at) VALUES ({event_id}, {raw_str}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)\").insert().await?;\n"
+                    "        Ok(false)\n"
+                    "    }).await?;\n"
+                    "    let code = if dup { 200 } else { 201 };\n"
+                    "    Ok(Response::new(Json(json!({\"status\":\"processed\",\"duplicate\":dup,\"event_id\":event_id}))).with_status(code))\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                rs_h_mod = (rust_app / "src" / "http" / "handlers" / "mod.rs").read_text(encoding="utf-8")
+                (rust_app / "src" / "http" / "handlers" / "mod.rs").write_text(
+                    rs_h_mod.rstrip() + "\npub mod files;\npub mod webhooks;\n", encoding="utf-8"
+                )
+                rs_api = (rust_app / "src" / "routes" / "api.rs").read_text(encoding="utf-8")
+                rs_api = rs_api.replace(
+                    "use crate::http::handlers::orders;",
+                    "use crate::http::handlers::{files, orders, webhooks};",
+                ).replace(
+                    'route.get("/orders", orders::index);',
+                    'route.get("/orders", orders::index);\n        route.post("/files", files::upload);\n        route.get("/files/signed", files::download_signed);\n        route.post("/webhooks/orders", webhooks::handle_orders);',
+                )
+                (rust_app / "src" / "routes" / "api.rs").write_text(rs_api, encoding="utf-8")
 
                 # 4. Run native Go & Rust Postgres migrations + native feature tests
                 (go_app / ".env").write_text(
-                    f"APP_NAME=OrdersGo\nAPP_ENV=local\nAPP_DEBUG=true\nAPP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nDATABASE_URL={go_dsn}\n",
+                    f"APP_NAME=OrdersGo\nAPP_ENV=local\nAPP_DEBUG=true\nAPP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nWEBHOOK_SECRET=whsec_m38_live_secret\nDATABASE_URL={go_dsn}\n",
                     encoding="utf-8",
                 )
                 (rust_app / ".env").write_text(
-                    f"APP_NAME=OrdersRust\nAPP_ENV=local\nAPP_DEBUG=true\nAPP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nDATABASE_URL={rust_dsn}\n",
+                    f"APP_NAME=OrdersRust\nAPP_ENV=local\nAPP_DEBUG=true\nAPP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nWEBHOOK_SECRET=whsec_m38_live_secret\nDATABASE_URL={rust_dsn}\n",
                     encoding="utf-8",
                 )
 
@@ -576,7 +1039,7 @@ class TestM38RealLaravelPostgresMigration(unittest.TestCase):
                 proc_go = subprocess.Popen(
                     [str(go_bin_exe), "serve", "--host=127.0.0.1", f"--port={p_go}"],
                     cwd=str(go_app),
-                    env={**net_env, "DATABASE_URL": go_dsn},
+                    env={**net_env, "DATABASE_URL": go_dsn, "APP_KEY": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "WEBHOOK_SECRET": "whsec_m38_live_secret"},
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -584,7 +1047,7 @@ class TestM38RealLaravelPostgresMigration(unittest.TestCase):
                 proc_rust = subprocess.Popen(
                     [str(rust_bin_exe), "serve", "--host=127.0.0.1", f"--port={p_rust}"],
                     cwd=str(rust_app),
-                    env={**net_env, "DATABASE_URL": rust_dsn},
+                    env={**net_env, "DATABASE_URL": rust_dsn, "APP_KEY": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "WEBHOOK_SECRET": "whsec_m38_live_secret"},
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -737,29 +1200,58 @@ class TestM38RealLaravelPostgresMigration(unittest.TestCase):
                     elif bid == "state.files_and_object_storage":
                         storage_probe_py = ws / "check_storage_parity.py"
                         storage_probe_py.write_text(
-                            "import hashlib, hmac, json, pathlib, unittest, urllib.parse\n"
+                            "import base64, hashlib, json, unittest, urllib.error, urllib.request\n\n"
+                            "def _req(url, method='GET', body=None):\n"
+                            "    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                            "    hdrs = {'Accept': 'application/json'}\n"
+                            "    data = None\n"
+                            "    if body is not None:\n"
+                            "        data = json.dumps(body).encode('utf-8')\n"
+                            "        hdrs['Content-Type'] = 'application/json'\n"
+                            "    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)\n"
+                            "    try:\n"
+                            "        with opener.open(req, timeout=5.0) as resp:\n"
+                            "            return resp.status, resp.read(), dict(resp.headers)\n"
+                            "    except urllib.error.HTTPError as exc:\n"
+                            "        try:\n"
+                            "            return exc.code, exc.read(), dict(exc.headers)\n"
+                            "        finally:\n"
+                            "            exc.close()\n\n"
                             "class StorageParityTest(unittest.TestCase):\n"
+                            f"    URLS = {{'php': {php_url!r}, 'go': {go_url!r}, 'rust': {rust_url!r}}}\n"
                             "    def test_upload_and_read_roundtrip_parity(self):\n"
-                            f"        php_root = pathlib.Path({str(php_app / 'storage' / 'app')!r})\n"
-                            f"        go_root = pathlib.Path({str(go_app / 'storage' / 'app')!r})\n"
-                            f"        rust_root = pathlib.Path({str(rust_app / 'storage' / 'app')!r})\n"
                             "        payload = b'invoice-pdf-binary-parity-check\\x00\\x01'\n"
-                            "        for root in (php_root, go_root, rust_root):\n"
-                            "            root.mkdir(parents=True, exist_ok=True)\n"
-                            "            f = root / 'm52_probe.bin'\n"
-                            "            f.write_bytes(payload)\n"
-                            "        digests = [hashlib.sha256((r / 'm52_probe.bin').read_bytes()).hexdigest() for r in (php_root, go_root, rust_root)]\n"
-                            "        self.assertEqual(len(set(digests)), 1)\n"
-                            "        self.assertEqual(digests[0], hashlib.sha256(payload).hexdigest())\n"
+                            "        b64 = base64.b64encode(payload).decode('ascii')\n"
+                            "        expected_sha = hashlib.sha256(payload).hexdigest()\n"
+                            "        for name, base in self.URLS.items():\n"
+                            "            st, raw, _ = _req(f'{base}/api/files', 'POST', {'filename': 'm61_probe.bin', 'content_b64': b64})\n"
+                            "            self.assertEqual(st, 201, f'{name} upload failed: {st} {raw}')\n"
+                            "            meta = json.loads(raw.decode('utf-8'))\n"
+                            "            self.assertEqual(meta['sha256'], expected_sha, meta)\n"
+                            "            self.assertEqual(meta['size'], len(payload), meta)\n"
+                            "            dst_st, dst_bytes, dst_hdrs = _req(f\"{base}{meta['signed_url']}\")\n"
+                            "            self.assertEqual(dst_st, 200, f'{name} signed download failed: {dst_st} {dst_bytes}')\n"
+                            "            self.assertEqual(dst_bytes, payload, f'{name} byte mismatch')\n"
                             "    def test_signed_url_and_metadata_parity(self):\n"
-                            "        secret = b'm52-shared-app-key'\n"
-                            "        url_path = '/storage/m52_probe.bin?expires=1999999999'\n"
-                            "        sig = hmac.new(secret, url_path.encode('utf-8'), hashlib.sha256).hexdigest()\n"
-                            "        signed = f'{url_path}&signature={sig}'\n"
-                            "        parsed = urllib.parse.urlparse(signed)\n"
-                            "        qs = urllib.parse.parse_qs(parsed.query)\n"
-                            "        expected_sig = hmac.new(secret, f\"{parsed.path}?expires={qs['expires'][0]}\".encode('utf-8'), hashlib.sha256).hexdigest()\n"
-                            "        self.assertTrue(hmac.compare_digest(qs['signature'][0], expected_sig))\n",
+                            "        payload = b'cross-runtime-signed-url-bytes'\n"
+                            "        b64 = base64.b64encode(payload).decode('ascii')\n"
+                            "        php_signed = None\n"
+                            "        for name, base in self.URLS.items():\n"
+                            "            st, raw, _ = _req(f'{base}/api/files', 'POST', {'filename': 'm61_sig.bin', 'content_b64': b64})\n"
+                            "            self.assertEqual(st, 201)\n"
+                            "            meta = json.loads(raw.decode('utf-8'))\n"
+                            "            if name == 'php':\n"
+                            "                php_signed = meta['signed_url']\n"
+                            "            tampered = meta['signed_url'][:-4] + '0000'\n"
+                            "            t_st, _, _ = _req(f'{base}{tampered}')\n"
+                            "            self.assertEqual(t_st, 403, f'{name} accepted tampered signature')\n"
+                            "            exp_st, _, _ = _req(f\"{base}/api/files/signed?path={meta['path']}&expires=100&signature=bad\")\n"
+                            "            self.assertEqual(exp_st, 403, f'{name} accepted expired URL')\n"
+                            "        self.assertIsNotNone(php_signed)\n"
+                            "        for target_name in ('go', 'rust'):\n"
+                            "            c_st, c_bytes, _ = _req(f\"{self.URLS[target_name]}{php_signed}\")\n"
+                            "            self.assertEqual(c_st, 200, f'{target_name} rejected PHP-issued signed URL')\n"
+                            "            self.assertEqual(c_bytes, payload)\n",
                             encoding="utf-8",
                         )
                         probe_res = state_mod.execute_state_probe(
@@ -783,13 +1275,38 @@ class TestM38RealLaravelPostgresMigration(unittest.TestCase):
                     elif bid == "state.external_integrations":
                         ext_probe_py = ws / "check_external_parity.py"
                         ext_probe_py.write_text(
-                            "import hashlib, hmac, json, pathlib, unittest\n"
+                            "import hashlib, hmac, json, pathlib, subprocess, unittest, urllib.error, urllib.request, uuid\n\n"
+                            "def _post_wh(url, body_bytes, sig):\n"
+                            "    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                            "    req = urllib.request.Request(url, data=body_bytes, headers={'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Webhook-Signature': sig}, method='POST')\n"
+                            "    try:\n"
+                            "        with opener.open(req, timeout=5.0) as resp:\n"
+                            "            return resp.status, json.loads(resp.read().decode('utf-8'))\n"
+                            "    except urllib.error.HTTPError as exc:\n"
+                            "        try:\n"
+                            "            return exc.code, json.loads(exc.read().decode('utf-8'))\n"
+                            "        finally:\n"
+                            "            exc.close()\n\n"
                             "class ExternalIntegrationsParityTest(unittest.TestCase):\n"
                             "    def test_webhook_hmac_and_idempotency_parity(self):\n"
                             f"        inv = json.loads(pathlib.Path({str(mig / 'audit' / 'inventory.json')!r}).read_text())\n"
-                            "        self.assertEqual(inv.get('webhooks', {}).get('inbound_routes', []), [])\n"
-                            "        sig = hmac.new(b'whsec_test', b'{\"id\":\"evt_1\"}', hashlib.sha256).hexdigest()\n"
-                            "        self.assertTrue(hmac.compare_digest(sig, hmac.new(b'whsec_test', b'{\"id\":\"evt_1\"}', hashlib.sha256).hexdigest()))\n",
+                            "        inbound = inv.get('webhooks', {}).get('inbound_routes', [])\n"
+                            "        self.assertTrue(any('webhooks/orders' in str(r) for r in inbound), inbound)\n"
+                            f"        targets = [('php', {php_url!r}, {php_dsn!r}), ('go', {go_url!r}, {go_dsn!r}), ('rust', {rust_url!r}, {rust_dsn!r})]\n"
+                            "        evt_id = f'evt_m61_{uuid.uuid4().hex[:10]}'\n"
+                            "        evt_body = json.dumps({'event_id': evt_id, 'order_sku': 'ORD-1'}).encode('utf-8')\n"
+                            "        good_sig = hmac.new(b'whsec_m38_live_secret', evt_body, hashlib.sha256).hexdigest()\n"
+                            "        for name, base, dsn in targets:\n"
+                            "            bad_st, _ = _post_wh(f'{base}/api/webhooks/orders', evt_body, 'deadbeef')\n"
+                            "            self.assertEqual(bad_st, 401, f'{name} accepted invalid webhook signature')\n"
+                            "            st1, b1 = _post_wh(f'{base}/api/webhooks/orders', evt_body, good_sig)\n"
+                            "            self.assertEqual(st1, 201, f'{name} valid webhook failed: {st1} {b1}')\n"
+                            "            self.assertFalse(b1['duplicate'])\n"
+                            "            st2, b2 = _post_wh(f'{base}/api/webhooks/orders', evt_body, good_sig)\n"
+                            "            self.assertEqual(st2, 200, f'{name} duplicate webhook failed: {st2} {b2}')\n"
+                            "            self.assertTrue(b2['duplicate'])\n"
+                            f"            cnt = subprocess.run([{psql_bin!r}, dsn, '-At', '-c', f\"SELECT COUNT(*) FROM webhook_events WHERE event_id = '{{evt_id}}';\"], check=True, capture_output=True, text=True).stdout.strip()\n"
+                            "            self.assertEqual(cnt, '1', f'{name} persisted duplicate rows: {cnt}')\n",
                             encoding="utf-8",
                         )
                         probe_res = state_mod.execute_state_probe(

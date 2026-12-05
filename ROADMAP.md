@@ -760,3 +760,35 @@ This roadmap tracks pending improvements and hardening items after the initial M
 
 ### 71. M60 — P2: Complex Real-World Legacy Laravel Corpus Benchmark
 - **Status**: `[x]` Implemented (`tests/test_m59_m60_streaming_and_legacy_corpus.py`) — Added multi-feature legacy ERP benchmark combining extended `users` table (`tenant_id`, `account_type`, `is_active`, composite unique), UUID PKs, FKs with `cascadeOnDelete`, nullable/conditional/signed integer validation (`min:-500`), `JSON`, Sanctum route group, queued jobs, webhook routes, safe generation, live `go build ./...`, and compatibility ledger checks.
+
+---
+
+## Verification & Parity Hardening (M61–M67)
+
+### 72. M61 — P0: Real Live HTTP Storage & Inbound Webhook Parity Probes
+- **Status**: `[x]` Implemented (`tests/test_m38_real_laravel_postgres_migration.py`) — Replaced M38 local-directory storage & static HMAC checks with real `POST /api/files`, `GET /api/files/signed`, and `POST /api/webhooks/orders` (`webhook_events` table, HMAC-SHA256 + constant-time verification, unique `event_id` idempotency) across Composer Laravel PHP and compiled Go/Rust targets, verifying live HTTP multipart upload, binary download, signed URL expiration/tamper `403`, cross-runtime PHP→Go/Rust signed URL verification, webhook `401`/`201`/`200` idempotency, and PostgreSQL side effects (`count = 1`).
+- **Priority**: P0
+
+### 73. M62 — P0: Fail-Closed Rollback Verification Callbacks
+- **Status**: `[x]` Implemented (`engine/deployment-generator/generator.py`, `tests/test_m56_m57_session_queue_sanctum_and_rollback.py`) — Removed optimistic `None`-callback defaults in `rehearse_full_production_rollback()` (`reprocess_queue_fn`, `verify_session_fn`, `verify_schema_revert_fn`); missing callbacks now leave step flags `False`, populate `missing_callbacks`, set `status="unverified"`, `rollback_tested=False`, and `exit_code=1`, while live M57 rehearsals execute explicit schema-compatibility callbacks.
+- **Priority**: P0
+
+### 74. M63 — P0: Genuine Composer-Installed Laravel Legacy ERP Behavioral Parity Benchmark
+- **Status**: `[x]` Implemented (`engine/target-adapters/scaffold_target.py`, `tests/test_m59_m60_streaming_and_legacy_corpus.py`) — Fixed `_collect_rules_for_table()` underscored request normalization (`ledger_entries` matching `StoreLedgerEntryRequest.php`), excluded generated columns (`stored_as`/`generated_as`/`virtual_as`) from `writable_cols`, added Rust `#[key]` attribution for non-`id` primary keys, and added `test_m63_genuine_legacy_laravel_erp_behavioral_parity` running a real Composer-installed `laravel/laravel` PHP app and compiled Go target side-by-side against PostgreSQL 16 (shared accounts, ledger entries, HTTP `422` validation, `201` writes, SQLite→PG state comparison).
+- **Priority**: P0
+
+### 75. M64 — P1: Typed Conditional Validation & Fail-Closed Incomplete Foreign Key Metadata
+- **Status**: `[x]` Implemented (`engine/target-adapters/scaffold_target.py`, `tests/test_m53_m54_m55_schema_validation_and_safe_writes.py`) — Replaced string-assuming Go validation generation with type-aware expressions (`required_if`, `required_unless`, `required_with`, `required_without`, `required_without_all`, `exclude_if`, `exclude_unless`, `prohibited_if`, `prohibits`, decimal `min`/`max`, tenant-scoped/ignored `unique`) and removed `"id"` guessing in `_normalize_foreign_keys()`, marking incomplete/arity-mismatched foreign keys as `incomplete=True, status="unsupported"` with `UNSUPPORTED_INCOMPLETE_FK` markers.
+- **Priority**: P1
+
+### 76. M65 — P1: Live PostgreSQL 16 & MySQL 8 Schema Execution, Constraint Enforcement & Rollback
+- **Status**: `[x]` Implemented (`engine/target-adapters/scaffold_target.py`, `tests/test_m65_live_schema_execution.py`, `tests/test_m43_mysql_ddl_freeze_and_rw_split.py`) — Executed generated Go and Rust migrations live against PostgreSQL 16 (`lm_m65_go`, `lm_m65_rust`) and Go migrations against MySQL 8.0.36 (`lm_m65_mysql`), inspecting resulting catalogs (`snapshot_postgres`, `snapshot_mysql`), validating generated `abs_delta` columns, partial unique indexes (`WHERE deleted_at IS NULL`), `CHECK` constraints, composite FK rejections, Go vs Rust catalog comparison, and clean drop + re-migrate rollback.
+- **Priority**: P1
+
+### 77. M66 — P1: Cross-Engine, Composite-PK & Snapshot-Consistent Streaming Database Comparison
+- **Status**: `[x]` Implemented (`engine/database-comparator/compare_database.py`, `tests/test_m59_m60_streaming_and_legacy_corpus.py`, `tests/test_m43_mysql_ddl_freeze_and_rw_split.py`) — Upgraded `stream_compare_tables()` and `compare-stream` CLI (`--source-driver`, `--target-driver`, composite `--pk`) with independent source/target engines (`sqlite`, `pgsql`, `mysql`), lexicographic composite keyset cursors, persistent repeatable-read snapshot sessions (`sqlite_snapshot_tx`, `pgsql_repeatable_read_read_only`, `mysql_repeatable_read_consistent_snapshot`), `boolean_columns` normalization, and empty-table fail-closed `ValueError` rejection, verified live across SQLite↔PostgreSQL, SQLite↔MySQL, and MySQL↔MySQL.
+- **Priority**: P1
+
+### 78. M67 — P1: Configurable Inventory-Derived Fingerprints, Rust Schema Parity & All-Job `--fail-on-skip` CI
+- **Status**: `[x]` Implemented (`engine/checkpoint-manager/state_manager.py`, `tests/test_m51_m52_drift_locks_and_evidence.py`, `tests/test_m67_rust_schema_parity.py`, `scripts/ci_run_suite.py`, `.github/workflows/ci.yml`) — Added `_resolve_fingerprint_patterns()` (honoring `.laravel-migrate/fingerprint-config.json` and `audit/inventory.json` `custom_source_dirs` like `Modules/`, `packages/`, `src/`, plus YAML/TOML/JSON/Makefile/scripts/SQL/certs), `_compute_nonsecret_config_digest()` with secret redaction, Rust complex schema/deferred FK/generated-column parity (`cargo check`), per-suite test count publishing, `--exclude-tests`, and `--fail-on-skip` enforcement across all 5 CI jobs (`python-engine`, `go-framework`, `rust-framework`, `live-postgres-docker-and-php-interop`, `live-mysql-integration`).
+- **Priority**: P1

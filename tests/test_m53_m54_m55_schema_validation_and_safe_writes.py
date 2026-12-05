@@ -258,6 +258,187 @@ class TestM53M54M55SchemaValidationAndSafeWrites(unittest.TestCase):
             self.assertEqual(len(backups), 1)
             self.assertEqual(backups[0].read_text(encoding="utf-8"), custom_routes)
 
+    def test_m64_typed_conditional_validation_and_incomplete_fk_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            audit_dir = ws / ".laravel-migrate" / "audit"
+            audit_dir.mkdir(parents=True, exist_ok=True)
+            (audit_dir / "inventory.json").write_text(
+                json.dumps(
+                    {
+                        "routes": [
+                            {"method": "GET", "uri": "/api/policies", "controller": "PolicyController@index"},
+                            {"method": "POST", "uri": "/api/policies", "controller": "PolicyController@store"},
+                        ],
+                        "request_rules": {
+                            "StorePolicyRequest": {
+                                "tenant_id": "required|integer|min:1",
+                                "status_code": "required|integer",
+                                "is_override": "required|boolean",
+                                "opt_flag": "nullable|boolean",
+                                "opt_code": "nullable|integer",
+                                "reason": "nullable|required_if:status_code,1|required_unless:is_override,false|required_with:opt_code|required_without:fallback_ref|required_without_all:opt_code,fallback_ref",
+                                "override_note": "nullable|required_if:is_override,true|exclude_if:status_code,0|prohibited_if:opt_flag,false",
+                                "fallback_ref": "nullable|string|exclude_unless:status_code,2|prohibits:override_note",
+                                "slug": "required|string|unique:policies,slug,42,custom_pk,tenant_id,1",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (audit_dir / "database.json").write_text(
+                json.dumps(
+                    {
+                        "effective_schema": {
+                            "policies": {
+                                "primary_key": ["id"],
+                                "columns": {
+                                    "id": {"type": "BIGINT", "notnull": True},
+                                    "tenant_id": {"type": "BIGINT", "notnull": True},
+                                    "account_id": {"type": "BIGINT", "notnull": True},
+                                    "status_code": {"type": "INTEGER", "notnull": True},
+                                    "is_override": {"type": "BOOLEAN", "notnull": True},
+                                    "opt_flag": {"type": "BOOLEAN", "notnull": False},
+                                    "opt_code": {"type": "INTEGER", "notnull": False},
+                                    "reason": {"type": "VARCHAR(255)", "notnull": False},
+                                    "override_note": {"type": "VARCHAR(255)", "notnull": False},
+                                    "fallback_ref": {"type": "VARCHAR(128)", "notnull": False},
+                                    "slug": {"type": "VARCHAR(128)", "notnull": True},
+                                },
+                                "foreign_keys": [
+                                    {"columns": ["account_id"], "table": "accounts"}
+                                ],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            go_dir = ws / "policy-go"
+            if shutil.which("laravel") and shutil.which("go"):
+                net_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
+                subprocess.run(["laravel", "new", "policy-go", "--go"], cwd=str(ws), env=net_env, check=True, capture_output=True)
+            else:
+                (go_dir / "database" / "migrations").mkdir(parents=True)
+                (go_dir / "go.mod").write_text("module policygo\n\ngo 1.25.0\n", encoding="utf-8")
+                (go_dir / "database" / "migrations" / "migrations.go").write_text(
+                    'package migrations\nimport "go.laravel.com/db"\nvar All = []db.Migration{}\n',
+                    encoding="utf-8",
+                )
+
+            res_go = scaffold_mod.generate_from_audit(audit_dir, go_dir, "go", allow_overwrite=True)
+            # 1) Incomplete FK must NEVER guess .References("accounts", "id")
+            self.assertEqual(len(res_go["incomplete_foreign_keys"]), 1, res_go)
+            self.assertEqual(res_go["incomplete_foreign_keys"][0]["status"], "unsupported")
+            pol_mig = next((go_dir / "database" / "migrations").glob("*create_policies_table.go")).read_text(encoding="utf-8")
+            self.assertNotIn('.References("accounts"', pol_mig)
+            self.assertIn("UNSUPPORTED_INCOMPLETE_FK", pol_mig)
+            self.assertFalse((go_dir / "database" / "migrations" / "9999_12_31_000001_add_deferred_foreign_keys.go").exists())
+
+            # 2) Typed conditional validation emits int64/bool comparisons, NOT string != ""!
+            pol_h = (go_dir / "handlers" / "policies" / "policies.go").read_text(encoding="utf-8")
+            self.assertIn("f.StatusCode == int64(1)", pol_h)
+            self.assertIn("!(f.IsOverride == false)", pol_h)
+            self.assertIn("f.OptCode != nil", pol_h)
+            self.assertIn("f.FallbackRef == nil", pol_h)
+            self.assertIn("f.OptCode == nil && f.FallbackRef == nil", pol_h)
+            self.assertIn("(*f.OptFlag) == false", pol_h)
+            self.assertIn("f.FallbackRef != nil", pol_h)
+            self.assertIn('rule.Unique("policies", "slug").Where("tenant_id", f.TenantID).WhereGroup', pol_h)
+            self.assertNotIn('f.StatusCode == "1"', pol_h)
+            self.assertNotIn('f.OptCode != ""', pol_h)
+
+            if shutil.which("laravel") and shutil.which("go"):
+                net_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
+                bld = subprocess.run(["go", "build", "./..."], cwd=str(go_dir), env=net_env, capture_output=True, text=True, check=False)
+                self.assertEqual(bld.returncode, 0, f"M64 typed validation Go compile failed:\n{bld.stderr}\n{bld.stdout}")
+
+            # 3) Rust incomplete FK fail-closed check too
+            rust_dir = ws / "policy-rust"
+            rust_dir.mkdir()
+            res_rs = scaffold_mod.generate_from_audit(audit_dir, rust_dir, "rust", allow_overwrite=True)
+            self.assertEqual(len(res_rs["incomplete_foreign_keys"]), 1)
+            rs_mig = next((rust_dir / "database" / "migrations").glob("*create_policies_table.rs")).read_text(encoding="utf-8")
+            self.assertIn("UNSUPPORTED_INCOMPLETE_FK", rs_mig)
+            self.assertNotIn('.references("accounts"', rs_mig)
+
+    def test_m67_rust_complex_schema_generation_parity_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            audit_dir = self._write_complex_audit(ws)
+            go_dir = ws / "app-go"
+            rust_dir = ws / "app-rust"
+            (go_dir / "database" / "migrations").mkdir(parents=True)
+            (rust_dir / "database" / "migrations").mkdir(parents=True)
+
+            res_go = scaffold_mod.generate_from_audit(
+                audit_dir,
+                go_dir,
+                "go",
+                allow_overwrite=True,
+                approved_route_removals=["GET /api/legacy-export"],
+            )
+            res_rs = scaffold_mod.generate_from_audit(
+                audit_dir,
+                rust_dir,
+                "rust",
+                allow_overwrite=True,
+                approved_route_removals=["GET /api/legacy-export"],
+            )
+            self.assertEqual(res_go["kind"], "go")
+            self.assertEqual(res_rs["kind"], "rust")
+
+            rs_migs = sorted((rust_dir / "database" / "migrations").glob("*.rs"))
+            combined_rs = "\n".join(p.read_text(encoding="utf-8") for p in rs_migs)
+            self.assertIn("tenants_active_slug_uidx", combined_rs)
+            self.assertIn("accounts_lookup_idx", combined_rs)
+            self.assertIn("accounts_tenant_code_def", combined_rs)
+            self.assertIn("adjustments_kind_nonempty", combined_rs)
+            self.assertIn("deferrable", combined_rs.lower())
+            self.assertIn("2026_12_05_900001_extend_users_table.rs", [p.name for p in rs_migs])
+            self.assertIn("9999_12_31_000001_add_deferred_foreign_keys.rs", [p.name for p in rs_migs])
+            self.assertEqual(
+                {r["route"]: r["status"] for r in res_rs["route_mappings"]},
+                {r["route"]: r["status"] for r in res_go["route_mappings"]},
+            )
+
+            # Verify generated column (`stored_as`), expression index, and explicit CURRENT_TIMESTAMP default in Rust migrations
+            extra_audit = ws / "extra_audit"
+            extra_audit.mkdir(parents=True)
+            (extra_audit / "inventory.json").write_text(json.dumps({"routes": []}), encoding="utf-8")
+            (extra_audit / "database.json").write_text(
+                json.dumps(
+                    {
+                        "effective_schema": {
+                            "metrics": {
+                                "primary_key": ["id"],
+                                "columns": {
+                                    "id": {"type": "BIGINT", "notnull": True},
+                                    "slug": {"type": "VARCHAR(64)", "notnull": True},
+                                    "delta": {"type": "INTEGER", "notnull": True},
+                                    "abs_delta": {"type": "INTEGER", "notnull": False, "stored_as": "ABS(delta)"},
+                                    "recorded_at": {"type": "TIMESTAMP", "notnull": True, "default": "CURRENT_TIMESTAMP"},
+                                },
+                                "indexes": [
+                                    {"columns": [], "expressions": ["lower(slug)"], "unique": False, "name": "metrics_lower_slug_idx"}
+                                ],
+                                "foreign_keys": [],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            extra_rs = ws / "extra-rust"
+            (extra_rs / "database" / "migrations").mkdir(parents=True)
+            scaffold_mod.generate_from_audit(extra_audit, extra_rs, "rust", allow_overwrite=True)
+            m_rs = next((extra_rs / "database" / "migrations").glob("*create_metrics_table.rs")).read_text(encoding="utf-8")
+            self.assertIn("stored_as(", m_rs)
+            self.assertIn("use_current()", m_rs)
+            self.assertIn("metrics_lower_slug_idx", m_rs)
+
 
 if __name__ == "__main__":
     unittest.main()
