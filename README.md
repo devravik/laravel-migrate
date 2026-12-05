@@ -108,11 +108,11 @@ Everything needed for real production Laravel applications—not toy CRUD demos:
 - **Third-Party Package Advisor & Informed Approval Gate**
   - Maps Composer dependencies to Go/Rust replacements, optionally queries **`proxy.golang.org` & `crates.io`** for latest versions (`--check-versions`), and emits concrete fallback strategies (custom native build, ecosystem library, sidecar service, or defer) when no 1:1 equivalent exists.
   - Enforces explicit plan + package sign-off (`approve-plan`) and out-of-plan confirmation (`propose-scope-change --confirm`) directly via lifecycle hooks.
-- **Data-Format, Crypto & Frontend Stack Awareness**
-  - Audits polymorphic `*_type` FQCN risks vs `Relation::enforceMorphMap`, `encrypted` model casts & `Crypt`, `$2y$` bcrypt / Argon2id / Sanctum / Passport tokens, signed URLs (`URL::temporarySignedRoute`), `SoftDeletes`, PHP `serialize()` queue/session surfaces, Inertia/Livewire/Vite protocols, `RateLimiter::for`, reference seeders, `lang/`, and `DB::raw` / trigger / view hazards.
-- **Strict Laravel Differential Parity & Cutover Readiness**
-  - Catches subtle Go/Rust regressions: `null` slices vs `[]`, decimal string scale truncation (`"19.90"` vs `19.9`), `422` `{message, errors}` validation envelopes, pagination envelopes, CORS / `Cache-Control` / rate-limit headers, and `Set-Cookie` security flags (`HttpOnly`, `SameSite`, `Secure`).
-  - Generates multi-stage `Dockerfile`, `docker-compose.yml`, `production.env.example` (secret-redacted), `systemd` unit, queue-specific `worker.conf`, schedule-annotated `cron`, health checks (`/up`), `rollback.md`, and an app-specific `cutover-checklist.md`.
+- **Data-Format, Crypto, Multi-Tenancy & API Serialization Awareness**
+  - Audits polymorphic `*_type` FQCN risks vs `Relation::enforceMorphMap`, `encrypted` model casts & `Crypt`, `$2y$` bcrypt / Argon2id / Sanctum / Passport tokens, signed URLs (`URL::temporarySignedRoute`), `SoftDeletes`, PHP `serialize()` queue/session surfaces, Inertia/Livewire/Vite protocols, `RateLimiter::for`, reference seeders, `lang/`, `DB::raw` / trigger / view hazards, Eloquent API Resources (`JsonResource` / `whenLoaded`), model `$hidden`/`$appends`/`$with`, `HasUuids`/`HasUlids`, multi-DB read/write splits, and multi-tenancy scoping (`tenant_scope_missing`).
+- **Strict Laravel Differential Parity, Shadow Replay & Cutover Readiness**
+  - Catches subtle Go/Rust regressions: `null` slices vs `[]`, decimal string scale truncation (`"19.90"` vs `19.9`), `422` `{message, errors}` validation envelopes, pagination envelopes, CORS / `Cache-Control` / rate-limit headers, `Set-Cookie` security flags (`HttpOnly`, `SameSite`, `Secure`), multipart file uploads, binary/CSV `Content-Disposition` downloads, and `/broadcasting/auth` channels.
+  - Supports read-only `shadow-replay` against live PHP vs Go/Rust endpoints, 1:1 PHPUnit/Pest -> Go/Rust test-case coverage tracking, `crates.io` license/yanked inspection, and generates multi-stage `Dockerfile`, `docker-compose.yml`, `production.env.example` (secret-redacted), `systemd` unit, queue-specific `worker.conf`, schedule-annotated `cron`, health checks (`/up`), native target `ci/ci.yml`, `rollback.md`, and `cutover-checklist.md`.
 
 ---
 
@@ -178,14 +178,14 @@ laravel-migrate/
 │   └── reporting/parity_report.py           # Parity report aggregator & state reconciler
 ├── scripts/                                 # CLI wrappers, DB snapshotting & install-agents.sh
 ├── references/                              # Continuity, Pragmatic SOLID, parity & security specs
-├── ROADMAP.md                               # Completed Phase 1–3 implementation roadmap
-└── tests/                                   # 35 automated unit & integration tests
+├── ROADMAP.md                               # Completed Phase 1–4 implementation roadmap
+└── tests/                                   # 40 automated unit & integration tests
 ```
 
 ### Local Validation Commands
 
 ```bash
-# Run full automated test suite (35 unit & integration tests)
+# Run full automated test suite (40 unit & integration tests)
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # Check shell script syntax
