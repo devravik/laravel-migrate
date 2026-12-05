@@ -25,7 +25,7 @@ jobs:
           python-version: "3.13"
 
       - name: Run Python unit & integration tests
-        run: python3 -m unittest discover -s tests -p "test_*.py" -v
+        run: python3 scripts/ci_run_suite.py --job-name "python-engine"
 
       - name: Check Bash script syntax
         run: bash -n scripts/*.sh
@@ -54,9 +54,21 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: "1.25"
+          cache: false
 
-      - name: Run compiled Go E2E verification
-        run: python3 -m unittest tests.test_e2e_real_laravel_migration.TestRealCompiledE2EMigration.test_e2e_php_source_to_compiled_go_binary_and_sqlite_parity -v
+      - name: Install Laravel CLI for live Go scaffold compilation
+        run: |
+          echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
+          curl -fsSL https://laravel.com/install.sh | LARAVEL_CLI_NO_MODIFY_PATH=1 sh
+          echo "$HOME/.laravel/bin" >> "$GITHUB_PATH"
+          "$HOME/.laravel/bin/laravel" --version
+
+      - name: Run compiled Go E2E & complex schema build verification
+        run: >-
+          python3 scripts/ci_run_suite.py --fail-on-skip --job-name "go-framework"
+          tests.test_e2e_real_laravel_migration.TestRealCompiledE2EMigration.test_e2e_php_source_to_compiled_go_binary_and_sqlite_parity
+          tests.test_m53_m54_m55_schema_validation_and_safe_writes
+          tests.test_m42_m48_m49_corpus_frontend_and_ops
 
   rust-framework:
     runs-on: ubuntu-latest
@@ -73,7 +85,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run compiled Rust E2E verification
-        run: python3 -m unittest tests.test_e2e_real_laravel_migration.TestRealCompiledE2EMigration.test_e2e_compiled_rust_binary_differential_replay -v
+        run: >-
+          python3 scripts/ci_run_suite.py --fail-on-skip --job-name "rust-framework"
+          tests.test_e2e_real_laravel_migration.TestRealCompiledE2EMigration.test_e2e_compiled_rust_binary_differential_replay
 
   live-postgres-docker-and-php-interop:
     runs-on: ubuntu-latest
@@ -87,6 +101,15 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=5
@@ -109,17 +132,70 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: "1.25"
+          cache: false
 
-      - name: Install PostgreSQL client tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Run live PHP & Composer Laravel framework interop tests
+      - name: Install PostgreSQL client & Laravel CLI
+        run: |
+          echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+          curl -fsSL https://laravel.com/install.sh | LARAVEL_CLI_NO_MODIFY_PATH=1 sh
+          echo "$HOME/.laravel/bin" >> "$GITHUB_PATH"
+          "$HOME/.laravel/bin/laravel" --version
+
+      - name: Run live PHP, PostgreSQL, Redis, Docker, Sanctum, Queue, Eloquent & Rollback matrix (zero skips)
         env:
           TEST_LARAVEL_FRAMEWORK_INTEROP: "1"
-        run: python3 -m unittest tests.test_live_php_interop -v
-
-      - name: Run live PostgreSQL catalog/sequence parity & Docker runtime probe
-        env:
           TEST_POSTGRES_DSN: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+          TEST_REDIS_URL: redis://127.0.0.1:6379/0
           TEST_DOCKER_RUNTIME: "1"
-        run: python3 -m unittest tests.test_live_postgres_and_docker_runtime -v
+        run: >-
+          python3 scripts/ci_run_suite.py --fail-on-skip --job-name "live-postgres-docker-and-php-interop"
+          tests.test_live_php_interop
+          tests.test_live_postgres_and_docker_runtime
+          tests.test_m38_real_laravel_postgres_migration
+          tests.test_m39_sanctum_session_and_queue_e2e
+          tests.test_m40_compose_stack_and_non_root
+          tests.test_m41_dual_traffic_coexistence_and_rollback
+          tests.test_m45_m46_m47_db_eloquent_and_tenant_semantics
+          tests.test_m50_and_m35_orchestration_and_semantics
+          tests.test_m51_m52_drift_locks_and_evidence
+          tests.test_m53_m54_m55_schema_validation_and_safe_writes
+          tests.test_m56_m57_session_queue_sanctum_and_rollback
+          tests.test_m59_m60_streaming_and_legacy_corpus
+
+  live-mysql-integration:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0.36
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: laravel_app
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install MySQL client tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mysql-client
+
+      - name: Run live MySQL 8 DDL-freeze & RW-split suite (zero skips)
+        env:
+          TEST_MYSQL_DSN: mysql://root:root@127.0.0.1:3306/laravel_app
+        run: >-
+          python3 scripts/ci_run_suite.py --fail-on-skip --job-name "live-mysql-integration"
+          tests.test_m43_mysql_ddl_freeze_and_rw_split

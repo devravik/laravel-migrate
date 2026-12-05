@@ -10,11 +10,13 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -64,6 +66,132 @@ FINGERPRINT_PATTERNS = (
     "public/**/*",
     "tests/**/*.php",
 )
+
+
+_TARGET_FINGERPRINT_PATTERNS: dict[str, tuple[str, ...]] = {
+    "go": (
+        "go.mod",
+        "go.sum",
+        "**/*.go",
+        ".env.example",
+        "Dockerfile*",
+        "docker-compose*.yml",
+    ),
+    "rust": (
+        "Cargo.toml",
+        "Cargo.lock",
+        "**/*.rs",
+        ".env.example",
+        "Dockerfile*",
+        "docker-compose*.yml",
+    ),
+}
+
+
+def _digest_file_map(files: dict[str, str]) -> str:
+    return hashlib.sha256(
+        "\n".join(f"{k}:{files[k]}" for k in sorted(files)).encode("utf-8")
+    ).hexdigest()
+
+
+def compute_target_fingerprint(target_dir: Path, kind: str) -> dict[str, Any]:
+    """M51: Compute deterministic SHA-256 fingerprint of target Go/Rust source & config files."""
+    if kind not in _TARGET_FINGERPRINT_PATTERNS:
+        raise ValueError(f"Unsupported target kind: {kind}")
+    files: dict[str, str] = {}
+    root = target_dir.resolve()
+    for pattern in _TARGET_FINGERPRINT_PATTERNS[kind]:
+        for file_path in sorted(root.glob(pattern)):
+            if not file_path.is_file():
+                continue
+            rel = file_path.relative_to(root).as_posix()
+            if any(part in (".git", "vendor", "target", "node_modules") for part in Path(rel).parts):
+                continue
+            if rel not in files:
+                files[rel] = hashlib.sha256(file_path.read_bytes()).hexdigest()
+    return {
+        "schema_version": 1,
+        "target_kind": kind,
+        "target_path": str(root),
+        "generated_at": utc_now(),
+        "file_count": len(files),
+        "aggregate_sha256": _digest_file_map(files),
+        "files": files,
+    }
+
+
+def _write_target_fingerprint_unlocked(ws: Path, kind: str, target_dir: Path) -> dict[str, Any] | None:
+    if not target_dir.is_dir() or kind not in _TARGET_FINGERPRINT_PATTERNS:
+        return None
+    fp = compute_target_fingerprint(target_dir, kind)
+    atomic_write_json(ws / ".laravel-migrate" / "target-fingerprint.json", fp)
+    return fp
+
+
+def record_target_fingerprint(workspace: Path, kind: str | None = None) -> dict[str, Any]:
+    """Record or refresh .laravel-migrate/target-fingerprint.json under exclusive lock."""
+    ws = workspace.resolve()
+    with workspace_lock(ws, holder="target_fingerprint"):
+        state = load_state(ws)
+        k = str(kind or state.get("active_target") or "")
+        if k not in ("go", "rust"):
+            raise ValueError("No active Go or Rust target configured.")
+        t_info = (state.get("targets") or {}).get(k) or {}
+        t_path_raw = t_info.get("path")
+        if not t_path_raw or not Path(str(t_path_raw)).is_dir():
+            raise FileNotFoundError(f"Target directory not found for '{k}': {t_path_raw}")
+        fp = compute_target_fingerprint(Path(str(t_path_raw)), k)
+        atomic_write_json(ws / ".laravel-migrate" / "target-fingerprint.json", fp)
+        return fp
+
+
+def check_target_drift(workspace: Path, *, fail_closed: bool = False) -> dict[str, Any]:
+    """M51: Detect uncheckpointed modifications to the target Go/Rust codebase."""
+    ws = workspace.resolve()
+    fp_path = ws / ".laravel-migrate" / "target-fingerprint.json"
+    if not fp_path.is_file():
+        return {"has_drift": False, "configured": False, "added_files": [], "removed_files": [], "modified_files": []}
+    try:
+        saved = json.loads(fp_path.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict) or not isinstance(saved.get("files"), dict) or not saved.get("target_path") or not saved.get("target_kind"):
+            raise ValueError(f"Malformed target fingerprint: {fp_path}")
+        old_files: dict[str, str] = saved["files"]
+        expected_agg = _digest_file_map(old_files)
+        if saved.get("aggregate_sha256") != expected_agg:
+            raise ValueError(f"Corrupt target fingerprint digest in {fp_path}")
+        target_path = Path(str(saved["target_path"]))
+        if not target_path.is_dir():
+            raise FileNotFoundError(f"Target directory does not exist: {target_path}")
+        current = compute_target_fingerprint(target_path, str(saved["target_kind"]))
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, FileNotFoundError) as exc:
+        if fail_closed:
+            return {
+                "has_drift": True,
+                "drifted": True,
+                "configured": True,
+                "fingerprint_corrupt": True,
+                "error": str(exc),
+                "added_files": [],
+                "removed_files": [],
+                "modified_files": [],
+            }
+        raise
+    new_files: dict[str, str] = current.get("files", {})
+    added = sorted(set(new_files) - set(old_files))
+    removed = sorted(set(old_files) - set(new_files))
+    modified = sorted(k for k in (set(old_files) & set(new_files)) if old_files[k] != new_files[k])
+    drifted = bool(added or removed or modified)
+    return {
+        "has_drift": drifted,
+        "drifted": drifted,
+        "configured": True,
+        "target_kind": saved["target_kind"],
+        "saved_sha256": saved.get("aggregate_sha256"),
+        "current_sha256": current.get("aggregate_sha256"),
+        "added_files": added,
+        "removed_files": removed,
+        "modified_files": modified,
+    }
 
 
 def utc_now() -> str:
@@ -159,11 +287,12 @@ def workspace_lock(workspace: Path, holder: str = "agent", timeout_seconds: floa
                         f"Workspace lock held by another active migration process ({lock_file})"
                     )
                 time.sleep(0.02)
+        stale_meta_cleared = meta_file.is_file()
         atomic_write_json(
             meta_file,
             {"pid": os.getpid(), "holder": holder, "acquired_at": utc_now()},
         )
-        yield
+        yield {"stale_lock_cleared": stale_meta_cleared}
     finally:
         if acquired:
             try:
@@ -178,16 +307,21 @@ def workspace_lock(workspace: Path, holder: str = "agent", timeout_seconds: floa
         os.close(fd)
 
 
+def _mutate_state_unlocked(ws: Path, mutator: Any) -> dict[str, Any]:
+    """Read, mutate, bump revision, and atomically write state.json (caller MUST hold workspace_lock)."""
+    state = load_state(ws)
+    mutator(state)
+    state["state_revision"] = int(state.get("state_revision") or 0) + 1
+    state["updated_at"] = utc_now()
+    atomic_write_json(ws / ".laravel-migrate" / "state.json", state)
+    return state
+
+
 def save_state_locked(workspace: Path, mutator: Any, *, holder: str = "state_mutator", timeout_seconds: float = 5.0) -> dict[str, Any]:
     """Mutate .laravel-migrate/state.json safely under exclusive lock with monotonic state_revision."""
     ws = workspace.resolve()
     with workspace_lock(ws, holder=holder, timeout_seconds=timeout_seconds):
-        state = load_state(ws)
-        mutator(state)
-        state["state_revision"] = int(state.get("state_revision") or 0) + 1
-        state["updated_at"] = utc_now()
-        atomic_write_json(ws / ".laravel-migrate" / "state.json", state)
-        return state
+        return _mutate_state_unlocked(ws, mutator)
 
 
 def begin_feature_checkpoint(workspace: Path, feature_id: str, step_name: str, holder: str = "migrate") -> dict[str, Any]:
@@ -211,7 +345,12 @@ def begin_feature_checkpoint(workspace: Path, feature_id: str, step_name: str, h
             "pid": os.getpid(),
         }
 
-    st = save_state_locked(ws, _mutate, holder=holder)
+    with workspace_lock(ws, holder=holder):
+        st = _mutate_state_unlocked(ws, _mutate)
+        act_t = str(st.get("active_target") or "")
+        t_path_raw = ((st.get("targets") or {}).get(act_t) or {}).get("path") if act_t else None
+        if t_path_raw:
+            _write_target_fingerprint_unlocked(ws, act_t, Path(str(t_path_raw)))
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     with journal_path.open("a", encoding="utf-8") as jf:
         jf.write(json.dumps({"event": "begin", "feature_id": feature_id, "step": step_name, "ts": now}) + "\n")
@@ -244,7 +383,12 @@ def complete_feature_checkpoint(
         if isinstance(st.get("in_flight_checkpoint"), dict) and st["in_flight_checkpoint"].get("feature_id") == feature_id:
             st["in_flight_checkpoint"] = None
 
-    st = save_state_locked(ws, _mutate, holder=holder)
+    with workspace_lock(ws, holder=holder):
+        st = _mutate_state_unlocked(ws, _mutate)
+        act_t = str(st.get("active_target") or "")
+        t_path_raw = ((st.get("targets") or {}).get(act_t) or {}).get("path") if act_t else None
+        if t_path_raw:
+            _write_target_fingerprint_unlocked(ws, act_t, Path(str(t_path_raw)))
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     with journal_path.open("a", encoding="utf-8") as jf:
         jf.write(json.dumps({"event": "complete", "feature_id": feature_id, "step": step_name, "status": status, "ts": now}) + "\n")
@@ -254,59 +398,53 @@ def complete_feature_checkpoint(
 
 
 def resume_from_crash(workspace: Path) -> dict[str, Any]:
-    """M44: Recover from an interrupted migration, clearing orphaned temp files/stale locks and reporting resume order."""
+    """M44/M51: Recover from an interrupted migration inside exclusive lock, enforcing fail-closed source & target drift checks."""
     ws = workspace.resolve()
     mig = ws / ".laravel-migrate"
 
     cleaned_tmp: list[str] = []
-    for p in sorted(mig.glob(".state.json.*")):
-        if p.is_file():
-            try:
-                p.unlink()
-                cleaned_tmp.append(p.name)
-            except OSError:
-                pass
-
-    lock_info = inspect_workspace_lock(ws)
-    if lock_info["locked"]:
-        raise StateLockError("Cannot resume while active lock is still held by a running process.")
-
-    stale_lock_cleared = False
-    meta_file = mig / "progress" / "lock.json"
-    if lock_info["stale"] or meta_file.is_file():
-        try:
-            meta_file.unlink()
-            stale_lock_cleared = True
-        except OSError:
-            pass
 
     def _clear_inflight(st: dict[str, Any]) -> None:
         st["last_resumed_at"] = utc_now()
 
-    state = save_state_locked(ws, _clear_inflight, holder="crash_recovery")
-    features = state.get("features") or {}
-    active_target = state.get("active_target")
-    plan_order: list[str] = []
-    if active_target:
-        plan_p = mig / "plans" / str(active_target) / "plan.json"
-        if plan_p.is_file():
-            try:
-                plan_data = json.loads(plan_p.read_text(encoding="utf-8"))
-                plan_order = [str(f["feature_id"]) for f in (plan_data.get("features") or []) if f.get("feature_id")]
-            except (OSError, json.JSONDecodeError):
-                plan_order = []
+    with workspace_lock(ws, holder="crash_recovery") as lock_ctx:
+        for p in sorted(mig.glob(".state.json.*")):
+            if p.is_file():
+                try:
+                    p.unlink()
+                    cleaned_tmp.append(p.name)
+                except OSError:
+                    pass
 
-    all_ids = plan_order + [fid for fid in sorted(features) if fid not in plan_order]
-    completed = [fid for fid in all_ids if (features.get(fid) or {}).get("status") in ("implemented", "verified")]
-    interrupted = [fid for fid in all_ids if (features.get(fid) or {}).get("status") == "in_progress"]
-    in_flight = state.get("in_flight_checkpoint")
-    if isinstance(in_flight, dict) and in_flight.get("feature_id") and in_flight["feature_id"] not in interrupted and in_flight["feature_id"] not in completed:
-        interrupted.insert(0, str(in_flight["feature_id"]))
-    pending = [fid for fid in all_ids if fid not in completed and fid not in interrupted]
+        stale_lock_cleared = bool(lock_ctx.get("stale_lock_cleared")) if isinstance(lock_ctx, dict) else False
+        state = _mutate_state_unlocked(ws, _clear_inflight)
+        features = state.get("features") or {}
+        active_target = state.get("active_target")
+        plan_order: list[str] = []
+        if active_target:
+            plan_p = mig / "plans" / str(active_target) / "plan.json"
+            if plan_p.is_file():
+                try:
+                    plan_data = json.loads(plan_p.read_text(encoding="utf-8"))
+                    plan_order = [str(f["feature_id"]) for f in (plan_data.get("features") or []) if f.get("feature_id")]
+                except (OSError, json.JSONDecodeError):
+                    plan_order = []
 
-    drift = check_source_drift(ws)
+        all_ids = plan_order + [fid for fid in sorted(features) if fid not in plan_order]
+        completed = [fid for fid in all_ids if (features.get(fid) or {}).get("status") in ("implemented", "verified")]
+        interrupted = [fid for fid in all_ids if (features.get(fid) or {}).get("status") == "in_progress"]
+        in_flight = state.get("in_flight_checkpoint")
+        if isinstance(in_flight, dict) and in_flight.get("feature_id") and in_flight["feature_id"] not in interrupted and in_flight["feature_id"] not in completed:
+            interrupted.insert(0, str(in_flight["feature_id"]))
+        pending = [fid for fid in all_ids if fid not in completed and fid not in interrupted]
+
+        drift = check_source_drift(ws, fail_closed=True)
+        target_drift = check_target_drift(ws, fail_closed=True)
+
+    source_drifted = bool(drift.get("has_drift", True))
+    target_drifted = bool(target_drift.get("has_drift", False))
     return {
-        "resumable": not drift.get("drifted", False),
+        "resumable": (not source_drifted) and (not target_drifted),
         "cleaned_temp_files": cleaned_tmp,
         "stale_lock_cleared": stale_lock_cleared,
         "completed_features": completed,
@@ -315,12 +453,15 @@ def resume_from_crash(workspace: Path) -> dict[str, Any]:
         "next_feature_to_resume": (interrupted[0] if interrupted else (pending[0] if pending else None)),
         "in_flight_checkpoint": in_flight,
         "source_drift": drift,
+        "target_drift": target_drift,
         "state_revision": state.get("state_revision", 1),
     }
 
 
 def compute_source_fingerprint(source_dir: Path) -> dict[str, Any]:
     """Compute SHA-256 fingerprint of key Laravel PHP source files."""
+    if not source_dir.is_dir():
+        raise FileNotFoundError(f"Source directory does not exist: {source_dir}")
     files: dict[str, str] = {}
     for pattern in FINGERPRINT_PATTERNS:
         for file_path in sorted(source_dir.glob(pattern)):
@@ -331,9 +472,7 @@ def compute_source_fingerprint(source_dir: Path) -> dict[str, Any]:
                 digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
                 files[rel] = digest
 
-    aggregate = hashlib.sha256(
-        "\n".join(f"{k}:{files[k]}" for k in sorted(files)).encode("utf-8")
-    ).hexdigest()
+    aggregate = _digest_file_map(files)
 
     return {
         "schema_version": 1,
@@ -366,67 +505,75 @@ def init_workspace(
         (mig_dir / sub).mkdir(parents=True, exist_ok=True)
 
     state_path = mig_dir / "state.json"
-    existing: dict[str, Any] = {}
-    if state_path.is_file():
-        existing = json.loads(state_path.read_text(encoding="utf-8"))
+    with workspace_lock(ws, holder="init_workspace"):
+        existing: dict[str, Any] = {}
+        if state_path.is_file():
+            existing = json.loads(state_path.read_text(encoding="utf-8"))
 
-    now = utc_now()
-    resolved_source = (
-        str(source_path.resolve())
-        if source_path
-        else existing.get("source", {}).get("path")
-    )
+        now = utc_now()
+        resolved_source = (
+            str(source_path.resolve())
+            if source_path
+            else existing.get("source", {}).get("path")
+        )
 
-    targets = existing.get("targets", {"go": None, "rust": None})
-    if go_target:
-        targets["go"] = {"path": str(go_target.resolve()), "status": "detected"}
-    if rust_target:
-        targets["rust"] = {"path": str(rust_target.resolve()), "status": "detected"}
+        targets = existing.get("targets", {"go": None, "rust": None})
+        if go_target:
+            targets["go"] = {"path": str(go_target.resolve()), "status": "detected"}
+        if rust_target:
+            targets["rust"] = {"path": str(rust_target.resolve()), "status": "detected"}
 
-    state: dict[str, Any] = {
-        "schema_version": 1,
-        "workspace_root": str(ws),
-        "created_at": existing.get("created_at", now),
-        "updated_at": now,
-        "phase": existing.get("phase", "audited" if resolved_source else "initialized"),
-        "active_target": active_target or existing.get("active_target"),
-        "source": {
-            "path": resolved_source,
-            "framework": "laravel-php",
-        },
-        "targets": targets,
-        "milestones": existing.get(
-            "milestones",
-            {
-                "M1_audit": "completed" if resolved_source else "pending",
-                "M2_framework_intelligence": "pending",
-                "M3_contracts_and_verification": "pending",
-                "M4_go_migration": "pending",
-                "M5_rust_migration": "pending",
-                "M6_deployment_readiness": "pending",
+        state: dict[str, Any] = {
+            "schema_version": 1,
+            "workspace_root": str(ws),
+            "created_at": existing.get("created_at", now),
+            "updated_at": now,
+            "state_revision": int(existing.get("state_revision") or 0) + 1,
+            "phase": existing.get("phase", "audited" if resolved_source else "initialized"),
+            "active_target": active_target or existing.get("active_target"),
+            "source": {
+                "path": resolved_source,
+                "framework": "laravel-php",
             },
-        ),
-        "plan_approval": existing.get(
-            "plan_approval",
-            {
-                "status": "pending",
-                "target": None,
-                "plan_sha256": None,
-                "package_decisions": {},
-                "approved_at": None,
-            },
-        ),
-        "scope_changes": existing.get("scope_changes", []),
-        "features": existing.get("features", {}),
-    }
+            "targets": targets,
+            "milestones": existing.get(
+                "milestones",
+                {
+                    "M1_audit": "completed" if resolved_source else "pending",
+                    "M2_framework_intelligence": "pending",
+                    "M3_contracts_and_verification": "pending",
+                    "M4_go_migration": "pending",
+                    "M5_rust_migration": "pending",
+                    "M6_deployment_readiness": "pending",
+                },
+            ),
+            "plan_approval": existing.get(
+                "plan_approval",
+                {
+                    "status": "pending",
+                    "target": None,
+                    "plan_sha256": None,
+                    "package_decisions": {},
+                    "approved_at": None,
+                },
+            ),
+            "scope_changes": existing.get("scope_changes", []),
+            "features": existing.get("features", {}),
+        }
 
-    atomic_write_json(state_path, state)
+        atomic_write_json(state_path, state)
 
-    if source_path and source_path.is_dir():
-        fp = compute_source_fingerprint(source_path)
-        atomic_write_json(mig_dir / "source-fingerprint.json", fp)
+        if source_path and source_path.is_dir():
+            fp = compute_source_fingerprint(source_path)
+            atomic_write_json(mig_dir / "source-fingerprint.json", fp)
 
-    return state
+        act_t = str(state.get("active_target") or "")
+        if act_t in ("go", "rust"):
+            t_raw = ((state.get("targets") or {}).get(act_t) or {}).get("path")
+            if t_raw:
+                _write_target_fingerprint_unlocked(ws, act_t, Path(str(t_raw)))
+
+        return state
 
 
 def update_target(
@@ -440,17 +587,21 @@ def update_target(
         raise ValueError(f"Unsupported target kind: {kind}")
 
     ws = workspace.resolve()
-    state = load_state(ws)
-    state.setdefault("targets", {})[kind] = {
-        "path": str(target_path.resolve()),
-        "status": status,
-        "framework_version": framework_version,
-        "updated_at": utc_now(),
-    }
-    state["active_target"] = kind
-    state["updated_at"] = utc_now()
-    atomic_write_json(ws / ".laravel-migrate" / "state.json", state)
-    return state
+    resolved_tgt = target_path.resolve()
+
+    def _mut(state: dict[str, Any]) -> None:
+        state.setdefault("targets", {})[kind] = {
+            "path": str(resolved_tgt),
+            "status": status,
+            "framework_version": framework_version,
+            "updated_at": utc_now(),
+        }
+        state["active_target"] = kind
+
+    with workspace_lock(ws, holder="update_target"):
+        state = _mutate_state_unlocked(ws, _mut)
+        _write_target_fingerprint_unlocked(ws, kind, resolved_tgt)
+        return state
 
 
 def update_feature(
@@ -474,17 +625,17 @@ def update_feature(
         raise ValueError(f"Invalid status '{status}'. Expected one of: {sorted(allowed)}")
 
     ws = workspace.resolve()
-    state = load_state(ws)
-    features = state.setdefault("features", {})
-    features[feature_id] = {
-        "status": status,
-        "target": target or state.get("active_target"),
-        "notes": notes,
-        "updated_at": utc_now(),
-    }
-    state["updated_at"] = utc_now()
-    atomic_write_json(ws / ".laravel-migrate" / "state.json", state)
-    return state
+
+    def _mut(state: dict[str, Any]) -> None:
+        features = state.setdefault("features", {})
+        features[feature_id] = {
+            "status": status,
+            "target": target or state.get("active_target"),
+            "notes": notes,
+            "updated_at": utc_now(),
+        }
+
+    return save_state_locked(ws, _mut, holder="update_feature")
 
 
 def update_milestone(workspace: Path, milestone: str, status: str) -> dict[str, Any]:
@@ -493,33 +644,57 @@ def update_milestone(workspace: Path, milestone: str, status: str) -> dict[str, 
         raise ValueError(f"Invalid milestone status '{status}'. Expected one of: {sorted(allowed)}")
 
     ws = workspace.resolve()
-    state = load_state(ws)
-    state.setdefault("milestones", {})[milestone] = status
-    state["updated_at"] = utc_now()
-    atomic_write_json(ws / ".laravel-migrate" / "state.json", state)
-    return state
+
+    def _mut(state: dict[str, Any]) -> None:
+        state.setdefault("milestones", {})[milestone] = status
+
+    return save_state_locked(ws, _mut, holder="update_milestone")
 
 
-def check_source_drift(workspace: Path) -> dict[str, Any]:
-    """Compare live PHP source files against the stored source-fingerprint.json."""
+def check_source_drift(workspace: Path, *, fail_closed: bool = False) -> dict[str, Any]:
+    """Compare live PHP source files against stored source-fingerprint.json (M51 fail-closed option)."""
     ws = workspace.resolve()
     fp_path = ws / ".laravel-migrate" / "source-fingerprint.json"
-    if not fp_path.is_file():
-        raise FileNotFoundError(f"Fingerprint not found: {fp_path}")
+    try:
+        if not fp_path.is_file():
+            raise FileNotFoundError(f"Fingerprint not found: {fp_path}")
 
-    saved = json.loads(fp_path.read_text(encoding="utf-8"))
-    source_path = Path(saved["source_path"])
-    current = compute_source_fingerprint(source_path)
+        saved = json.loads(fp_path.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict) or not isinstance(saved.get("files"), dict) or not saved.get("source_path"):
+            raise ValueError(f"Malformed source fingerprint: {fp_path}")
+        old_files: dict[str, str] = saved["files"]
+        expected_agg = _digest_file_map(old_files)
+        if saved.get("aggregate_sha256") != expected_agg:
+            raise ValueError(f"Corrupt source fingerprint digest in {fp_path}")
 
-    old_files: dict[str, str] = saved.get("files", {})
+        source_path = Path(str(saved["source_path"]))
+        current = compute_source_fingerprint(source_path)
+    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        if fail_closed:
+            return {
+                "has_drift": True,
+                "drifted": True,
+                "fingerprint_corrupt": True,
+                "error": str(exc),
+                "saved_sha256": None,
+                "current_sha256": None,
+                "added_files": [],
+                "removed_files": [],
+                "modified_files": [],
+            }
+        raise
+
     new_files: dict[str, str] = current.get("files", {})
 
     added = sorted(set(new_files) - set(old_files))
     removed = sorted(set(old_files) - set(new_files))
     modified = sorted(k for k in (set(old_files) & set(new_files)) if old_files[k] != new_files[k])
+    drifted = bool(added or removed or modified)
 
     return {
-        "has_drift": bool(added or removed or modified),
+        "has_drift": drifted,
+        "drifted": drifted,
+        "fingerprint_corrupt": False,
         "saved_sha256": saved.get("aggregate_sha256"),
         "current_sha256": current.get("aggregate_sha256"),
         "added_files": added,
@@ -542,33 +717,33 @@ def approve_plan(
         raise ValueError(f"Unsupported target: {target}")
 
     ws = workspace.resolve()
-    state = load_state(ws)
     plan_path = ws / ".laravel-migrate" / "plans" / target / "plan.json"
-    if not plan_path.is_file():
-        raise FileNotFoundError(f"Migration plan not found: {plan_path}")
 
-    plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
-    existing_decisions = dict((state.get("plan_approval") or {}).get("package_decisions") or {})
-    merged_decisions = {**existing_decisions, **(package_decisions or {})}
+    def _mut(state: dict[str, Any]) -> None:
+        if not plan_path.is_file():
+            raise FileNotFoundError(f"Migration plan not found: {plan_path}")
 
-    required_pkgs = list(plan_data.get("decisions_required_packages") or [])
-    missing = [p for p in required_pkgs if not str(merged_decisions.get(p, "")).strip()]
-    if missing:
-        raise ValueError(
-            f"Developer decisions required before plan approval for packages: {missing}"
-        )
+        plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+        existing_decisions = dict((state.get("plan_approval") or {}).get("package_decisions") or {})
+        merged_decisions = {**existing_decisions, **(package_decisions or {})}
 
-    state["active_target"] = target
-    state["plan_approval"] = {
-        "status": "approved",
-        "target": target,
-        "plan_sha256": _plan_sha256(plan_path),
-        "package_decisions": merged_decisions,
-        "approved_at": utc_now(),
-    }
-    state["updated_at"] = utc_now()
-    atomic_write_json(ws / ".laravel-migrate" / "state.json", state)
-    return state
+        required_pkgs = list(plan_data.get("decisions_required_packages") or [])
+        missing = [p for p in required_pkgs if not str(merged_decisions.get(p, "")).strip()]
+        if missing:
+            raise ValueError(
+                f"Developer decisions required before plan approval for packages: {missing}"
+            )
+
+        state["active_target"] = target
+        state["plan_approval"] = {
+            "status": "approved",
+            "target": target,
+            "plan_sha256": _plan_sha256(plan_path),
+            "package_decisions": merged_decisions,
+            "approved_at": utc_now(),
+        }
+
+    return save_state_locked(ws, _mut, holder="approve_plan")
 
 
 def propose_scope_change(
@@ -584,42 +759,42 @@ def propose_scope_change(
         raise ValueError(f"Invalid scope change kind '{kind}'. Expected one of: {sorted(allowed_kinds)}")
 
     ws = workspace.resolve()
-    state = load_state(ws)
-    changes: list[dict[str, Any]] = list(state.get("scope_changes") or [])
 
-    updated = False
-    for entry in changes:
-        if entry.get("kind") == kind and entry.get("item") == item:
-            entry["reason"] = reason
-            entry["status"] = "confirmed" if confirm else "pending_confirmation"
-            entry["updated_at"] = utc_now()
-            updated = True
-            break
+    def _mut(state: dict[str, Any]) -> None:
+        changes: list[dict[str, Any]] = list(state.get("scope_changes") or [])
+        now = utc_now()
+        updated = False
+        for entry in changes:
+            if entry.get("kind") == kind and entry.get("item") == item:
+                entry["reason"] = reason
+                entry["status"] = "confirmed" if confirm else "pending_confirmation"
+                entry["updated_at"] = now
+                updated = True
+                break
 
-    if not updated:
-        changes.append(
-            {
-                "kind": kind,
-                "item": item,
-                "reason": reason,
-                "status": "confirmed" if confirm else "pending_confirmation",
-                "created_at": utc_now(),
-                "updated_at": utc_now(),
-            }
-        )
+        if not updated:
+            changes.append(
+                {
+                    "kind": kind,
+                    "item": item,
+                    "reason": reason,
+                    "status": "confirmed" if confirm else "pending_confirmation",
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            )
 
-    state["scope_changes"] = changes
-    if confirm:
-        approval = state.get("plan_approval") or {}
-        tgt = approval.get("target") or state.get("active_target")
-        if tgt:
-            plan_path = ws / ".laravel-migrate" / "plans" / str(tgt) / "plan.json"
-            if plan_path.is_file() and approval.get("status") == "approved":
-                approval["plan_sha256"] = _plan_sha256(plan_path)
-                state["plan_approval"] = approval
-    state["updated_at"] = utc_now()
-    atomic_write_json(ws / ".laravel-migrate" / "state.json", state)
-    return state
+        state["scope_changes"] = changes
+        if confirm:
+            approval = state.get("plan_approval") or {}
+            tgt = approval.get("target") or state.get("active_target")
+            if tgt:
+                plan_path = ws / ".laravel-migrate" / "plans" / str(tgt) / "plan.json"
+                if plan_path.is_file() and approval.get("status") == "approved":
+                    approval["plan_sha256"] = _plan_sha256(plan_path)
+                    state["plan_approval"] = approval
+
+    return save_state_locked(ws, _mut, holder="propose_scope_change")
 
 
 def check_plan_gate(workspace: Path, target: str | None = None) -> dict[str, Any]:
@@ -825,160 +1000,210 @@ def _safe_probe_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def _parse_probe_test_results(stdout: str, stderr: str) -> dict[str, Any]:
-    """Extract independent test framework assertions/cases/skips rather than trusting caller counts."""
-    combined = f"{stdout}\n{stderr}"
-    # 1) Explicit machine-readable probe result marker or pure JSON object
-    for ln in reversed(stdout.splitlines()):
-        cand = ln.strip()
-        if cand.startswith("LARAVEL_MIGRATE_PROBE_RESULT="):
-            cand = cand.split("=", 1)[1].strip()
-        if cand.startswith("{") and cand.endswith("}"):
-            try:
-                obj = json.loads(cand)
-                if isinstance(obj, dict) and isinstance(obj.get("assertions_total"), int):
-                    total = int(obj["assertions_total"])
-                    passed = int(obj.get("assertions_passed", 0))
-                    failed = int(obj.get("assertions_failed", max(0, total - passed)))
-                    skipped = int(obj.get("assertions_skipped", 0))
-                    return {
-                        "recognized": total > 0,
-                        "test_framework": str(obj.get("test_framework") or obj.get("framework") or "probe-json"),
-                        "assertions_total": total,
-                        "assertions_passed": passed,
-                        "assertions_failed": failed,
-                        "assertions_skipped": skipped,
-                        "test_cases": list(obj.get("test_cases") or []),
-                        "checks_verified": list(obj.get("checks_verified") or []),
-                    }
-            except json.JSONDecodeError:
-                pass
+_PYTHON_UNITTEST_HARNESS = r"""
+import importlib.util, json, os, pathlib, sys, unittest
 
-    # 2) Go `go test -json` streaming lines
-    go_pass, go_fail, go_skip, go_cases = 0, 0, 0, []
-    for ln in stdout.splitlines():
-        ls = ln.strip()
-        if ls.startswith("{") and '"Action"' in ls and '"Test"' in ls:
-            try:
-                ev = json.loads(ls)
-            except json.JSONDecodeError:
-                continue
-            act = ev.get("Action")
-            tname = ev.get("Test")
-            if tname and act in ("pass", "fail", "skip"):
-                go_cases.append({"name": tname, "outcome": act})
-                if act == "pass":
-                    go_pass += 1
-                elif act == "fail":
-                    go_fail += 1
-                else:
-                    go_skip += 1
-    if go_cases:
-        return {
-            "recognized": True,
-            "test_framework": "go-test-json",
-            "assertions_total": go_pass + go_fail + go_skip,
-            "assertions_passed": go_pass,
-            "assertions_failed": go_fail,
-            "assertions_skipped": go_skip,
-            "test_cases": go_cases,
-            "checks_verified": [],
-        }
+report_path = os.environ["_LM_PROBE_REPORT"]
+nonce = os.environ["_LM_PROBE_NONCE"]
+mode = os.environ["_LM_PROBE_MODE"]
+target = os.environ["_LM_PROBE_TARGET"]
+extra_args = json.loads(os.environ.get("_LM_PROBE_ARGS", "[]"))
 
-    # 3) Python unittest (`Ran N tests in ...` + `OK` / `FAILED`)
-    m_ut = re.search(r"Ran\s+(\d+)\s+tests?\s+in\s+[0-9.]+s", combined)
-    if m_ut:
-        total = int(m_ut.group(1))
-        skipped = 0
-        m_sk = re.search(r"skipped=(\d+)", combined)
-        if m_sk:
-            skipped = int(m_sk.group(1))
-        failed = 0
-        m_fl = re.search(r"failures=(\d+)", combined)
-        if m_fl:
-            failed += int(m_fl.group(1))
-        m_er = re.search(r"errors=(\d+)", combined)
-        if m_er:
-            failed += int(m_er.group(1))
-        passed_cnt = max(0, total - failed - skipped)
-        return {
-            "recognized": total > 0,
-            "test_framework": "python-unittest",
-            "assertions_total": total,
-            "assertions_passed": passed_cnt,
-            "assertions_failed": failed,
-            "assertions_skipped": skipped,
-            "test_cases": [],
-            "checks_verified": [],
-        }
+loader = unittest.TestLoader()
+if mode == "file":
+    p = pathlib.Path(target).resolve()
+    sys.path.insert(0, str(p.parent))
+    spec = importlib.util.spec_from_file_location("_lm_probe_mod", str(p))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to import probe module: {p}")
+    mod = importlib.util.module_from_spec(spec)
+    # Set module name != '__main__' so guarded unittest.main() blocks do not double-run
+    spec.loader.exec_module(mod)
+    suite = loader.loadTestsFromModule(mod)
+elif mode == "unittest_module":
+    suite = loader.loadTestsFromNames([target] + list(extra_args))
+else:
+    raise RuntimeError(f"Unsupported probe mode: {mode}")
 
-    # 4) Cargo test (`test result: ok. N passed; M failed; K ignored`)
-    m_cg = re.search(r"test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored", combined)
-    if m_cg:
-        p, f, sk = int(m_cg.group(2)), int(m_cg.group(3)), int(m_cg.group(4))
-        return {
-            "recognized": (p + f + sk) > 0,
-            "test_framework": "cargo-test",
-            "assertions_total": p + f + sk,
-            "assertions_passed": p,
-            "assertions_failed": f,
-            "assertions_skipped": sk,
-            "test_cases": [],
-            "checks_verified": [],
-        }
+cases = []
 
-    # 5) PHPUnit / Pest (`Tests: N, Assertions: M` or `OK (N tests, M assertions)`)
-    m_pu = re.search(r"OK\s*\((\d+)\s+tests?,\s*(\d+)\s+assertions?\)", combined)
-    if m_pu:
-        assertions = int(m_pu.group(2))
-        return {
-            "recognized": assertions > 0,
-            "test_framework": "phpunit",
-            "assertions_total": assertions,
-            "assertions_passed": assertions,
-            "assertions_failed": 0,
-            "assertions_skipped": 0,
-            "test_cases": [],
-            "checks_verified": [],
-        }
-    m_pu2 = re.search(r"Tests:\s*(\d+),\s*Assertions:\s*(\d+)", combined)
-    if m_pu2:
-        assertions = int(m_pu2.group(2))
-        failed_m = re.search(r"(?:Failures|Errors):\s*(\d+)", combined)
-        skipped_m = re.search(r"Skipped:\s*(\d+)", combined)
-        f = int(failed_m.group(1)) if failed_m else 0
-        sk = int(skipped_m.group(1)) if skipped_m else 0
-        return {
-            "recognized": assertions > 0,
-            "test_framework": "phpunit",
-            "assertions_total": assertions,
-            "assertions_passed": max(0, assertions - f - sk),
-            "assertions_failed": f,
-            "assertions_skipped": sk,
-            "test_cases": [],
-            "checks_verified": [],
-        }
+class _RecordingResult(unittest.TextTestResult):
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        tid = test.id()
+        parts = tid.split(".")
+        cases.append({
+            "name": tid,
+            "class_method": ".".join(parts[-2:]) if len(parts) >= 2 else tid,
+            "short_name": parts[-1],
+            "outcome": "passed",
+        })
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        tid = test.id()
+        parts = tid.split(".")
+        cases.append({
+            "name": tid,
+            "class_method": ".".join(parts[-2:]) if len(parts) >= 2 else tid,
+            "short_name": parts[-1],
+            "outcome": "failed",
+        })
+    def addError(self, test, err):
+        super().addError(test, err)
+        tid = test.id()
+        parts = tid.split(".")
+        cases.append({
+            "name": tid,
+            "class_method": ".".join(parts[-2:]) if len(parts) >= 2 else tid,
+            "short_name": parts[-1],
+            "outcome": "failed",
+        })
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        tid = test.id()
+        parts = tid.split(".")
+        cases.append({
+            "name": tid,
+            "class_method": ".".join(parts[-2:]) if len(parts) >= 2 else tid,
+            "short_name": parts[-1],
+            "outcome": "skipped",
+        })
 
-    # 6) Pytest (`N passed`, `M failed`, `K skipped`)
-    m_py_p = re.search(r"(\d+)\s+passed", combined)
-    if m_py_p:
-        p = int(m_py_p.group(1))
-        m_py_f = re.search(r"(\d+)\s+failed", combined)
-        m_py_s = re.search(r"(\d+)\s+skipped", combined)
-        f = int(m_py_f.group(1)) if m_py_f else 0
-        sk = int(m_py_s.group(1)) if m_py_s else 0
-        return {
-            "recognized": (p + f + sk) > 0,
-            "test_framework": "pytest",
-            "assertions_total": p + f + sk,
-            "assertions_passed": p,
-            "assertions_failed": f,
-            "assertions_skipped": sk,
-            "test_cases": [],
-            "checks_verified": [],
-        }
+runner = unittest.TextTestRunner(stream=sys.stderr, verbosity=2, resultclass=_RecordingResult)
+res = runner.run(suite)
+passed_cnt = sum(1 for c in cases if c["outcome"] == "passed")
+failed_cnt = len(res.failures) + len(res.errors)
+skipped_cnt = len(res.skipped)
+with open(report_path, "w", encoding="utf-8") as fh:
+    json.dump({
+        "nonce": nonce,
+        "runner": "python-unittest",
+        "tests_run": int(res.testsRun),
+        "assertions_total": len(cases),
+        "assertions_passed": passed_cnt,
+        "assertions_failed": failed_cnt,
+        "assertions_skipped": skipped_cnt,
+        "test_cases": cases,
+    }, fh)
+sys.exit(0 if res.wasSuccessful() and len(cases) > 0 and skipped_cnt == 0 else 1)
+"""
 
-    return {
+
+def register_probe_test_manifest(
+    workspace: Path,
+    boundaries_manifest: dict[str, dict[str, list[str]]],
+    *,
+    output_path: Path | None = None,
+) -> Path:
+    """M52: Register a trusted test-ID -> boundary-checks mapping inside .laravel-migrate/verification/."""
+    ws = workspace.resolve()
+    ver_dir = (ws / ".laravel-migrate" / "verification").resolve()
+    dest = output_path if output_path is not None else (ver_dir / "test-manifest.json")
+    if not dest.is_absolute():
+        dest = ws / dest
+    dest_resolved = dest.resolve()
+    if dest_resolved.parent != ver_dir and ver_dir not in dest_resolved.parents:
+        raise ValueError(f"Test manifest must reside inside .laravel-migrate/verification: {dest}")
+    atomic_write_json(
+        dest_resolved,
+        {"schema_version": 1, "boundaries": boundaries_manifest},
+    )
+    return dest_resolved
+
+
+def _load_probe_test_manifest(
+    ws: Path,
+    boundary_id: str,
+    probe_manifest: dict[str, Any] | None = None,
+    manifest_path: Path | None = None,
+) -> dict[str, list[str]]:
+    raw_obj: dict[str, Any] = {}
+    if probe_manifest is not None:
+        raw_obj = probe_manifest
+    else:
+        cand = manifest_path if manifest_path is not None else (ws / ".laravel-migrate" / "verification" / "test-manifest.json")
+        if not cand.is_absolute():
+            cand = ws / cand
+        if cand.is_file():
+            resolved, _, _ = _resolve_verification_artifact(ws, cand)
+            raw_obj = json.loads(resolved.read_text(encoding="utf-8"))
+    if not isinstance(raw_obj, dict):
+        return {}
+    if isinstance(raw_obj.get("boundaries"), dict):
+        b_map = raw_obj["boundaries"].get(boundary_id)
+        return {str(k): [str(c) for c in (v or [])] for k, v in (b_map or {}).items()} if isinstance(b_map, dict) else {}
+    if isinstance(raw_obj.get(boundary_id), dict):
+        return {str(k): [str(c) for c in (v or [])] for k, v in raw_obj[boundary_id].items()}
+    if all(isinstance(v, list) for v in raw_obj.values()):
+        return {str(k): [str(c) for c in (v or [])] for k, v in raw_obj.items()}
+    return {}
+
+
+def _detect_and_prepare_probe_command(command: list[str]) -> tuple[list[str], str, Path | None, str]:
+    """Rewrite known test runner invocations to emit tamper-resistant non-stdout reports; reject fake print scripts."""
+    exe = Path(command[0]).name
+    if exe.startswith("python"):
+        # Direct `.py` test file
+        if len(command) >= 2 and not command[1].startswith("-") and command[1].endswith(".py"):
+            fd, rep = tempfile.mkstemp(prefix=".lm-probe-ut-", suffix=".json")
+            os.close(fd)
+            nonce = secrets.token_hex(16)
+            return (
+                [command[0], "-c", _PYTHON_UNITTEST_HARNESS],
+                "python-unittest",
+                Path(rep),
+                json.dumps({"nonce": nonce, "mode": "file", "target": command[1], "args": command[2:]}),
+            )
+        # `python -m unittest ...`
+        if len(command) >= 4 and command[1] == "-m" and command[2] == "unittest":
+            fd, rep = tempfile.mkstemp(prefix=".lm-probe-ut-", suffix=".json")
+            os.close(fd)
+            nonce = secrets.token_hex(16)
+            return (
+                [command[0], "-c", _PYTHON_UNITTEST_HARNESS],
+                "python-unittest",
+                Path(rep),
+                json.dumps({"nonce": nonce, "mode": "unittest_module", "target": command[3], "args": command[4:]}),
+            )
+        # `python -m pytest ...`
+        if len(command) >= 3 and command[1] == "-m" and command[2] == "pytest":
+            fd, rep = tempfile.mkstemp(prefix=".lm-probe-junit-", suffix=".xml")
+            os.close(fd)
+            return (list(command) + [f"--junitxml={rep}"], "pytest", Path(rep), "")
+        # `python -c ...` or other non-test invocations NEVER pass structured verification
+        return (list(command), "unrecognized", None, "")
+
+    if exe == "pytest":
+        fd, rep = tempfile.mkstemp(prefix=".lm-probe-junit-", suffix=".xml")
+        os.close(fd)
+        return (list(command) + [f"--junitxml={rep}"], "pytest", Path(rep), "")
+
+    if exe == "phpunit" or (exe == "php" and len(command) >= 3 and command[1].endswith("artisan") and command[2] == "test"):
+        fd, rep = tempfile.mkstemp(prefix=".lm-probe-phpunit-", suffix=".xml")
+        os.close(fd)
+        return (list(command) + [f"--log-junit={rep}"], "phpunit", Path(rep), "")
+
+    if exe == "go" and len(command) >= 2 and command[1] == "test":
+        cmd = list(command)
+        if "-json" not in cmd:
+            cmd.insert(2, "-json")
+        return (cmd, "go-test-json", None, "")
+
+    if exe == "cargo" and len(command) >= 2 and command[1] == "test":
+        return (list(command), "cargo-test", None, "")
+
+    return (list(command), "unrecognized", None, "")
+
+
+def _collect_structured_probe_results(
+    runner_kind: str,
+    report_path: Path | None,
+    nonce: str,
+    stdout: str,
+    stderr: str,
+) -> dict[str, Any]:
+    """Parse real runner-produced files/events (never arbitrary stdout JSON or summary lines)."""
+    empty = {
         "recognized": False,
         "test_framework": "unrecognized",
         "assertions_total": 0,
@@ -986,8 +1211,143 @@ def _parse_probe_test_results(stdout: str, stderr: str) -> dict[str, Any]:
         "assertions_failed": 0,
         "assertions_skipped": 0,
         "test_cases": [],
-        "checks_verified": [],
     }
+    if runner_kind == "python-unittest" and report_path is not None and report_path.is_file():
+        try:
+            rep = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return empty
+        if not isinstance(rep, dict) or rep.get("nonce") != nonce:
+            return empty
+        cases = list(rep.get("test_cases") or [])
+        total = int(rep.get("assertions_total") or 0)
+        return {
+            "recognized": total > 0 and len(cases) > 0,
+            "test_framework": "python-unittest",
+            "assertions_total": total,
+            "assertions_passed": int(rep.get("assertions_passed") or 0),
+            "assertions_failed": int(rep.get("assertions_failed") or 0),
+            "assertions_skipped": int(rep.get("assertions_skipped") or 0),
+            "test_cases": cases,
+        }
+
+    if runner_kind in ("pytest", "phpunit") and report_path is not None and report_path.is_file():
+        try:
+            tree = ET.parse(report_path)
+            root = tree.getroot()
+        except (OSError, ET.ParseError):
+            return empty
+        cases = []
+        p_cnt, f_cnt, sk_cnt = 0, 0, 0
+        for tc in root.iter("testcase"):
+            cls = str(tc.attrib.get("classname") or "").strip()
+            name = str(tc.attrib.get("name") or "").strip()
+            full_id = f"{cls}.{name}" if cls else name
+            if tc.find("skipped") is not None:
+                outcome = "skipped"
+                sk_cnt += 1
+            elif tc.find("failure") is not None or tc.find("error") is not None:
+                outcome = "failed"
+                f_cnt += 1
+            else:
+                outcome = "passed"
+                p_cnt += 1
+            cases.append(
+                {
+                    "name": full_id,
+                    "class_method": f"{cls.split('.')[-1]}.{name}" if cls else name,
+                    "short_name": name,
+                    "outcome": outcome,
+                }
+            )
+        return {
+            "recognized": len(cases) > 0,
+            "test_framework": runner_kind,
+            "assertions_total": len(cases),
+            "assertions_passed": p_cnt,
+            "assertions_failed": f_cnt,
+            "assertions_skipped": sk_cnt,
+            "test_cases": cases,
+        }
+
+    if runner_kind == "go-test-json":
+        go_pass, go_fail, go_skip, go_cases = 0, 0, 0, []
+        for ln in stdout.splitlines():
+            ls = ln.strip()
+            if ls.startswith("{") and '"Action"' in ls and '"Test"' in ls:
+                try:
+                    ev = json.loads(ls)
+                except json.JSONDecodeError:
+                    continue
+                act = ev.get("Action")
+                tname = ev.get("Test")
+                if tname and act in ("pass", "fail", "skip"):
+                    go_cases.append({"name": tname, "class_method": tname, "short_name": tname, "outcome": "passed" if act == "pass" else ("failed" if act == "fail" else "skipped")})
+                    if act == "pass":
+                        go_pass += 1
+                    elif act == "fail":
+                        go_fail += 1
+                    else:
+                        go_skip += 1
+        return {
+            "recognized": len(go_cases) > 0,
+            "test_framework": "go-test-json",
+            "assertions_total": len(go_cases),
+            "assertions_passed": go_pass,
+            "assertions_failed": go_fail,
+            "assertions_skipped": go_skip,
+            "test_cases": go_cases,
+        }
+
+    if runner_kind == "cargo-test":
+        c_cases: list[dict[str, str]] = []
+        c_pass, c_fail, c_skip = 0, 0, 0
+        for ln in f"{stdout}\n{stderr}".splitlines():
+            m = re.match(r"^test\s+(\S+)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$", ln.strip())
+            if m:
+                tname, st = m.group(1), m.group(2)
+                outcome = "passed" if st == "ok" else ("failed" if st == "FAILED" else "skipped")
+                c_cases.append({"name": tname, "class_method": tname, "short_name": tname.split("::")[-1], "outcome": outcome})
+                if outcome == "passed":
+                    c_pass += 1
+                elif outcome == "failed":
+                    c_fail += 1
+                else:
+                    c_skip += 1
+        return {
+            "recognized": len(c_cases) > 0,
+            "test_framework": "cargo-test",
+            "assertions_total": len(c_cases),
+            "assertions_passed": c_pass,
+            "assertions_failed": c_fail,
+            "assertions_skipped": c_skip,
+            "test_cases": c_cases,
+        }
+
+    return empty
+
+
+def _map_tests_to_manifest_checks(
+    test_cases: list[dict[str, Any]],
+    manifest_map: dict[str, list[str]],
+) -> list[str]:
+    """Resolve verified boundary checks strictly from executed passing test cases listed in trusted manifest."""
+    verified: list[str] = []
+    for tc in test_cases:
+        if tc.get("outcome") != "passed":
+            continue
+        candidates = [
+            str(tc.get("name") or ""),
+            str(tc.get("class_method") or ""),
+            str(tc.get("short_name") or ""),
+        ]
+        for cand in candidates:
+            if not cand or cand not in manifest_map:
+                continue
+            for chk in manifest_map[cand]:
+                if chk not in verified:
+                    verified.append(chk)
+    return verified
 
 
 def _validate_evidence_artifact(
@@ -1119,7 +1479,9 @@ def execute_state_probe(
     workspace: Path,
     boundary_id: str,
     command: list[str],
-    checks_verified: list[str] | None = None,
+    *,
+    probe_manifest: dict[str, Any] | None = None,
+    manifest_path: Path | None = None,
     test_suite: str = "state-probe",
     is_rollback: bool = False,
     output_path: Path | None = None,
@@ -1128,7 +1490,7 @@ def execute_state_probe(
     destructive_approved: bool = False,
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Execute a real test command with timeout/process-group isolation & env scrubbing, parsing actual framework assertions."""
+    """Execute a genuine test runner command and derive boundary checks solely from a trusted test manifest."""
     if not command:
         raise ValueError("command must be non-empty")
     if boundary_id not in BOUNDARY_REQUIRED_CHECKS:
@@ -1155,6 +1517,8 @@ def execute_state_probe(
     if target_out.resolve().parent != ver_dir and ver_dir not in target_out.resolve().parents:
         raise ValueError(f"Probe output must reside inside .laravel-migrate/verification: {target_out}")
 
+    manifest_map = _load_probe_test_manifest(ws, boundary_id, probe_manifest=probe_manifest, manifest_path=manifest_path)
+
     bound_timeout = max(1, min(int(timeout_seconds), 300))
     max_bytes = 256_000
     started_at = utc_now()
@@ -1163,38 +1527,58 @@ def execute_state_probe(
     stderr_raw = ""
     exit_code = -1
 
-    proc = subprocess.Popen(
-        command,
-        cwd=str(ws),
-        env=_safe_probe_env(extra_env),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        out, err = proc.communicate(timeout=bound_timeout)
-        stdout_raw = (out or "")[:max_bytes]
-        stderr_raw = (err or "")[:max_bytes]
-        exit_code = int(proc.returncode)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except OSError:
-            proc.kill()
-        out, err = proc.communicate()
-        stdout_raw = (out or "")[:max_bytes]
-        stderr_raw = f"Probe timed out after {bound_timeout}s\n{(err or '')}"[:max_bytes]
-        exit_code = 124
+    actual_cmd, runner_kind, report_path, harness_meta_raw = _detect_and_prepare_probe_command(command)
+    probe_env = _safe_probe_env(extra_env)
+    nonce = ""
+    if runner_kind == "python-unittest" and report_path is not None:
+        meta = json.loads(harness_meta_raw)
+        nonce = str(meta["nonce"])
+        probe_env["_LM_PROBE_REPORT"] = str(report_path)
+        probe_env["_LM_PROBE_NONCE"] = nonce
+        probe_env["_LM_PROBE_MODE"] = str(meta["mode"])
+        probe_env["_LM_PROBE_TARGET"] = str(meta["target"])
+        probe_env["_LM_PROBE_ARGS"] = json.dumps(meta["args"])
 
-    completed_at = utc_now()
-    parsed = _parse_probe_test_results(stdout_raw, stderr_raw)
+    try:
+        proc = subprocess.Popen(
+            actual_cmd,
+            cwd=str(ws),
+            env=probe_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            out, err = proc.communicate(timeout=bound_timeout)
+            stdout_raw = (out or "")[:max_bytes]
+            stderr_raw = (err or "")[:max_bytes]
+            exit_code = int(proc.returncode)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            out, err = proc.communicate()
+            stdout_raw = (out or "")[:max_bytes]
+            stderr_raw = f"Probe timed out after {bound_timeout}s\n{(err or '')}"[:max_bytes]
+            exit_code = 124
+
+        completed_at = utc_now()
+        parsed = _collect_structured_probe_results(runner_kind, report_path, nonce, stdout_raw, stderr_raw)
+    finally:
+        if report_path is not None and report_path.exists():
+            try:
+                report_path.unlink()
+            except OSError:
+                pass
+
     total_cnt = parsed["assertions_total"]
     passed_cnt = parsed["assertions_passed"]
     failed_cnt = parsed["assertions_failed"]
     skipped_cnt = parsed["assertions_skipped"]
-    declared_checks = list(parsed["checks_verified"] or (checks_verified or []))
+    declared_checks = _map_tests_to_manifest_checks(parsed["test_cases"], manifest_map)
 
     all_passed = (
         not timed_out
@@ -1221,6 +1605,7 @@ def execute_state_probe(
         "test_suite": test_suite,
         "test_framework": parsed["test_framework"],
         "test_cases": parsed["test_cases"],
+        "manifest_mapped": bool(manifest_map),
         "started_at": started_at,
         "completed_at": completed_at,
         "timeout_seconds": bound_timeout,
@@ -1433,29 +1818,30 @@ def record_state_verification(
             )
 
     ver_path = mig / "verification" / "state-compatibility.json"
-    existing = json.loads(ver_path.read_text(encoding="utf-8")) if ver_path.is_file() else {"schema_version": 1, "boundaries": {}}
-    boundaries = existing.setdefault("boundaries", {})
-    boundaries[boundary_id] = {
-        "boundary_id": boundary_id,
-        "strategy_selected": strategy_selected,
-        "planned_strategy": planned_strategy,
-        "strategy_override_approved": bool(strategy_override_approved),
-        "override_reason": override_reason,
-        "approved_by": approved_by,
-        "implementation_status": implementation_status,
-        "verification_status": verification_status,
-        "rollback_verified": bool(rollback_obj["verified"]),
-        "approved": bool(approved),
-        "source_fingerprint_sha256": source_fp_sha,
-        "audit_sha256": audit_sha256,
-        "plan_sha256": plan_sha256,
-        "evidence": evidence_obj,
-        "rollback": rollback_obj,
-        "updated_at": utc_now(),
-    }
-    existing["updated_at"] = utc_now()
-    atomic_write_json(ver_path, existing)
-    return existing
+    with workspace_lock(ws, holder="record_state_verification"):
+        existing = json.loads(ver_path.read_text(encoding="utf-8")) if ver_path.is_file() else {"schema_version": 1, "boundaries": {}}
+        boundaries = existing.setdefault("boundaries", {})
+        boundaries[boundary_id] = {
+            "boundary_id": boundary_id,
+            "strategy_selected": strategy_selected,
+            "planned_strategy": planned_strategy,
+            "strategy_override_approved": bool(strategy_override_approved),
+            "override_reason": override_reason,
+            "approved_by": approved_by,
+            "implementation_status": implementation_status,
+            "verification_status": verification_status,
+            "rollback_verified": bool(rollback_obj["verified"]),
+            "approved": bool(approved),
+            "source_fingerprint_sha256": source_fp_sha,
+            "audit_sha256": audit_sha256,
+            "plan_sha256": plan_sha256,
+            "evidence": evidence_obj,
+            "rollback": rollback_obj,
+            "updated_at": utc_now(),
+        }
+        existing["updated_at"] = utc_now()
+        atomic_write_json(ver_path, existing)
+        return existing
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1547,11 +1933,11 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--recovery-limitation-acknowledged", action="store_true")
     p_st.add_argument("--recovery-limitation-reason", default="")
 
-    p_probe = sub.add_parser("run-state-probe", help="Execute a state verification command and emit a signed/bound schema-v1 artifact.")
+    p_probe = sub.add_parser("run-state-probe", help="Execute a state verification test runner command using a trusted test manifest.")
     p_probe.add_argument("--workspace", default=".")
     p_probe.add_argument("--boundary-id", required=True)
     p_probe.add_argument("--test-suite", default="state-probe")
-    p_probe.add_argument("--check", action="append", dest="checks", default=[], help="Boundary check name verified (repeatable).")
+    p_probe.add_argument("--manifest", help="Path to test-manifest.json mapping test IDs to boundary checks.")
     p_probe.add_argument("--timeout", type=int, default=60)
     p_probe.add_argument("--allow-mutating", action="store_true")
     p_probe.add_argument("--destructive-approved", action="store_true")
@@ -1658,7 +2044,7 @@ def main(argv: list[str] | None = None) -> int:
             ws,
             boundary_id=args.boundary_id,
             command=raw_cmd,
-            checks_verified=args.checks or None,
+            manifest_path=Path(args.manifest) if args.manifest else None,
             test_suite=args.test_suite,
             is_rollback=args.rollback,
             output_path=Path(args.output) if args.output else None,

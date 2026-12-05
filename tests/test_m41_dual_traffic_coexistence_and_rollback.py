@@ -290,8 +290,8 @@ class TestM41DualTrafficCoexistenceAndRollback(unittest.TestCase):
                 state_mod.init_workspace(ws, source_path=php_app, go_target=go_app, rust_target=rust_app, active_target="go")
                 audit_mod.audit_laravel_app(php_app, output_dir=mig / "audit")
                 fi_mod.discover_framework_intelligence(go_app, "go", output_dir=mig / "framework-intelligence" / "go")
-                scaffold_mod.generate_from_audit(mig / "audit", go_app, "go")
-                scaffold_mod.generate_from_audit(mig / "audit", rust_app, "rust")
+                scaffold_mod.generate_from_audit(mig / "audit", go_app, "go", allow_overwrite=True)
+                scaffold_mod.generate_from_audit(mig / "audit", rust_app, "rust", allow_overwrite=True)
 
                 (go_app / ".env").write_text(
                     f"APP_NAME=OrdersGo\nAPP_ENV=local\nAPP_DEBUG=true\nAPP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nDATABASE_URL={shared_dsn}\n",

@@ -721,3 +721,42 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - **M42 (P2)**: `[x]` Implemented — End-to-end 6-archetype audit -> plan -> Go/Rust generation -> deployment generation -> Go compile benchmark (`tests/test_m42_m48_m49_corpus_frontend_and_ops.py`).
   - **M48 (P2)**: `[x]` Implemented — `verify_streaming_inertia_proxy_parity()` covering SSE/streaming, Inertia headers/versioning, `X-Forwarded-*` trusted proxy parity, signed uploads, and i18n/locale (`tests/test_m42_m48_m49_corpus_frontend_and_ops.py`).
   - **M49 (P2)**: `[x]` Implemented — `verify_ops_and_observability_continuity()` covering pool exhaustion, dependency failure degradation, secret rotation, trace correlation, and UTC timezone/clock sync (`tests/test_m42_m48_m49_corpus_frontend_and_ops.py`).
+
+### 62. M51 — P0: Fix Source Drift Detection, Fail-Closed Crash Recovery & Locked State Mutations
+- **Status**: `[x]` Implemented (`engine/checkpoint-manager/state_manager.py`, `tests/test_m51_m52_drift_locks_and_evidence.py`) — Unified canonical `has_drift` between `check_source_drift()` and `resume_from_crash()`, enforced fail-closed checks on missing/corrupt fingerprints and missing source dirs, added `compute_target_fingerprint()` / `check_target_drift()`, moved crash cleanup & recovery inside `workspace_lock()`, and routed `init_workspace`, `update_target`, `update_feature`, `update_milestone`, `approve_plan`, `propose_scope_change`, and `record_state_verification` through exclusive locks.
+- **Priority**: P0
+
+### 63. M52 — P0: Trusted Test-to-Boundary Mapping & Elimination of Caller-Supplied Verification Claims
+- **Status**: `[x]` Implemented (`engine/checkpoint-manager/state_manager.py`, `tests/test_m38_real_laravel_postgres_migration.py`, `tests/test_m4_m6_planner_adapters_and_deployment.py`, `tests/test_m51_m52_drift_locks_and_evidence.py`) — Removed `checks_verified` parameter from `execute_state_probe()`, eliminated fakeable stdout JSON/summary regex trust, added nonce-guarded runner harness (`python-unittest`, `go test -json`, `pytest --junitxml`, `phpunit --log-junit`, `cargo test`), mapped executed passing test IDs via `register_probe_test_manifest()`, enforced zero skipped tests, verified negative fake-stdout failure cases, and replaced M38 directory-only storage checks with real upload/read/SHA-256 and signed-URL verification.
+- **Priority**: P0
+
+### 64. M53 — P0: Correct Primary Keys, Defaults, Nullability, Integer Validation & Composite Constraints
+- **Status**: `[x]` Implemented (`engine/target-adapters/scaffold_target.py`, `tests/test_m53_m54_m55_schema_validation_and_safe_writes.py`) — Separated DB nullability from Laravel validation rules (`nullable`, `sometimes`, `present`, `filled`, `prohibited`, `missing`, `required_if`, `required_with`), removed synthetic `rule.Required` and `rule.Min(1)` fallback rules, preserved UUID/ULID/string/composite primary keys independently of column `id`, preserved literal vs SQL expression (`db.Raw`, `.UseCurrent()`) defaults, and preserved composite unique constraints.
+- **Priority**: P0
+
+### 65. M54 — P0: Safe Toolkit-Owned Target Code Generation & Route Mapping Parity
+- **Status**: `[x]` Implemented (`engine/target-adapters/scaffold_target.py`, `tests/test_m53_m54_m55_schema_validation_and_safe_writes.py`) — Staged all generated files in `.laravel-migrate/generated/<kind>/` with SHA-256 manifest ownership tracking, unified diff conflict reporting, non-clobbering `laravel_migrate_generated.go` wrappers, automatic pre-overwrite backups (`allow_overwrite=True`), and explicit per-route status mappings (`implemented`, `intentionally_removed_with_approval`, `unsupported`, `unverified`).
+- **Priority**: P0
+
+### 66. M55 — P1: Full Schema Fidelity (Indexes, Composite/Cyclic FKs, Checks, Generated Columns & Types)
+- **Status**: `[x]` Implemented (`engine/target-adapters/scaffold_target.py`, `tests/test_m53_m54_m55_schema_validation_and_safe_writes.py`) — Added `_extract_indexes()`, `_normalize_foreign_keys()`, `_topological_table_order()`, `_select_migration_tables()`, and `_merge_extended_go_model()` preserving composite/partial/expression/include/sort/deferrable indexes, deferred `schema.Alter` composite & cyclic FKs, `CHECK` constraints, generated columns (`.StoredAs`/`.VirtualAs`), extended `FRAMEWORK_MANAGED_TABLES` (`users`, etc.), and Go/Rust type mappings (UUID/ULID, JSON/JSONB, DATE/TIME/TIMESTAMPTZ, BIGINT UNSIGNED, ENUM case-preserved, BYTEA, spatial, arrays), verified live via `go build ./...`.
+- **Priority**: P1
+
+### 67. M56 — P1: Deep M39 Session, Queue & Sanctum Parity
+- **Status**: `[x]` Implemented (`engine/differential-runner/runner.py`, `engine/target-adapters/scaffold_target.py`, `tests/test_m56_m57_session_queue_sanctum_and_rollback.py`) — Made `parse_php_serialized_value()` enforce full-input consumption and lossless binary byte preservation/flagging, added `encode_php_serialized_value()` & `build_laravel_session_payload()`, failed closed on missing/non-dict `jobs.payload` commands, upgraded Go `RequireSanctumBearer(abilities...)` for abilities (`403`), expiration (`401`), deleted user (`401`), and `last_used_at`, and verified live PHP<->Go session handoff and failing queue job `failed_jobs` persistence.
+- **Priority**: P1
+
+### 68. M57 — P1: Full Production Rollback Rehearsal with Queue, Session & State Reconciliation
+- **Status**: `[x]` Implemented (`engine/deployment-generator/generator.py`, `tests/test_m56_m57_session_queue_sanctum_and_rollback.py`) — Annotated `verify_coexistence_and_rollback()` with `post_target_write_php_reactivation_and_coexistence` scope note and added `rehearse_full_production_rollback()` verifying live routing cutover, target write + outbox creation, target process stop + port teardown check, PHP routing restore, outbox/queue reconciliation, session continuity, PHP DB mutation of target-created rows, monotonic sequence continuity, and Redis continuity.
+- **Priority**: P1
+
+### 69. M58 — P1: Required CI Matrix for M38–M60 Live Verification
+- **Status**: `[x]` Implemented (`.github/workflows/ci.yml`, `scripts/ci_run_suite.py`) — Added structured CI runner (`--fail-on-skip` + `$GITHUB_STEP_SUMMARY` tables) and expanded GitHub Actions CI across `python-engine`, `go-framework` (including live M53–M55 & M42 Go builds), `rust-framework`, `live-postgres-docker-and-php-interop` (PostgreSQL 16 + Redis 7 + Docker + PHP 8.3 + Go + Rust + `laravel/installer` running M31–M60 with zero skips), and `live-mysql-integration` (MySQL 8.0.36 running M43 with zero skips).
+- **Priority**: P1
+
+### 70. M59 — P1: Large-Database Streaming Comparison & Bounded-Memory Parity
+- **Status**: `[x]` Implemented (`engine/database-comparator/compare_database.py`, `tests/test_m59_m60_streaming_and_legacy_corpus.py`) — Added `stream_compare_tables()` and CLI `compare-stream` performing keyset-paginated chunked SHA-256 & row comparisons across SQLite and PostgreSQL with strict `peak_chunk_rows <= chunk_size` bounded memory, verified live across 1,050 SQLite rows (exact PK mismatch detection) and 1,200 PostgreSQL 16 rows.
+- **Priority**: P1
+
+### 71. M60 — P2: Complex Real-World Legacy Laravel Corpus Benchmark
+- **Status**: `[x]` Implemented (`tests/test_m59_m60_streaming_and_legacy_corpus.py`) — Added multi-feature legacy ERP benchmark combining extended `users` table (`tenant_id`, `account_type`, `is_active`, composite unique), UUID PKs, FKs with `cascadeOnDelete`, nullable/conditional/signed integer validation (`min:-500`), `JSON`, Sanctum route group, queued jobs, webhook routes, safe generation, live `go build ./...`, and compatibility ledger checks.

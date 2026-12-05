@@ -2389,6 +2389,145 @@ def compare_applied_migrations(
     }
 
 
+def _stream_fetch_chunk(
+    conn_or_dsn: str | Path,
+    driver: str,
+    table: str,
+    pk_column: str,
+    last_pk: Any,
+    chunk_size: int,
+) -> list[dict[str, Any]]:
+    """Fetch at most `chunk_size` rows ordered by keyset cursor without loading full table."""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table):
+        raise ValueError(f"Unsafe table identifier: {table}")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", pk_column):
+        raise ValueError(f"Unsafe PK identifier: {pk_column}")
+    limit = max(1, int(chunk_size))
+
+    if driver == "sqlite":
+        conn = sqlite3.connect(str(conn_or_dsn))
+        conn.row_factory = sqlite3.Row
+        try:
+            if last_pk is None:
+                cur = conn.execute(f'SELECT * FROM "{table}" ORDER BY "{pk_column}" ASC LIMIT ?', (limit,))
+            else:
+                cur = conn.execute(f'SELECT * FROM "{table}" WHERE "{pk_column}" > ? ORDER BY "{pk_column}" ASC LIMIT ?', (last_pk, limit))
+            return [dict(r) for r in cur.fetchall()]
+        finally:
+            conn.close()
+
+    if driver == "pgsql":
+        if last_pk is None:
+            sql = f'SELECT row_to_json(t)::text FROM "{table}" AS t ORDER BY "{pk_column}" ASC LIMIT {limit};'
+        elif isinstance(last_pk, int) and not isinstance(last_pk, bool):
+            sql = f'SELECT row_to_json(t)::text FROM "{table}" AS t WHERE "{pk_column}" > {last_pk} ORDER BY "{pk_column}" ASC LIMIT {limit};'
+        else:
+            esc = str(last_pk).replace("'", "''")
+            sql = f'SELECT row_to_json(t)::text FROM "{table}" AS t WHERE "{pk_column}" > \'{esc}\' ORDER BY "{pk_column}" ASC LIMIT {limit};'
+        out = subprocess.run(
+            ["psql", str(conn_or_dsn), "-v", "ON_ERROR_STOP=1", "-At", "-c", sql],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+    raise ValueError(f"Unsupported driver for streaming comparison: {driver}")
+
+
+def stream_compare_tables(
+    source_target: str | Path,
+    dest_target: str | Path,
+    tables: list[str],
+    *,
+    driver: str = "pgsql",
+    pk_column: str = "id",
+    chunk_size: int = 250,
+    ignore_columns: set[str] | None = None,
+) -> dict[str, Any]:
+    """M59: Bounded-memory keyset-paginated chunked row parity comparison for large tables."""
+    chunk_lim = max(1, int(chunk_size))
+    ignored = ignore_columns or set()
+    mismatches: list[dict[str, Any]] = []
+    per_table: dict[str, dict[str, Any]] = {}
+    total_rows = 0
+    total_chunks = 0
+    peak_chunk = 0
+
+    for tbl in tables:
+        src_cursor: Any = None
+        dst_cursor: Any = None
+        tbl_rows = 0
+        tbl_chunks = 0
+        tbl_mismatch = 0
+        src_hasher = hashlib.sha256()
+        dst_hasher = hashlib.sha256()
+
+        while True:
+            src_chunk = _stream_fetch_chunk(source_target, driver, tbl, pk_column, src_cursor, chunk_lim)
+            dst_chunk = _stream_fetch_chunk(dest_target, driver, tbl, pk_column, dst_cursor, chunk_lim)
+            peak_chunk = max(peak_chunk, len(src_chunk), len(dst_chunk))
+            if not src_chunk and not dst_chunk:
+                break
+            tbl_chunks += 1
+            total_chunks += 1
+
+            def _canon(row: dict[str, Any]) -> dict[str, Any]:
+                return {k: row[k] for k in sorted(row) if k not in ignored}
+
+            src_norm = [_canon(r) for r in src_chunk]
+            dst_norm = [_canon(r) for r in dst_chunk]
+            src_hasher.update(json.dumps(src_norm, sort_keys=True, default=str).encode("utf-8"))
+            dst_hasher.update(json.dumps(dst_norm, sort_keys=True, default=str).encode("utf-8"))
+
+            if src_norm != dst_norm:
+                src_by_pk = {r.get(pk_column): r for r in src_norm}
+                dst_by_pk = {r.get(pk_column): r for r in dst_norm}
+                for pk in sorted(set(src_by_pk) | set(dst_by_pk), key=str):
+                    if src_by_pk.get(pk) != dst_by_pk.get(pk):
+                        tbl_mismatch += 1
+                        if len(mismatches) < 25:
+                            mismatches.append(
+                                {
+                                    "table": tbl,
+                                    "pk": pk,
+                                    "chunk": tbl_chunks,
+                                    "source_present": pk in src_by_pk,
+                                    "target_present": pk in dst_by_pk,
+                                }
+                            )
+
+            tbl_rows += max(len(src_chunk), len(dst_chunk))
+            total_rows += max(len(src_chunk), len(dst_chunk))
+            if len(src_chunk) < chunk_lim and len(dst_chunk) < chunk_lim:
+                break
+            src_cursor = src_chunk[-1].get(pk_column) if src_chunk else src_cursor
+            dst_cursor = dst_chunk[-1].get(pk_column) if dst_chunk else dst_cursor
+
+        per_table[tbl] = {
+            "rows_compared": tbl_rows,
+            "chunks": tbl_chunks,
+            "mismatch_count": tbl_mismatch,
+            "source_stream_sha256": src_hasher.hexdigest(),
+            "target_stream_sha256": dst_hasher.hexdigest(),
+            "parity": tbl_mismatch == 0 and src_hasher.hexdigest() == dst_hasher.hexdigest(),
+        }
+
+    all_ok = all(info["parity"] for info in per_table.values()) and len(mismatches) == 0
+    return {
+        "parity": all_ok,
+        "status": "verified" if all_ok else "failed",
+        "driver": driver,
+        "chunk_size": chunk_lim,
+        "peak_chunk_rows": peak_chunk,
+        "bounded_memory_verified": peak_chunk <= chunk_lim,
+        "total_rows_compared": total_rows,
+        "chunks_processed": total_chunks,
+        "tables": per_table,
+        "mismatches": mismatches,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Database snapshot and continuity comparator.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2448,7 +2587,32 @@ def main(argv: list[str] | None = None) -> int:
     p_app.add_argument("--ignore-batch", action="store_true", help="Do not fail on migration batch number drift.")
     p_app.add_argument("--output")
 
+    p_stream = sub.add_parser("compare-stream", help="M59: Bounded-memory keyset streaming comparison between source and target DBs.")
+    p_stream.add_argument("--source", required=True)
+    p_stream.add_argument("--target", required=True)
+    p_stream.add_argument("--driver", default="pgsql", choices=["pgsql", "sqlite"])
+    p_stream.add_argument("--table", action="append", required=True, dest="tables")
+    p_stream.add_argument("--pk", default="id")
+    p_stream.add_argument("--chunk-size", type=int, default=250)
+    p_stream.add_argument("--output")
+
     args = parser.parse_args(argv)
+    if args.command == "compare-stream":
+        res = stream_compare_tables(
+            args.source,
+            args.target,
+            args.tables,
+            driver=args.driver,
+            pk_column=args.pk,
+            chunk_size=args.chunk_size,
+        )
+        encoded = json.dumps(res, indent=2) + "\n"
+        if args.output:
+            out_p = Path(args.output)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(encoded, encoding="utf-8")
+        print(encoded.strip())
+        return 0 if res["parity"] else 1
     if args.command == "snapshot-sqlite":
         snap = snapshot_sqlite(Path(args.db), Path(args.output))
         print(json.dumps({"tables": sorted(k for k in snap["schema"].keys() if not k.startswith("__"))}, indent=2))
