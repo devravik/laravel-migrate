@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""M3 Differential Contract Replay Runner."""
+"""M3 Differential Replay Runner for HTTP, multi-step workflows, and CLI contracts."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -16,13 +15,8 @@ ENGINE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ENGINE_DIR / "contract-store"))
 sys.path.insert(0, str(ENGINE_DIR / "behaviour-capture"))
 
-from capture import infer_json_schema  # noqa: E402
-from contracts import load_contracts  # noqa: E402
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        return None
+from capture import _extract_side_effects, infer_json_schema  # noqa: E402
+from contracts import HttpSessionClient, load_contracts  # noqa: E402
 
 
 def _strip_volatile(value: Any, volatile_fields: set[str]) -> Any:
@@ -68,7 +62,7 @@ def evaluate_response(
     actual_headers: dict[str, str],
     actual_body: str,
 ) -> dict[str, Any]:
-    """Evaluate a target HTTP response against an ActionContract."""
+    """Evaluate a target HTTP response against an ActionContract or workflow step."""
     expected_resp = contract.get("expected_response") or {}
     expected_status = int(expected_resp.get("status", contract.get("expected_status", 200)))
     volatile = set(expected_resp.get("volatile_fields") or [])
@@ -92,11 +86,18 @@ def evaluate_response(
             mismatches.append(f"content-type mismatch: expected {expected_ct}, got {actual_ct}")
 
     parsed_actual: Any = None
-    if expected_resp.get("json_schema") is not None or expected_resp.get("json_body") is not None or expected_resp.get("validation_error_keys"):
+    needs_json = (
+        expected_resp.get("json_schema") is not None
+        or expected_resp.get("json_body") is not None
+        or bool(expected_resp.get("validation_error_keys"))
+        or bool(expected_resp.get("side_effects"))
+    )
+    if needs_json:
         try:
             parsed_actual = json.loads(actual_body)
         except json.JSONDecodeError:
-            mismatches.append("expected JSON response body, got non-JSON payload")
+            if expected_resp.get("json_schema") is not None or expected_resp.get("json_body") is not None:
+                mismatches.append("expected JSON response body, got non-JSON payload")
 
     if parsed_actual is not None:
         if expected_resp.get("json_schema") is not None:
@@ -116,6 +117,13 @@ def evaluate_response(
             missing_keys = sorted(set(exp_val_keys) - set(act_val_keys))
             if missing_keys:
                 mismatches.append(f"missing validation error keys: {missing_keys}")
+
+    expected_effects = sorted(expected_resp.get("side_effects") or [])
+    if expected_effects:
+        actual_effects = _extract_side_effects(actual_headers, parsed_actual)
+        missing_fx = sorted(set(expected_effects) - set(actual_effects))
+        if missing_fx:
+            mismatches.append(f"missing expected side effects: {missing_fx}")
 
     status = "verified" if not mismatches else "failed"
     if status == "verified" and contract.get("capture_mode") == "static_audit":
@@ -138,69 +146,192 @@ def replay_contract_http(
     contract: dict[str, Any],
     timeout: float = 10.0,
 ) -> dict[str, Any]:
+    if contract.get("kind") == "workflow" or contract.get("steps"):
+        return replay_workflow_contract(base_url, contract, timeout=timeout)
+
+    client = HttpSessionClient()
     req_spec = contract.get("request") or {}
-    method = str(req_spec.get("method") or contract.get("method", "GET")).upper()
-    uri = str(req_spec.get("uri") or contract.get("uri", "/"))
-    url = urllib.parse.urljoin(base_url.rstrip("/") + "/", uri.lstrip("/"))
-    query = req_spec.get("query") or {}
-    if query:
-        sep = "&" if "?" in url else "?"
-        url = f"{url}{sep}{urllib.parse.urlencode(query)}"
-
-    headers = {
-        k: v
-        for k, v in (req_spec.get("headers") or {}).items()
-        if v != "<redacted>"
-    }
-    body_bytes: bytes | None = None
-    if req_spec.get("json_body") is not None:
-        body_bytes = json.dumps(req_spec["json_body"]).encode("utf-8")
-        headers.setdefault("Content-Type", "application/json")
-    elif req_spec.get("form_body") is not None:
-        body_bytes = urllib.parse.urlencode(req_spec["form_body"]).encode("utf-8")
-        headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
-
-    opener = urllib.request.build_opener(_NoRedirectHandler())
-    req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
-
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            status = resp.status
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            body = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as err:
-        with err:
-            status = err.code
-            resp_headers = {k.lower(): v for k, v in err.headers.items()}
-            body = err.read().decode("utf-8", errors="replace")
+        exec_res = client.execute(base_url, req_spec, timeout=timeout)
     except urllib.error.URLError as err:
         return {
             "contract_id": contract.get("contract_id"),
             "feature": contract.get("feature"),
-            "method": method,
-            "uri": uri,
+            "method": contract.get("method", "GET"),
+            "uri": contract.get("uri", "/"),
             "status": "blocked",
             "mismatches": [f"target unreachable: {err.reason}"],
         }
 
-    return evaluate_response(contract, status, resp_headers, body)
+    return evaluate_response(
+        contract,
+        int(exec_res["status"]),
+        exec_res["headers"],
+        exec_res["body"],
+    )
+
+
+def replay_workflow_contract(
+    base_url: str,
+    contract: dict[str, Any],
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Replay a multi-step authenticated workflow sharing cookies and extracted vars."""
+    client = HttpSessionClient()
+    step_results: list[dict[str, Any]] = []
+    all_mismatches: list[str] = []
+
+    for idx, step in enumerate(contract.get("steps") or [], start=1):
+        step_name = step.get("name") or f"step-{idx}"
+        try:
+            exec_res = client.execute(base_url, step.get("request") or {}, timeout=timeout)
+        except urllib.error.URLError as err:
+            return {
+                "contract_id": contract.get("contract_id"),
+                "feature": contract.get("feature"),
+                "method": "WORKFLOW",
+                "uri": contract.get("uri", "/"),
+                "status": "blocked",
+                "mismatches": [f"{step_name}: target unreachable: {err.reason}"],
+            }
+
+        step_eval = evaluate_response(
+            {
+                "contract_id": f"{contract.get('contract_id')}:{step_name}",
+                "feature": contract.get("feature"),
+                "method": exec_res["method"],
+                "uri": exec_res["uri"],
+                "expected_response": step.get("expected_response") or {},
+                "capture_mode": contract.get("capture_mode", "live_workflow"),
+            },
+            int(exec_res["status"]),
+            exec_res["headers"],
+            exec_res["body"],
+        )
+        step_results.append(step_eval)
+        for msg in step_eval["mismatches"]:
+            all_mismatches.append(f"{step_name}: {msg}")
+
+    return {
+        "contract_id": contract.get("contract_id"),
+        "feature": contract.get("feature"),
+        "method": "WORKFLOW",
+        "uri": contract.get("uri"),
+        "status": "verified" if not all_mismatches else "failed",
+        "step_count": len(step_results),
+        "mismatches": all_mismatches,
+    }
+
+
+def replay_cli_contract(
+    contract: dict[str, Any],
+    target_cwd: Path,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Replay a CLI contract against the target application command."""
+    cli_spec = contract.get("cli") or {}
+    cmd = list(cli_spec.get("target_command") or cli_spec.get("source_command") or [])
+    if not cmd:
+        return {
+            "contract_id": contract.get("contract_id"),
+            "feature": contract.get("feature"),
+            "method": "CLI",
+            "uri": contract.get("uri"),
+            "status": "blocked",
+            "mismatches": ["empty target_command"],
+        }
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(target_cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except OSError as err:
+        return {
+            "contract_id": contract.get("contract_id"),
+            "feature": contract.get("feature"),
+            "method": "CLI",
+            "uri": " ".join(cmd),
+            "status": "blocked",
+            "mismatches": [f"command execution failed: {err}"],
+        }
+
+    mismatches: list[str] = []
+    exp_exit = int(cli_spec.get("expected_exit_code", 0))
+    if proc.returncode != exp_exit:
+        mismatches.append(f"exit code mismatch: expected {exp_exit}, got {proc.returncode}")
+
+    stdout = proc.stdout.strip()
+    if cli_spec.get("stdout_json_schema") is not None:
+        try:
+            parsed = json.loads(stdout)
+            mismatches.extend(compare_schema(cli_spec["stdout_json_schema"], infer_json_schema(parsed)))
+        except json.JSONDecodeError:
+            mismatches.append("expected JSON stdout from CLI command")
+    elif cli_spec.get("stdout_lines") is not None:
+        if stdout.splitlines() != list(cli_spec["stdout_lines"]):
+            mismatches.append("CLI stdout text mismatch")
+
+    return {
+        "contract_id": contract.get("contract_id"),
+        "feature": contract.get("feature"),
+        "method": "CLI",
+        "uri": " ".join(cmd),
+        "status": "verified" if not mismatches else "failed",
+        "mismatches": mismatches,
+    }
 
 
 def replay_all(
     contracts_dir: Path,
-    target_url: str,
+    target_url: str | None = None,
     output_path: Path | None = None,
+    target_cwd: Path | None = None,
 ) -> dict[str, Any]:
     contracts = load_contracts(contracts_dir)
     if not contracts:
-        summary = {
+        summary: dict[str, Any] = {
             "overall_status": "unverified",
             "total": 0,
             "counts": {},
             "results": [],
         }
     else:
-        results = [replay_contract_http(target_url, c) for c in contracts]
+        results: list[dict[str, Any]] = []
+        for c in contracts:
+            if c.get("kind") == "cli":
+                if target_cwd is None:
+                    results.append(
+                        {
+                            "contract_id": c.get("contract_id"),
+                            "feature": c.get("feature"),
+                            "method": "CLI",
+                            "uri": c.get("uri"),
+                            "status": "blocked",
+                            "mismatches": ["--target-cwd required for CLI contract replay"],
+                        }
+                    )
+                else:
+                    results.append(replay_cli_contract(c, target_cwd))
+            else:
+                if not target_url:
+                    results.append(
+                        {
+                            "contract_id": c.get("contract_id"),
+                            "feature": c.get("feature"),
+                            "method": c.get("method"),
+                            "uri": c.get("uri"),
+                            "status": "blocked",
+                            "mismatches": ["--target-url required for HTTP/workflow replay"],
+                        }
+                    )
+                else:
+                    results.append(replay_contract_http(target_url, c))
+
         counts: dict[str, int] = {}
         for r in results:
             counts[r["status"]] = counts.get(r["status"], 0) + 1
@@ -227,16 +358,18 @@ def replay_all(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Replay behavioural contracts against target URL.")
+    parser = argparse.ArgumentParser(description="Replay behavioural contracts against target app.")
     parser.add_argument("--contracts-dir", required=True)
-    parser.add_argument("--target-url", required=True)
+    parser.add_argument("--target-url", help="Base HTTP URL of running target app.")
+    parser.add_argument("--target-cwd", help="Working directory for CLI contract replay.")
     parser.add_argument("--output", help="Optional path for verification JSON output.")
     args = parser.parse_args(argv)
 
     res = replay_all(
         Path(args.contracts_dir),
-        args.target_url,
-        Path(args.output) if args.output else None,
+        target_url=args.target_url,
+        output_path=Path(args.output) if args.output else None,
+        target_cwd=Path(args.target_cwd) if args.target_cwd else None,
     )
     print(json.dumps(res, indent=2))
     return 0 if res["overall_status"] in ("verified", "partially_verified") else 1

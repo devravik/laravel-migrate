@@ -61,6 +61,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Grouped and resource routes, middleware, and model/table metadata are accurately inventoried both statically and via `artisan`.
 
 ### 4. Multi-Step Authenticated Flows, Side Effects & CLI Parity
+- **Status**: `[x]` Completed — added shared `HttpSessionClient` with `CookieJar` + template variable extraction (`json:`/`header:`/`cookie:`), `workflow` contracts, `X-Dispatched-Jobs`/`_meta` side-effect parity checks, and `cli` capture & replay parity.
 - **Priority**: High
 - **Target Files**:
   - `engine/contract-store/contracts.py`

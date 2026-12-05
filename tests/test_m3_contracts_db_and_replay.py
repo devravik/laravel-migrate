@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
@@ -54,10 +55,41 @@ class _MockServerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
+        if self.path == "/api/me":
+            auth_hdr = self.headers.get("Authorization", "")
+            cookie_hdr = self.headers.get("Cookie", "")
+            if "Bearer " not in auth_hdr or "session=ok" not in cookie_hdr:
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"message":"Unauthenticated."}')
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("X-Dispatched-Jobs", "AuditProfileRead")
+            self.end_headers()
+            self.wfile.write(b'{"user":"ada","role":"admin"}')
+            return
+
         self.send_response(404)
         self.end_headers()
 
     def do_POST(self) -> None:  # noqa: N802
+        if self.path == "/api/login":
+            token = "src-tok" if self.mode == "source" else "tgt-tok"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Set-Cookie", "session=ok; Path=/; HttpOnly")
+            self.send_header("X-Dispatched-Jobs", "RecordLogin")
+            self.end_headers()
+            self.wfile.write(json.dumps({"token": token}).encode("utf-8"))
+            return
+
+        if self.path == "/api/logout":
+            self.send_response(204)
+            self.end_headers()
+            return
+
         if self.path == "/api/orders":
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length else b"{}"
@@ -237,6 +269,73 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             )
             self.assertEqual(rc_cmp, 0)
             self.assertTrue(json.loads(out_file.read_text(encoding="utf-8"))["compatible"])
+
+    def test_authenticated_workflow_side_effects_and_cli_parity(self) -> None:
+        class SourceHandler(_MockServerHandler):
+            mode = "source"
+
+        class TargetHandler(_MockServerHandler):
+            mode = "target"
+
+        src_srv = ThreadingHTTPServer(("127.0.0.1", 0), SourceHandler)
+        tgt_srv = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        threading.Thread(target=src_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=tgt_srv.serve_forever, daemon=True).start()
+
+        try:
+            src_url = f"http://127.0.0.1:{src_srv.server_port}"
+            tgt_url = f"http://127.0.0.1:{tgt_srv.server_port}"
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp)
+                contracts_dir = ws / "contracts"
+
+                workflow = {
+                    "contract_id": "auth.session.workflow.v1",
+                    "feature": "auth",
+                    "steps": [
+                        {"name": "unauth_blocked", "method": "GET", "uri": "/api/me"},
+                        {
+                            "name": "login",
+                            "method": "POST",
+                            "uri": "/api/login",
+                            "json_body": {"email": "ada@example.com"},
+                            "extract": {"api_token": "json:token"},
+                        },
+                        {
+                            "name": "me_authenticated",
+                            "method": "GET",
+                            "uri": "/api/me",
+                            "headers": {"Authorization": "Bearer {{api_token}}"},
+                        },
+                        {"name": "logout", "method": "POST", "uri": "/api/logout"},
+                    ],
+                }
+                cap = capture_mod.capture_http_scenario(src_url, workflow, contracts_dir)
+                self.assertEqual(cap["kind"], "workflow")
+                self.assertEqual(cap["steps"], 4)
+
+                # CLI contract parity
+                capture_mod.capture_cli_scenario(
+                    [sys.executable, "-c", 'import json; print(json.dumps({"ok": True, "count": 3}))'],
+                    cwd=ws,
+                    contracts_dir=contracts_dir,
+                    contract_id="console.status.v1",
+                    feature="console",
+                    target_command=[
+                        sys.executable,
+                        "-c",
+                        'import json; print(json.dumps({"ok": True, "count": 99}))',
+                    ],
+                )
+
+                summary = runner_mod.replay_all(contracts_dir, target_url=tgt_url, target_cwd=ws)
+                self.assertEqual(summary["overall_status"], "verified")
+                self.assertEqual(summary["total"], 2)
+        finally:
+            src_srv.shutdown()
+            tgt_srv.shutdown()
+            src_srv.server_close()
+            tgt_srv.server_close()
 
 
 if __name__ == "__main__":

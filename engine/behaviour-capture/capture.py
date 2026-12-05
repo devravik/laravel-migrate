@@ -1,31 +1,28 @@
 #!/usr/bin/env python3
-"""M3 Behaviour Capture: static contract synthesis and live isolated HTTP capture."""
+"""M3 Behaviour Capture: static synthesis, HTTP, multi-step workflows, and CLI contracts."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import re
+import subprocess
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 ENGINE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ENGINE_DIR / "contract-store"))
 
-from contracts import ActionContract, save_contract, write_contract_index  # noqa: E402
+from contracts import (  # noqa: E402
+    ActionContract,
+    HttpSessionClient,
+    save_contract,
+    write_contract_index,
+)
 
 
 RULE_KEY_RE = re.compile(r"['\"]([a-zA-Z0-9_.*-]+)['\"]\s*=>")
-POLICY_METHOD_RE = re.compile(r"function\s+(viewAny|view|create|update|delete|restore|forceDelete)\s*\(")
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        return None
 
 
 def infer_json_schema(value: Any) -> Any:
@@ -70,6 +67,58 @@ def _extract_validation_fields(source_dir: Path, request_files: list[str]) -> di
     return fields_by_feature
 
 
+def _extract_side_effects(headers: dict[str, str], parsed_json: Any) -> list[str]:
+    effects: list[str] = []
+    for h_key in ("x-dispatched-jobs", "x-dispatched-events"):
+        raw = headers.get(h_key)
+        if raw:
+            effects.extend(item.strip() for item in raw.split(",") if item.strip())
+    if isinstance(parsed_json, dict):
+        meta = parsed_json.get("_meta")
+        if isinstance(meta, dict):
+            for k in ("dispatched_jobs", "dispatched_events", "side_effects"):
+                vals = meta.get(k)
+                if isinstance(vals, list):
+                    effects.extend(str(v) for v in vals)
+    return sorted(set(effects))
+
+
+def _build_expected_response(
+    exec_res: dict[str, Any],
+    scenario: dict[str, Any],
+) -> dict[str, Any]:
+    status = int(exec_res["status"])
+    headers = exec_res["headers"]
+    parsed_json = exec_res["json"]
+    content_type = headers.get("content-type", "")
+
+    validation_keys: list[str] = []
+    if status == 422 and isinstance(parsed_json, dict):
+        errors = parsed_json.get("errors")
+        if isinstance(errors, dict):
+            validation_keys = sorted(str(k) for k in errors.keys())
+
+    return {
+        "status": status,
+        "content_type_prefix": content_type.split(";")[0].strip(),
+        "redirect_location": headers.get("location"),
+        "json_schema": infer_json_schema(parsed_json) if parsed_json is not None else None,
+        "json_body": parsed_json,
+        "validation_error_keys": validation_keys,
+        "side_effects": _extract_side_effects(headers, parsed_json),
+        "volatile_fields": scenario.get(
+            "volatile_fields", ["id", "uuid", "created_at", "updated_at", "timestamp", "token"]
+        ),
+    }
+
+
+def _redact_headers(headers: dict[str, str]) -> dict[str, str]:
+    return {
+        k: ("<redacted>" if k.lower() in ("authorization", "cookie") else v)
+        for k, v in headers.items()
+    }
+
+
 def extract_contracts_from_audit(
     audit_dir: Path,
     source_dir: Path,
@@ -79,7 +128,7 @@ def extract_contracts_from_audit(
     inventory = json.loads((audit_dir / "inventory.json").read_text(encoding="utf-8"))
     db_info = json.loads((audit_dir / "database.json").read_text(encoding="utf-8"))
 
-    routes: list[dict[str, str]] = inventory.get("routes", [])
+    routes: list[dict[str, Any]] = inventory.get("routes", [])
     requests_meta = _extract_validation_fields(source_dir, inventory.get("requests", []))
     tables = set(db_info.get("created_tables", []))
 
@@ -103,11 +152,15 @@ def extract_contracts_from_audit(
             if feature.rstrip("s") in req_name:
                 validation_keys.extend(keys)
 
+        mw = [str(m) for m in (route.get("middleware") or [])]
+        auth_req = any("auth" in m.lower() for m in mw)
+
         contract = ActionContract(
             contract_id=cid,
             feature=feature,
             method=method,
             uri=uri,
+            kind="http",
             source_files=[str(route.get("file", ""))],
             expected_status=expected_status,
             request={
@@ -119,6 +172,7 @@ def extract_contracts_from_audit(
                 "status": expected_status,
                 "validation_error_keys": sorted(set(validation_keys)),
             },
+            auth_required=auth_req,
             expected_db_tables=matched_tables,
             capture_mode="static_audit",
             notes="Synthesized from Laravel static audit; enrich with live HTTP capture before cutover.",
@@ -143,109 +197,155 @@ def capture_http_scenario(
     contracts_dir: Path,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    """Execute one HTTP scenario against a local isolated source app and record contract."""
-    method = str(scenario.get("method", "GET")).upper()
-    uri = str(scenario.get("uri", "/"))
+    """Capture single HTTP scenario or multi-step authenticated workflow."""
+    if scenario.get("steps"):
+        return capture_workflow_scenario(base_url, scenario, contracts_dir, timeout=timeout)
+
+    client = HttpSessionClient()
+    exec_res = client.execute(base_url, scenario, timeout=timeout)
+    method = exec_res["method"]
+    uri = exec_res["uri"]
     feature = str(scenario.get("feature") or _slug_feature(uri))
     contract_id = str(scenario.get("contract_id") or f"{feature}.{method.lower()}.live.v1")
 
-    url = urllib.parse.urljoin(base_url.rstrip("/") + "/", uri.lstrip("/"))
-    query = scenario.get("query") or {}
-    if query:
-        sep = "&" if "?" in url else "?"
-        url = f"{url}{sep}{urllib.parse.urlencode(query)}"
-
-    headers = {"Accept": "application/json", **(scenario.get("headers") or {})}
-    body_bytes: bytes | None = None
-    if scenario.get("json_body") is not None:
-        body_bytes = json.dumps(scenario["json_body"]).encode("utf-8")
-        headers.setdefault("Content-Type", "application/json")
-    elif scenario.get("form_body") is not None:
-        body_bytes = urllib.parse.urlencode(scenario["form_body"]).encode("utf-8")
-        headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
-
-    opener = urllib.request.build_opener(_NoRedirectHandler())
-    req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
-
-    status = 0
-    resp_headers: dict[str, str] = {}
-    raw_body = b""
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            status = resp.status
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            raw_body = resp.read()
-    except urllib.error.HTTPError as err:
-        with err:
-            status = err.code
-            resp_headers = {k.lower(): v for k, v in err.headers.items()}
-            raw_body = err.read()
-
-    # Never persist raw Set-Cookie secret values
-    safe_headers = {
-        k: ("<redacted>" if k in ("set-cookie", "authorization") else v)
-        for k, v in resp_headers.items()
-    }
-    content_type = safe_headers.get("content-type", "")
-    text_body = raw_body.decode("utf-8", errors="replace")
-
-    parsed_json: Any = None
-    json_schema: Any = None
-    validation_keys: list[str] = []
-    if "application/json" in content_type or text_body.lstrip().startswith(("{", "[")):
-        try:
-            parsed_json = json.loads(text_body)
-            json_schema = infer_json_schema(parsed_json)
-            if status == 422 and isinstance(parsed_json, dict):
-                errors = parsed_json.get("errors")
-                if isinstance(errors, dict):
-                    validation_keys = sorted(str(k) for k in errors.keys())
-        except json.JSONDecodeError:
-            parsed_json = None
-
-    expected_response: dict[str, Any] = {
-        "status": status,
-        "content_type_prefix": content_type.split(";")[0].strip(),
-        "redirect_location": safe_headers.get("location"),
-        "json_schema": json_schema,
-        "json_body": parsed_json,
-        "validation_error_keys": validation_keys,
-        "volatile_fields": scenario.get(
-            "volatile_fields", ["id", "uuid", "created_at", "updated_at", "timestamp"]
-        ),
-    }
-
+    expected_response = _build_expected_response(exec_res, scenario)
     contract = ActionContract(
         contract_id=contract_id,
         feature=feature,
         method=method,
         uri=uri,
+        kind="http",
         source_files=list(scenario.get("source_files", [])),
-        expected_status=status,
+        expected_status=int(exec_res["status"]),
         request={
             "method": method,
             "uri": uri,
-            "headers": {
-                k: ("<redacted>" if k.lower() in ("authorization", "cookie") else v)
-                for k, v in headers.items()
-            },
-            "query": query,
+            "headers": _redact_headers(exec_res["request_headers"]),
+            "query": scenario.get("query") or {},
             "json_body": scenario.get("json_body"),
             "form_body": scenario.get("form_body"),
         },
         expected_response=expected_response,
-        auth_required=bool(scenario.get("auth_required", status in (401, 403))),
+        auth_required=bool(scenario.get("auth_required", exec_res["status"] in (401, 403))),
         expected_db_tables=list(scenario.get("expected_db_tables", [])),
+        expected_events_or_jobs=expected_response.get("side_effects", []),
         capture_mode="live_http",
+        notes=str(scenario.get("notes", "")),
+    )
+    out_path = save_contract(contracts_dir, contract)
+    write_contract_index(contracts_dir)
+    return {"contract_id": contract_id, "status": exec_res["status"], "path": str(out_path)}
+
+
+def capture_workflow_scenario(
+    base_url: str,
+    scenario: dict[str, Any],
+    contracts_dir: Path,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Capture a multi-step stateful workflow (cookies, CSRF/Bearer extraction, side effects)."""
+    client = HttpSessionClient()
+    steps = list(scenario.get("steps") or [])
+    captured_steps: list[dict[str, Any]] = []
+    all_effects: list[str] = []
+
+    for step in steps:
+        exec_res = client.execute(base_url, step, timeout=timeout)
+        expected_resp = _build_expected_response(exec_res, step)
+        all_effects.extend(expected_resp.get("side_effects", []))
+        captured_steps.append(
+            {
+                "name": step.get("name") or f"{exec_res['method']} {exec_res['uri']}",
+                "request": {
+                    "method": exec_res["method"],
+                    "uri": str(step.get("uri", "/")),
+                    "headers": _redact_headers(step.get("headers") or {}),
+                    "query": step.get("query") or {},
+                    "json_body": step.get("json_body"),
+                    "form_body": step.get("form_body"),
+                    "extract": step.get("extract") or {},
+                },
+                "expected_response": expected_resp,
+            }
+        )
+
+    first_req = captured_steps[0]["request"] if captured_steps else {"method": "GET", "uri": "/"}
+    feature = str(scenario.get("feature") or _slug_feature(first_req["uri"]))
+    contract_id = str(scenario.get("contract_id") or f"{feature}.workflow.v1")
+    last_status = captured_steps[-1]["expected_response"]["status"] if captured_steps else 200
+
+    contract = ActionContract(
+        contract_id=contract_id,
+        feature=feature,
+        method="WORKFLOW",
+        uri=first_req["uri"],
+        kind="workflow",
+        source_files=list(scenario.get("source_files", [])),
+        expected_status=last_status,
+        steps=captured_steps,
+        auth_required=bool(scenario.get("auth_required", True)),
+        expected_db_tables=list(scenario.get("expected_db_tables", [])),
+        expected_events_or_jobs=sorted(set(all_effects)),
+        capture_mode="live_workflow",
         notes=str(scenario.get("notes", "")),
     )
     out_path = save_contract(contracts_dir, contract)
     write_contract_index(contracts_dir)
     return {
         "contract_id": contract_id,
-        "status": status,
+        "kind": "workflow",
+        "steps": len(captured_steps),
         "path": str(out_path),
     }
+
+
+def capture_cli_scenario(
+    command: list[str],
+    cwd: Path,
+    contracts_dir: Path,
+    contract_id: str | None = None,
+    feature: str = "console",
+    target_command: list[str] | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Capture a CLI command contract (exit code, JSON/text stdout) for Artisan vs target parity."""
+    proc = subprocess.run(
+        command,
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    stdout = proc.stdout.strip()
+    parsed_json: Any = None
+    if stdout.startswith(("{", "[")):
+        try:
+            parsed_json = json.loads(stdout)
+        except json.JSONDecodeError:
+            parsed_json = None
+
+    cid = contract_id or f"{feature}.cli.v1"
+    contract = ActionContract(
+        contract_id=cid,
+        feature=feature,
+        method="CLI",
+        uri=" ".join(command),
+        kind="cli",
+        expected_status=proc.returncode,
+        cli={
+            "source_command": command,
+            "target_command": target_command or command,
+            "expected_exit_code": proc.returncode,
+            "stdout_json_schema": infer_json_schema(parsed_json) if parsed_json is not None else None,
+            "stdout_json": parsed_json,
+            "stdout_lines": stdout.splitlines() if parsed_json is None else None,
+        },
+        capture_mode="live_cli",
+    )
+    out_path = save_contract(contracts_dir, contract)
+    write_contract_index(contracts_dir)
+    return {"contract_id": cid, "exit_code": proc.returncode, "path": str(out_path)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -257,10 +357,17 @@ def main(argv: list[str] | None = None) -> int:
     p_static.add_argument("--source", required=True)
     p_static.add_argument("--output", required=True)
 
-    p_http = sub.add_parser("http", help="Capture live HTTP contracts from a local isolated PHP server.")
+    p_http = sub.add_parser("http", help="Capture live HTTP/workflow contracts from a local isolated server.")
     p_http.add_argument("--base-url", required=True)
-    p_http.add_argument("--scenarios", required=True, help="JSON file with list of HTTP scenario objects.")
+    p_http.add_argument("--scenarios", required=True, help="JSON file with list of HTTP/workflow scenario objects.")
     p_http.add_argument("--output", required=True)
+
+    p_cli = sub.add_parser("cli", help="Capture a CLI command contract.")
+    p_cli.add_argument("--cwd", default=".")
+    p_cli.add_argument("--output", required=True)
+    p_cli.add_argument("--contract-id")
+    p_cli.add_argument("--feature", default="console")
+    p_cli.add_argument("cmd", nargs=argparse.REMAINDER)
 
     args = parser.parse_args(argv)
     if args.mode == "from-audit":
@@ -270,12 +377,24 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"captured": len(res), "contracts": res}, indent=2))
         return 0
 
-    scenarios = json.loads(Path(args.scenarios).read_text(encoding="utf-8"))
-    results = [
-        capture_http_scenario(args.base_url, sc, Path(args.output))
-        for sc in scenarios
-    ]
-    print(json.dumps({"captured": len(results), "contracts": results}, indent=2))
+    if args.mode == "http":
+        scenarios = json.loads(Path(args.scenarios).read_text(encoding="utf-8"))
+        results = [
+            capture_http_scenario(args.base_url, sc, Path(args.output))
+            for sc in scenarios
+        ]
+        print(json.dumps({"captured": len(results), "contracts": results}, indent=2))
+        return 0
+
+    cmd = [c for c in args.cmd if c != "--"]
+    res = capture_cli_scenario(
+        cmd,
+        Path(args.cwd),
+        Path(args.output),
+        contract_id=args.contract_id,
+        feature=args.feature,
+    )
+    print(json.dumps(res, indent=2))
     return 0
 
 

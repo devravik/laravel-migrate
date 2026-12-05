@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Contract schema & storage helpers for .laravel-migrate/contracts/ (M3)."""
+"""Contract schemas, storage helpers, and shared HTTP session runner for M3."""
 
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import re
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,23 +50,145 @@ class HttpExpectation:
 
 @dataclass
 class ActionContract:
-    """Observable behavioural contract for a migrated feature or route action."""
+    """Observable behavioural contract for an HTTP route, multi-step workflow, or CLI command."""
 
     contract_id: str
     feature: str
     method: str
     uri: str
+    kind: str = "http"
     source_files: list[str] = field(default_factory=list)
     required_checks: list[str] = field(default_factory=lambda: list(REQUIRED_PARITY_CHECKS))
     expected_status: int = 200
     request: dict[str, Any] = field(default_factory=dict)
     expected_response: dict[str, Any] = field(default_factory=dict)
+    steps: list[dict[str, Any]] = field(default_factory=list)
+    cli: dict[str, Any] = field(default_factory=dict)
     auth_required: bool = False
     policy_abilities: list[str] = field(default_factory=list)
     expected_db_tables: list[str] = field(default_factory=list)
     expected_events_or_jobs: list[str] = field(default_factory=list)
     capture_mode: str = "static"
     notes: str = ""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def _render_template(value: Any, variables: dict[str, str]) -> Any:
+    if isinstance(value, str):
+        rendered = value
+        for k, v in variables.items():
+            rendered = rendered.replace(f"{{{{{k}}}}}", v)
+        return rendered
+    if isinstance(value, list):
+        return [_render_template(item, variables) for item in value]
+    if isinstance(value, dict):
+        return {k: _render_template(v, variables) for k, v in value.items()}
+    return value
+
+
+def _lookup_dotpath(obj: Any, path: str) -> Any:
+    cur = obj
+    for part in path.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
+class HttpSessionClient:
+    """Stateful HTTP client retaining cookies and extracted workflow variables across steps."""
+
+    def __init__(self) -> None:
+        self.cookie_jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.cookie_jar),
+            _NoRedirectHandler(),
+        )
+        self.variables: dict[str, str] = {}
+
+    def execute(
+        self,
+        base_url: str,
+        step_spec: dict[str, Any],
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        spec = _render_template(step_spec, self.variables)
+        method = str(spec.get("method", "GET")).upper()
+        uri = str(spec.get("uri", "/"))
+        url = urllib.parse.urljoin(base_url.rstrip("/") + "/", uri.lstrip("/"))
+        query = spec.get("query") or {}
+        if query:
+            sep = "&" if "?" in url else "?"
+            url = f"{url}{sep}{urllib.parse.urlencode(query)}"
+
+        headers = {
+            k: v
+            for k, v in (spec.get("headers") or {}).items()
+            if v != "<redacted>"
+        }
+        headers.setdefault("Accept", "application/json")
+
+        body_bytes: bytes | None = None
+        if spec.get("json_body") is not None:
+            body_bytes = json.dumps(spec["json_body"]).encode("utf-8")
+            headers.setdefault("Content-Type", "application/json")
+        elif spec.get("form_body") is not None:
+            body_bytes = urllib.parse.urlencode(spec["form_body"]).encode("utf-8")
+            headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+
+        req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                status = resp.status
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                raw_body = resp.read()
+        except urllib.error.HTTPError as err:
+            with err:
+                status = err.code
+                resp_headers = {k.lower(): v for k, v in err.headers.items()}
+                raw_body = err.read()
+
+        text_body = raw_body.decode("utf-8", errors="replace")
+        parsed_json: Any = None
+        content_type = resp_headers.get("content-type", "")
+        if "application/json" in content_type or text_body.lstrip().startswith(("{", "[")):
+            try:
+                parsed_json = json.loads(text_body)
+            except json.JSONDecodeError:
+                parsed_json = None
+
+        for var_name, rule in (step_spec.get("extract") or {}).items():
+            if not isinstance(rule, str) or ":" not in rule:
+                continue
+            source_kind, source_key = rule.split(":", 1)
+            if source_kind == "json" and parsed_json is not None:
+                found = _lookup_dotpath(parsed_json, source_key)
+                if found is not None:
+                    self.variables[var_name] = str(found)
+            elif source_kind == "header":
+                val = resp_headers.get(source_key.lower())
+                if val is not None:
+                    self.variables[var_name] = val
+            elif source_kind == "cookie":
+                for cookie in self.cookie_jar:
+                    if cookie.name == source_key and cookie.value is not None:
+                        self.variables[var_name] = cookie.value
+                        break
+
+        return {
+            "method": method,
+            "uri": uri,
+            "request_headers": headers,
+            "status": status,
+            "headers": resp_headers,
+            "body": text_body,
+            "json": parsed_json,
+        }
 
 
 def _safe_filename(contract_id: str) -> str:
@@ -96,6 +222,7 @@ def write_contract_index(contracts_dir: Path) -> Path:
         "contracts": [
             {
                 "contract_id": c.get("contract_id"),
+                "kind": c.get("kind", "http"),
                 "feature": c.get("feature"),
                 "method": c.get("method"),
                 "uri": c.get("uri"),
