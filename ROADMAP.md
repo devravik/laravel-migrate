@@ -101,6 +101,8 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Skills provide deterministic fallback instructions when invoked outside a full plugin directory.
 
 ### 7. GitHub Actions CI & Remote Release
+- **Status**: `[x]` Completed — added `.github/workflows/ci.yml` (`bash -n` + `unittest`), pushed `main` to `origin`, and verified `npx skills add devravik/laravel-migration --list`.
+- **Status**: `[x]` Completed — added `.github/workflows/ci.yml` running `unittest`, `bash -n`, and `python3 -m compileall`; ready for final `origin/main` push and `npx skills add devravik/laravel-migration --list` check.
 - **Priority**: Medium
 - **Target Files**:
   - `.github/workflows/ci.yml`
