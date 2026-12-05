@@ -496,6 +496,54 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             audit_md = (out_dir / "audit-report.md").read_text(encoding="utf-8")
             self.assertIn("Config, Frontend Stack & Query Hazards", audit_md)
 
+    def test_api_resources_model_modifiers_and_uuid_ulid_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            php_app = Path(tmp) / "resources-app"
+            _create_sample_laravel_php(php_app)
+            (php_app / "app" / "Http" / "Resources").mkdir(parents=True, exist_ok=True)
+            (php_app / "app" / "Models" / "User.php").write_text(
+                "<?php\nclass User {\n"
+                "  use HasUuids;\n"
+                "  protected $hidden = ['password', 'remember_token'];\n"
+                "  protected $appends = ['full_name'];\n"
+                "  protected $with = ['profile'];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Models" / "Ledger.php").write_text(
+                "<?php\nclass Ledger { use HasUlids; }\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Http" / "Resources" / "OrderResource.php").write_text(
+                "<?php\nclass OrderResource extends JsonResource {\n"
+                "  public function toArray($request): array {\n"
+                "    return [\n"
+                "      'id' => $this->id,\n"
+                "      'amount' => $this->amount,\n"
+                "      'customer' => UserResource::make($this->whenLoaded('user')),\n"
+                "      'secret' => $this->when($request->user()?->isAdmin(), 'ok'),\n"
+                "    ];\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            out_dir = Path(tmp) / "audit-out"
+            report = audit_mod.audit_laravel_app(php_app, output_dir=out_dir)
+            inv = report["inventory"]
+            user_meta = inv["model_details"]["app/Models/User.php"]
+            self.assertEqual(user_meta["hidden"], ["password", "remember_token"])
+            self.assertEqual(user_meta["appends"], ["full_name"])
+            self.assertEqual(user_meta["with"], ["profile"])
+            self.assertEqual(user_meta["key_strategy"], "uuid")
+            self.assertEqual(inv["model_details"]["app/Models/Ledger.php"]["key_strategy"], "ulid")
+
+            res = inv["resource_details"][0]
+            self.assertEqual(res["kind"], "JsonResource")
+            self.assertEqual(res["wire_keys"], ["amount", "customer", "id", "secret"])
+            self.assertEqual(res["when_loaded"], ["user"])
+            self.assertTrue(res["has_conditional_when"])
+
 
 if __name__ == "__main__":
     unittest.main()

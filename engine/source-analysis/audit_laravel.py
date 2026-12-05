@@ -262,6 +262,34 @@ def inspect_routes(source_dir: Path, run_artisan: bool = False) -> tuple[list[di
     return inspect_routes_static(source_dir), "static"
 
 
+def _extract_php_string_list(text: str, prop_name: str) -> list[str]:
+    m = re.search(rf"\${re.escape(prop_name)}\s*=\s*\[([^\]]*)\]", text, re.DOTALL)
+    return re.findall(r"['\"]([^'\"]+)['\"]", m.group(1)) if m else []
+
+
+def inspect_api_resources(source_dir: Path) -> list[dict[str, Any]]:
+    """Extract Eloquent JsonResource / ResourceCollection wire keys and conditional relations."""
+    resources: list[dict[str, Any]] = []
+    for rel in _list_php_files(source_dir, "app/Http/Resources"):
+        text = _read_text(source_dir / rel)
+        kind = "ResourceCollection" if "ResourceCollection" in text else "JsonResource"
+        to_array_m = re.search(r"function\s+toArray\s*\([^)]*\)[^{]*\{(.*)\}", text, re.DOTALL)
+        body = to_array_m.group(1) if to_array_m else text
+        wire_keys = sorted(set(re.findall(r"['\"]([a-zA-Z0-9_.-]+)['\"]\s*=>", body)))
+        when_loaded = sorted(set(re.findall(r"whenLoaded\s*\(\s*['\"]([^'\"]+)['\"]", body)))
+        has_conditional_when = "->when(" in body or "$this->when(" in body
+        resources.append(
+            {
+                "file": rel,
+                "kind": kind,
+                "wire_keys": wire_keys,
+                "when_loaded": when_loaded,
+                "has_conditional_when": has_conditional_when,
+            }
+        )
+    return resources
+
+
 def inspect_requests_and_policies(source_dir: Path) -> tuple[dict[str, Any], dict[str, list[str]], dict[str, Any]]:
     request_rules: dict[str, Any] = {}
     for rel in _list_php_files(source_dir, "app/Http/Requests"):
@@ -281,14 +309,27 @@ def inspect_requests_and_policies(source_dir: Path) -> tuple[dict[str, Any], dic
     for rel in _list_php_files(source_dir, "app/Models"):
         text = _read_text(source_dir / rel)
         tbl_m = MODEL_TABLE_RE.search(text)
-        fill_m = MODEL_FILLABLE_RE.search(text)
         casts_m = MODEL_CASTS_RE.search(text)
-        fillable = re.findall(r"['\"]([^'\"]+)['\"]", fill_m.group(1)) if fill_m else []
+        fillable = _extract_php_string_list(text, "fillable")
         casts = {k: v.strip().strip("'\"") for k, v in RULE_ENTRY_RE.findall(casts_m.group(1))} if casts_m else {}
+        if "HasUuids" in text:
+            key_strategy = "uuid"
+        elif "HasUlids" in text:
+            key_strategy = "ulid"
+        elif re.search(r"\$incrementing\s*=\s*false|\$keyType\s*=\s*['\"]string['\"]", text):
+            key_strategy = "string_non_incrementing"
+        else:
+            key_strategy = "auto_increment_int"
+
         model_details[rel] = {
             "table": tbl_m.group(1) if tbl_m else None,
             "fillable": fillable,
             "casts": casts,
+            "hidden": _extract_php_string_list(text, "hidden"),
+            "visible": _extract_php_string_list(text, "visible"),
+            "appends": _extract_php_string_list(text, "appends"),
+            "with": _extract_php_string_list(text, "with"),
+            "key_strategy": key_strategy,
             "soft_deletes": "SoftDeletes" in text,
             "has_roles": ("HasRoles" in text or "HasPermissions" in text),
         }
@@ -1124,6 +1165,7 @@ def audit_laravel_app(
     routes, route_source = inspect_routes(src, run_artisan=run_artisan)
     database = inspect_database(src)
     request_rules, policy_abilities, model_details = inspect_requests_and_policies(src)
+    resource_details = inspect_api_resources(src)
     command_details, schedules = inspect_console_and_schedules(src)
     mail_details, notification_details, blade_views = inspect_mail_and_notifications(src)
     roles_permissions, webhooks = inspect_gates_roles_and_webhooks(src, routes)
@@ -1139,6 +1181,8 @@ def audit_laravel_app(
         "controllers": _list_php_files(src, "app/Http/Controllers"),
         "requests": _list_php_files(src, "app/Http/Requests"),
         "request_rules": request_rules,
+        "resources": [r["file"] for r in resource_details],
+        "resource_details": resource_details,
         "middleware": _list_php_files(src, "app/Http/Middleware"),
         "models": _list_php_files(src, "app/Models"),
         "model_details": model_details,
@@ -1183,6 +1227,7 @@ def audit_laravel_app(
         "routes_discovered": len(routes),
         "controllers": len(inventory["controllers"]),
         "models": len(inventory["models"]),
+        "resources": len(resource_details),
         "policies": len(inventory["policies"]),
         "gates": len(roles_permissions["gates"]),
         "jobs": len(inventory["jobs"]),
@@ -1284,6 +1329,7 @@ def audit_laravel_app(
             f"- **Rate Limiters**: {', '.join(f'`{r['name']}`' for r in deep_context['rate_limiters']) or 'none'}",
             f"- **Locales**: {', '.join(f'`{l}`' for l in deep_context['localization']['locales']) or 'default'}",
             f"- **Raw SQL / DB Views & Triggers Files**: {len(deep_context['raw_sql_and_db_objects'])}",
+            f"- **API Resources (`app/Http/Resources`)**: {len(resource_details)}",
         ]
     )
 

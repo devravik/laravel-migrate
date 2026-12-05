@@ -153,6 +153,7 @@ def generate_migration_plan(
     all_source_files = (
         inventory.get("controllers", [])
         + inventory.get("requests", [])
+        + inventory.get("resources", [])
         + inventory.get("middleware", [])
         + inventory.get("models", [])
         + inventory.get("policies", [])
@@ -382,6 +383,23 @@ def generate_migration_plan(
     )
     pkg_assessments = analyze_package_compatibility(packages, precomputed=precomputed_pkg)
     decisions_required = [p["package"] for p in pkg_assessments if p.get("requires_developer_decision")]
+
+    model_details = inventory.get("model_details") or {}
+    serialization_contracts = {
+        "api_resources": list(inventory.get("resource_details") or []),
+        "model_rules": {
+            m: {
+                "hidden": meta.get("hidden", []),
+                "visible": meta.get("visible", []),
+                "appends": meta.get("appends", []),
+                "with": meta.get("with", []),
+                "key_strategy": meta.get("key_strategy", "auto_increment_int"),
+            }
+            for m, meta in sorted(model_details.items())
+            if meta.get("hidden") or meta.get("visible") or meta.get("appends") or meta.get("with") or meta.get("key_strategy") != "auto_increment_int"
+        },
+    }
+
     plan = {
         "schema_version": 1,
         "source_path": inventory.get("source_path"),
@@ -414,6 +432,7 @@ def generate_migration_plan(
         "frontend_stack": fs,
         "rate_limiters": list(inventory.get("rate_limiters") or []),
         "raw_sql_hazards": list(inventory.get("raw_sql_and_db_objects") or []),
+        "api_serialization_contracts": serialization_contracts,
         "discovered_target_skills": discovered_skill_names,
         "package_compatibility": pkg_assessments,
         "features": entries,
@@ -484,6 +503,16 @@ def generate_migration_plan(
             md_lines.append(f"- RateLimiter `{rl['name']}` (`{rl['file']}`) -> port limit policy & headers.")
         for hz in plan.get("raw_sql_hazards", []):
             md_lines.append(f"- Raw SQL / DB objects in `{hz['file']}`: {', '.join(hz['patterns'])}")
+
+    ser_c = plan.get("api_serialization_contracts") or {}
+    if ser_c.get("api_resources") or ser_c.get("model_rules"):
+        md_lines.extend(["", "## API Resource & Model Serialization Rules", ""])
+        for res in ser_c.get("api_resources", []):
+            md_lines.append(f"- Resource `{res['file']}` ({res['kind']}): keys={res['wire_keys']} whenLoaded={res['when_loaded']}")
+        for m, mrule in ser_c.get("model_rules", {}).items():
+            md_lines.append(
+                f"- Model `{m}`: key_strategy=`{mrule['key_strategy']}`, hidden={mrule['hidden']}, appends={mrule['appends']}, with={mrule['with']}"
+            )
 
     md_lines.extend(
         [

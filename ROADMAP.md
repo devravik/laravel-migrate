@@ -303,7 +303,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
 ## Phase 4 — Enterprise Scale, API Fidelity, Media, Shadow Traffic & Test Parity
 
 ### 20. Eloquent API Resources, Serialization Modifiers & UUID/ULID Key Audit
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — added `inspect_api_resources` and `$hidden`/`$visible`/`$appends`/`$with`/`key_strategy` extraction in `audit_laravel.py`, `api_serialization_contracts` in `planner.py`, and unit tests.
 - **Priority**: High
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
