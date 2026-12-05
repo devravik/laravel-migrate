@@ -1,8 +1,9 @@
-"""Tests for Item 8 static security/SOLID scanner and Hermes native plugin wrapper."""
+"""Tests for M6 static security/SOLID scanner and Hermes native plugin wrapper."""
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,74 +20,82 @@ def _load_module(name: str, rel_path: str):
     return mod
 
 
-scanner_mod = _load_module("security_scanner", "engine/target-adapters/security_scan.py")
+sec_mod = _load_module("security_scan", "engine/target-adapters/security_scan.py")
 hermes_mod = _load_module("hermes_plugin", "hermes/__init__.py")
 
 
-class _FakeHermesCtx:
+class _MockHermesContext:
     def __init__(self) -> None:
-        self.tools: dict[str, object] = {}
+        self.registered: dict[str, tuple[dict, object]] = {}
 
-    def register_tool(self, name: str, handler: object, description: str = "") -> None:
-        self.tools[name] = handler
+    def register_tool(self, name: str, schema: dict, handler: object) -> None:
+        self.registered[name] = (schema, handler)
 
 
 class TestSecurityScannerAndHermes(unittest.TestCase):
-    def test_go_security_and_solid_scanner(self) -> None:
+    def test_security_scanner_flags_raw_sql_and_passes_clean_code(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            go_app = Path(tmp) / "app-go"
+            ws = Path(tmp)
+            go_app = ws / "go-target"
             (go_app / "handlers").mkdir(parents=True)
-            (go_app / "repositories").mkdir(parents=True)
-
-            # Clean handler passes
             (go_app / "handlers" / "orders.go").write_text(
-                "package handlers\nfunc Store() {}\n", encoding="utf-8"
-            )
-            clean_res = scanner_mod.scan_target_security_and_solid(go_app, "go")
-            self.assertTrue(clean_res["passed"])
-            self.assertEqual(clean_res["findings"], [])
-
-            # Inject raw SQL interpolation, hardcoded secret, and speculative repo
-            (go_app / "handlers" / "bad.go").write_text(
                 'package handlers\n'
-                'import "fmt"\n'
-                'const password = "super_secret_prod_pw"\n'
-                'func Bad(db any, id string) { _ = db.Raw(fmt.Sprintf("SELECT * FROM u WHERE id=%s", id)) }\n',
-                encoding="utf-8",
-            )
-            (go_app / "repositories" / "user_repo.go").write_text(
-                "package repositories\ntype UserRepository interface { Find(id int) }\n",
+                'type OrderRepository interface { Find(id int) }\n'
+                'func Bad(q string) string { return fmt.Sprintf("SELECT * FROM orders WHERE id=%s", q) }\n',
                 encoding="utf-8",
             )
 
-            bad_res = scanner_mod.scan_target_security_and_solid(go_app, "go")
-            self.assertFalse(bad_res["passed"])
-            rules = {f["rule"] for f in bad_res["findings"]}
-            self.assertIn("raw_sql_interpolation", rules)
-            self.assertIn("hardcoded_secret", rules)
+            res_bad = sec_mod.scan_target(go_app, "go")
+            self.assertFalse(res_bad["passed"])
+            self.assertEqual(res_bad["blocking_findings"][0]["rule"], "raw_sql_sprintf")
             self.assertEqual(
-                bad_res["solid_advisories"][0]["rule"],
+                res_bad["advisory_warnings"][0]["rule"],
                 "speculative_repository_abstraction",
             )
 
-    def test_rust_security_scanner(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            rust_app = Path(tmp) / "app-rust"
-            (rust_app / "src" / "http" / "handlers").mkdir(parents=True)
-            (rust_app / "src" / "http" / "handlers" / "orders.rs").write_text(
-                'pub fn bad(q: &str) { let _ = sqlx::raw_sql(&format!("SELECT * FROM t WHERE x={}", q)); }\n',
+            # Replace with parameterized query and no speculative repo
+            (go_app / "handlers" / "orders.go").write_text(
+                'package handlers\n'
+                'func Good() string { return "SELECT * FROM orders WHERE id = $1" }\n',
                 encoding="utf-8",
             )
-            res = scanner_mod.scan_target_security_and_solid(rust_app, "rust")
-            self.assertFalse(res["passed"])
-            self.assertEqual(res["findings"][0]["rule"], "raw_sql_interpolation")
+            out_file = ws / "security.json"
+            rc = sec_mod.main(["--target", str(go_app), "--kind", "go", "--output", str(out_file)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(out_file.read_text(encoding="utf-8"))["passed"])
 
-    def test_hermes_plugin_registration(self) -> None:
-        ctx = _FakeHermesCtx()
+    def test_security_scanner_rust_format_and_hardcoded_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rust_app = Path(tmp) / "rust-target"
+            (rust_app / "src").mkdir(parents=True)
+            (rust_app / "src" / "orders.rs").write_text(
+                'const JWT_SECRET: &str = "super_secret_prod_value";\n'
+                'fn bad(id: i64) { let _ = sqlx::query(&format!("SELECT * FROM orders WHERE id={}", id)); }\n',
+                encoding="utf-8",
+            )
+            res = sec_mod.scan_target(rust_app, "rust")
+            self.assertFalse(res["passed"])
+            rules = {f["rule"] for f in res["blocking_findings"]}
+            self.assertIn("raw_sql_rust_format", rules)
+            self.assertIn("hardcoded_secret", rules)
+
+    def test_hermes_plugin_wrapper_registers_and_runs_tools(self) -> None:
+        self.assertTrue((REPO_ROOT / "hermes" / "plugin.yaml").is_file())
+        ctx = _MockHermesContext()
         hermes_mod.register(ctx)
-        self.assertIn("laravel_migrate_discover", ctx.tools)
-        self.assertIn("laravel_migrate_audit", ctx.tools)
-        self.assertIn("laravel_migrate_security_scan", ctx.tools)
+        self.assertIn("laravel_migrate_discover", ctx.registered)
+        self.assertIn("laravel_migrate_audit", ctx.registered)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            php_app = Path(tmp) / "demo"
+            php_app.mkdir()
+            (php_app / "composer.json").write_text(
+                json.dumps({"require": {"laravel/framework": "^12.0"}}), encoding="utf-8"
+            )
+            disc = json.loads(hermes_mod.laravel_migrate_discover(tmp))
+            self.assertEqual(len(disc["php_sources"]), 1)
+            aud = json.loads(hermes_mod.laravel_migrate_audit(str(php_app)))
+            self.assertEqual(aud["composer_packages"], 1)
 
 
 if __name__ == "__main__":

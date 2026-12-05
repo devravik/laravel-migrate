@@ -102,7 +102,6 @@ This roadmap tracks pending improvements and hardening items after the initial M
 
 ### 7. GitHub Actions CI & Remote Release
 - **Status**: `[x]` Completed — added `.github/workflows/ci.yml` (`bash -n` + `unittest`), pushed `main` to `origin`, and verified `npx skills add devravik/laravel-migration --list`.
-- **Status**: `[x]` Completed — added `.github/workflows/ci.yml` running `unittest`, `bash -n`, and `python3 -m compileall`; ready for final `origin/main` push and `npx skills add devravik/laravel-migration --list` check.
 - **Priority**: Medium
 - **Target Files**:
   - `.github/workflows/ci.yml`
@@ -114,6 +113,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - CI passes on `main`, and `skills.sh` / `npx skills add` resolves all skills cleanly.
 
 ### 8. Static Security & Pragmatic SOLID Target Scanner + Hermes Plugin Wrapper
+- **Status**: `[x]` Completed — added `engine/target-adapters/security_scan.py` (wired into `skills/verify/SKILL.md`), Hermes native plugin wrapper (`hermes/plugin.yaml`, `hermes/__init__.py`, `scripts/install-agents.sh`), and unit tests.
 - **Status**: `[x]` Completed — added `engine/target-adapters/security_scan.py` (wired into `skills/verify/SKILL.md`) and optional Hermes native plugin wrapper (`hermes/plugin.yaml`, `hermes/__init__.py`, wired into `scripts/install-agents.sh`).
 - **Priority**: Low
 - **Target Files**:

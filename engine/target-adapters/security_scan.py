@@ -14,108 +14,113 @@ from typing import Any
 
 IGNORED_DIRS = {"vendor", "target", "node_modules", ".git", ".laravel-migrate"}
 
-RAW_SQL_GO_RE = re.compile(
-    r"\.(?:Raw|Exec|Query|QueryRow)\s*\(\s*(?:fmt\.Sprintf\(|[a-zA-Z0-9_]+\s*\+)",
+RAW_SQL_PATTERNS = (
+    ("raw_sql_sprintf", re.compile(r'fmt\.Sprintf\s*\(\s*["\']\s*(?:SELECT|INSERT|UPDATE|DELETE)\b', re.IGNORECASE)),
+    ("raw_sql_concat", re.compile(r'\bdb\.(?:Raw|Exec|Query)\s*\([^)]*\+', re.IGNORECASE)),
+    ("raw_sql_rust_format", re.compile(r'(?:sqlx::query|query_as)\s*\(\s*&?\s*format!\s*\(', re.IGNORECASE)),
+    ("raw_sql_rust_string_format", re.compile(r'format!\s*\(\s*["\']\s*(?:SELECT|INSERT|UPDATE|DELETE)\b', re.IGNORECASE)),
 )
-RAW_SQL_RUST_RE = re.compile(
-    r"(?:sqlx::(?:query|raw_sql)|query_as)\s*(?:::<[^>]+>)?\s*\(\s*&?\s*format!\s*\(",
-)
+
 HARDCODED_SECRET_RE = re.compile(
-    r"(?:password|secret|api_key|token)\s*[:=]\s*\"(?!change_me|example|test|dummy)[^\"]{8,}\"",
-    re.IGNORECASE,
+    r'\b(?:APP_KEY|JWT_SECRET|API_SECRET|DB_PASSWORD|STRIPE_SECRET)\b(?:\s*:\s*[^=]+|\s+string)?\s*[:=]+\s*["\']([^"\']{8,})["\']'
 )
+
 SPECULATIVE_REPO_RE = re.compile(
-    r"(?:type\s+\w*Repository\s+interface|pub\s+trait\s+\w*Repository\b)",
-)
-UNTYPED_MAP_BIND_GO_RE = re.compile(
-    r"json\.NewDecoder\([^)]*\)\.Decode\(\s*&\s*map\[string\]",
+    r'(?:type\s+[A-Za-z0-9_]+Repository\s+interface\b|pub\s+trait\s+[A-Za-z0-9_]+Repository\b)'
 )
 
 
-def scan_target_security_and_solid(target_dir: Path, kind: str) -> dict[str, Any]:
-    """Scan Go or Rust target files for security anti-patterns and Pragmatic SOLID smells."""
+def scan_target(target_dir: Path, kind: str) -> dict[str, Any]:
+    """Scan Go or Rust target source files for security anti-patterns and SOLID smells."""
     if kind not in ("go", "rust"):
         raise ValueError(f"Unsupported kind: {kind}")
 
     root = target_dir.resolve()
-    if not root.is_dir():
-        raise FileNotFoundError(f"Target directory not found: {root}")
-
     ext = ".go" if kind == "go" else ".rs"
-    findings: list[dict[str, Any]] = []
-    advisories: list[dict[str, Any]] = []
-    files_scanned = 0
+    blocking: list[dict[str, Any]] = []
+    advisory: list[dict[str, Any]] = []
+    scanned_files = 0
 
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
         for fname in sorted(filenames):
-            if not fname.endswith(ext):
-                continue
             path = Path(dirpath) / fname
+            if path.suffix != ext:
+                continue
             rel = path.relative_to(root).as_posix()
             is_test = (
-                rel.startswith("tests/")
-                or fname.endswith("_test.go")
-                or fname.endswith("_test.rs")
+                rel.endswith("_test.go")
+                or rel.startswith("tests/")
+                or "/tests/" in rel
             )
-            files_scanned += 1
+            scanned_files += 1
             text = path.read_text(encoding="utf-8", errors="replace")
             lines = text.splitlines()
 
-            if kind == "go":
-                for m in RAW_SQL_GO_RE.finditer(text):
-                    findings.append(
-                        {"severity": "high", "rule": "raw_sql_interpolation", "file": rel, "match": m.group(0)}
-                    )
-                for m in UNTYPED_MAP_BIND_GO_RE.finditer(text):
-                    findings.append(
-                        {"severity": "medium", "rule": "untyped_mass_assignment", "file": rel, "match": m.group(0)}
-                    )
-            else:
-                for m in RAW_SQL_RUST_RE.finditer(text):
-                    findings.append(
-                        {"severity": "high", "rule": "raw_sql_interpolation", "file": rel, "match": m.group(0)}
-                    )
+            for idx, line in enumerate(lines, start=1):
+                for rule_id, pat in RAW_SQL_PATTERNS:
+                    if pat.search(line):
+                        blocking.append(
+                            {
+                                "rule": rule_id,
+                                "severity": "high",
+                                "file": rel,
+                                "line": idx,
+                                "snippet": line.strip()[:120],
+                            }
+                        )
+                if not is_test:
+                    sec_m = HARDCODED_SECRET_RE.search(line)
+                    if sec_m and not sec_m.group(1).startswith(("${", "env:")):
+                        blocking.append(
+                            {
+                                "rule": "hardcoded_secret",
+                                "severity": "high",
+                                "file": rel,
+                                "line": idx,
+                                "snippet": "<redacted>",
+                            }
+                        )
 
-            if not is_test:
-                for m in HARDCODED_SECRET_RE.finditer(text):
-                    findings.append(
-                        {"severity": "high", "rule": "hardcoded_secret", "file": rel, "match": "<redacted>"}
-                    )
-
-            for m in SPECULATIVE_REPO_RE.finditer(text):
-                advisories.append(
-                    {"rule": "speculative_repository_abstraction", "file": rel, "match": m.group(0)}
-                )
-
-            if ("handlers/" in rel or "src/http/handlers/" in rel) and len(lines) > 350:
-                advisories.append(
+            if SPECULATIVE_REPO_RE.search(text):
+                advisory.append(
                     {
-                        "rule": "oversized_handler",
+                        "rule": "speculative_repository_abstraction",
                         "file": rel,
-                        "detail": f"{len(lines)} lines (>350); consider extracting domain service/operation.",
+                        "note": "Verify repository abstraction is genuinely needed per Pragmatic SOLID.",
                     }
                 )
 
-    high_count = sum(1 for f in findings if f["severity"] == "high")
+            if ("handlers/" in rel or "/handlers/" in rel) and len(lines) > 400:
+                advisory.append(
+                    {
+                        "rule": "oversized_handler",
+                        "file": rel,
+                        "lines": len(lines),
+                        "note": "Consider extracting cohesive domain service/operation functions.",
+                    }
+                )
+
+    passed = len(blocking) == 0
     return {
         "framework": f"laravel-{kind}",
         "target_path": str(root),
-        "files_scanned": files_scanned,
-        "passed": high_count == 0,
-        "findings": findings,
-        "solid_advisories": advisories,
+        "scanned_files": scanned_files,
+        "passed": passed,
+        "status": "verified" if passed else "failed",
+        "blocking_findings": blocking,
+        "advisory_warnings": advisory,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Scan Go/Rust target for security & SOLID issues.")
+    parser = argparse.ArgumentParser(description="Static security & Pragmatic SOLID scanner.")
     parser.add_argument("--target", required=True)
     parser.add_argument("--kind", required=True, choices=["go", "rust"])
     parser.add_argument("--output")
     args = parser.parse_args(argv)
 
-    res = scan_target_security_and_solid(Path(args.target), args.kind)
+    res = scan_target(Path(args.target), args.kind)
     encoded = json.dumps(res, indent=2) + "\n"
     if args.output:
         out_p = Path(args.output)

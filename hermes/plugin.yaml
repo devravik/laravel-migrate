@@ -1,9 +1,6 @@
 name: laravel-migrate
 version: 0.1.0
-description: >-
-  Local, agentic migration toolkit for porting Laravel PHP applications to
-  native Laravel Go or Laravel Rust with deterministic verification.
+description: Local, deterministic discovery and audit tools for Laravel PHP to Go/Rust migration.
 provides_tools:
   - laravel_migrate_discover
   - laravel_migrate_audit
-  - laravel_migrate_security_scan
