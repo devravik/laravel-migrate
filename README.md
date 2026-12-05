@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/logo.svg" alt="Laravel Migrate Logo" width="84" />
+<img src="assets/banner.webp" alt="Laravel Migrate — PHP to Rust and Go" width="680" />
 
 # Laravel Migrate
 

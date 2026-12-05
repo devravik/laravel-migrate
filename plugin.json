@@ -3,7 +3,7 @@
   "displayName": "Laravel Migrate",
   "description": "Local, agentic migration toolkit for porting existing Laravel PHP applications to native Laravel Go or Laravel Rust with deterministic verification.",
   "version": "0.1.0",
-  "logo": "assets/logo.svg",
+  "logo": "assets/logo.png",
   "suggestedPrompts": [
     "Audit this Laravel PHP project and inspect Go/Rust target readiness",
     "Create a framework-native Go or Rust migration plan from the audit",
