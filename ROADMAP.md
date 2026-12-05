@@ -332,7 +332,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Multi-DB connections, read/write splits, and multi-tenancy traits/scopes are extracted cleanly into `inventory.json` and `plan.json`.
 
 ### 22. Multipart Uploads, Binary/CSV/PDF Downloads & Broadcast Auth Contracts
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — added RFC 7578 `multipart/form-data` encoding and SHA-256/byte-length tracking in `contracts.py`, download/CSV/`/broadcasting/auth` contract capture in `capture.py`, download/`Content-Disposition`/CSV-header verification in `runner.py`, and unit tests.
 - **Priority**: Medium-High
 - **Target Files**:
   - `engine/contract-store/contracts.py`

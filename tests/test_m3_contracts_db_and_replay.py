@@ -707,6 +707,123 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             )
             self.assertEqual(rc_mig_bad, 1)
 
+    def test_multipart_upload_binary_csv_download_and_broadcast_auth_contracts(self) -> None:
+        class MediaHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                ctype = self.headers.get("Content-Type", "")
+                if self.path == "/api/upload" and "multipart/form-data" in ctype and b'filename="avatar.png"' in raw and b"PNGDATA" in raw:
+                    body = json.dumps({"uploaded": True, "file": "avatar.png"}).encode("utf-8")
+                    self.send_response(201)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/broadcasting/auth" and b"private-orders" in raw:
+                    body = json.dumps({"auth": "appkey:sig"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(400)
+                self.end_headers()
+
+            def do_GET(self):
+                if self.path == "/exports/orders.csv":
+                    csv_bytes = b"id,total\n1,19.90\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/csv")
+                    self.send_header("Content-Disposition", 'attachment; filename="orders.csv"')
+                    self.send_header("Content-Length", str(len(csv_bytes)))
+                    self.end_headers()
+                    self.wfile.write(csv_bytes)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MediaHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}"
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp)
+                contracts_dir = ws / "contracts"
+                cap_up = capture_mod.capture_http_scenario(
+                    url,
+                    {
+                        "contract_id": "media.upload.v1",
+                        "feature": "media",
+                        "method": "POST",
+                        "uri": "/api/upload",
+                        "form_body": {"title": "profile"},
+                        "multipart_files": {
+                            "avatar": {"filename": "avatar.png", "content": "PNGDATA", "content_type": "image/png"}
+                        },
+                    },
+                    contracts_dir,
+                )
+                self.assertEqual(cap_up["status"], 201)
+
+                cap_csv = capture_mod.capture_http_scenario(
+                    url,
+                    {
+                        "contract_id": "exports.csv.v1",
+                        "feature": "exports",
+                        "method": "GET",
+                        "uri": "/exports/orders.csv",
+                        "verify_exact_bytes": True,
+                    },
+                    contracts_dir,
+                )
+                self.assertEqual(cap_csv["status"], 200)
+                csv_contract = json.loads((contracts_dir / "exports.csv.v1.json").read_text(encoding="utf-8"))
+                self.assertEqual(csv_contract["expected_response"]["expected_download"]["csv_headers"], ["id", "total"])
+
+                ok = runner_mod.replay_all(contracts_dir, target_url=url)
+                self.assertEqual(ok["overall_status"], "verified", ok)
+
+                # Bad CSV columns & wrong Content-Disposition must fail
+                bad_csv = runner_mod.evaluate_response(
+                    csv_contract,
+                    200,
+                    {"content-type": "text/csv", "content-disposition": 'attachment; filename="wrong.csv"'},
+                    "id,wrong_col\n1,19.90\n",
+                    actual_byte_length=20,
+                    actual_sha256="deadbeef",
+                )
+                self.assertEqual(bad_csv["status"], "failed")
+                joined = "\n".join(bad_csv["mismatches"])
+                self.assertIn("content-disposition mismatch", joined)
+                self.assertIn("CSV headers mismatch", joined)
+                self.assertIn("sha256 mismatch", joined)
+
+                # from-audit auto-synthesizes /broadcasting/auth contracts and replays against server
+                audit_dir = ws / "audit"
+                src_dir = ws / "php-src"
+                audit_dir.mkdir()
+                src_dir.mkdir()
+                (audit_dir / "inventory.json").write_text(
+                    json.dumps({"routes": [], "requests": [], "broadcast_channels": ["orders.{orderId}"]}),
+                    encoding="utf-8",
+                )
+                (audit_dir / "database.json").write_text(json.dumps({"created_tables": []}), encoding="utf-8")
+                bc_contracts = ws / "bc_contracts"
+                syn = capture_mod.extract_contracts_from_audit(audit_dir, src_dir, bc_contracts)
+                self.assertEqual(syn[0]["uri"], "/broadcasting/auth")
+                bc_res = runner_mod.replay_all(bc_contracts, target_url=url)
+                self.assertEqual(bc_res["overall_status"], "partially_verified")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import re
 import subprocess
@@ -137,6 +139,26 @@ def _build_expected_response(
 
     cookie_attrs = parse_set_cookie_attributes(exec_res.get("set_cookies") or [])
 
+    ct_base = content_type.split(";")[0].strip().lower()
+    expected_download: dict[str, Any] | None = None
+    if headers.get("content-disposition") or ct_base in (
+        "application/pdf",
+        "text/csv",
+        "application/octet-stream",
+        "application/zip",
+    ) or ct_base.startswith("image/"):
+        csv_headers: list[str] = []
+        if ct_base == "text/csv":
+            rows = list(csv.reader(io.StringIO(exec_res.get("body") or "")))
+            if rows:
+                csv_headers = rows[0]
+        expected_download = {
+            "content_disposition": headers.get("content-disposition"),
+            "byte_length": exec_res.get("byte_length"),
+            "sha256": exec_res.get("raw_sha256") if scenario.get("verify_exact_bytes") else None,
+            "csv_headers": csv_headers,
+        }
+
     return {
         "status": status,
         "content_type_prefix": content_type.split(";")[0].strip(),
@@ -149,6 +171,7 @@ def _build_expected_response(
         "required_headers": req_headers,
         "expected_headers": expected_headers,
         "expected_cookie_attributes": cookie_attrs,
+        "expected_download": expected_download,
         "side_effects": _extract_side_effects(headers, parsed_json),
         "volatile_fields": scenario.get(
             "volatile_fields", ["id", "uuid", "created_at", "updated_at", "timestamp", "token"]
@@ -276,6 +299,30 @@ def extract_contracts_from_audit(
             }
         )
 
+    for idx, ch_name in enumerate(inventory.get("broadcast_channels") or [], start=1):
+        safe_ch = re.sub(r"[^a-z0-9_]+", "_", str(ch_name).lower()).strip("_") or f"channel_{idx}"
+        cid = f"broadcasting.auth.{safe_ch}.{idx}.v1"
+        contract = ActionContract(
+            contract_id=cid,
+            feature="broadcasting",
+            method="POST",
+            uri="/broadcasting/auth",
+            kind="http",
+            source_files=["routes/channels.php"],
+            expected_status=200,
+            request={
+                "method": "POST",
+                "uri": "/broadcasting/auth",
+                "form_body": {"channel_name": f"private-{ch_name}", "socket_id": "1234.5678"},
+            },
+            expected_response={"status": 200},
+            auth_required=True,
+            capture_mode="static_audit",
+            notes=f"Synthesized from Broadcast::channel('{ch_name}').",
+        )
+        save_contract(contracts_dir, contract)
+        created.append({"contract_id": cid, "feature": "broadcasting", "method": "POST", "uri": "/broadcasting/auth"})
+
     write_contract_index(contracts_dir)
     return created
 
@@ -313,6 +360,7 @@ def capture_http_scenario(
             "query": scenario.get("query") or {},
             "json_body": scenario.get("json_body"),
             "form_body": scenario.get("form_body"),
+            **({"multipart_files": scenario.get("multipart_files") or scenario.get("files")} if (scenario.get("multipart_files") or scenario.get("files")) else {}),
             **({"hmac": _sanitize_hmac(scenario.get("hmac"))} if scenario.get("hmac") else {}),
         },
         expected_response=expected_response,

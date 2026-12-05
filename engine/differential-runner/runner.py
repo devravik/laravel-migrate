@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
+import io
 import json
 import re
 import subprocess
@@ -103,6 +106,8 @@ def evaluate_response(
     actual_headers: dict[str, str],
     actual_body: str,
     actual_set_cookies: list[str] | None = None,
+    actual_byte_length: int | None = None,
+    actual_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate a target HTTP response against an ActionContract or workflow step."""
     expected_resp = contract.get("expected_response") or {}
@@ -207,6 +212,27 @@ def evaluate_response(
         if missing_fx:
             mismatches.append(f"missing expected side effects: {missing_fx}")
 
+    exp_dl = expected_resp.get("expected_download")
+    if isinstance(exp_dl, dict):
+        if exp_dl.get("content_disposition") and lowered_headers.get("content-disposition") != exp_dl["content_disposition"]:
+            mismatches.append(
+                f"content-disposition mismatch: expected {exp_dl['content_disposition']!r}, got {lowered_headers.get('content-disposition')!r}"
+            )
+        act_len = actual_byte_length if actual_byte_length is not None else len(actual_body.encode("utf-8", errors="replace"))
+        if exp_dl.get("byte_length") and act_len == 0:
+            mismatches.append("expected non-empty binary/download payload, got 0 bytes")
+        if exp_dl.get("sha256"):
+            act_hash = actual_sha256 or hashlib.sha256(actual_body.encode("utf-8", errors="replace")).hexdigest()
+            if act_hash != exp_dl["sha256"]:
+                mismatches.append(f"download sha256 mismatch: expected {exp_dl['sha256']}, got {act_hash}")
+        if exp_dl.get("csv_headers"):
+            rows = list(csv.reader(io.StringIO(actual_body)))
+            act_csv_headers = rows[0] if rows else []
+            if act_csv_headers != exp_dl["csv_headers"]:
+                mismatches.append(
+                    f"CSV headers mismatch: expected {exp_dl['csv_headers']}, got {act_csv_headers}"
+                )
+
     status = "verified" if not mismatches else "failed"
     if status == "verified" and contract.get("capture_mode") == "static_audit":
         status = "partially_verified"
@@ -251,6 +277,8 @@ def replay_contract_http(
         exec_res["headers"],
         exec_res["body"],
         actual_set_cookies=exec_res.get("set_cookies"),
+        actual_byte_length=exec_res.get("byte_length"),
+        actual_sha256=exec_res.get("raw_sha256"),
     )
 
 
@@ -291,6 +319,8 @@ def replay_workflow_contract(
             exec_res["headers"],
             exec_res["body"],
             actual_set_cookies=exec_res.get("set_cookies"),
+            actual_byte_length=exec_res.get("byte_length"),
+            actual_sha256=exec_res.get("raw_sha256"),
         )
         step_results.append(step_eval)
         for msg in step_eval["mismatches"]:

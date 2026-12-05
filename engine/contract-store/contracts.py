@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import http.cookiejar
@@ -12,6 +13,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -122,6 +124,42 @@ def parse_set_cookie_attributes(set_cookies: list[str]) -> dict[str, dict[str, A
     return attrs
 
 
+def _encode_multipart(
+    fields: dict[str, Any] | None,
+    files: dict[str, Any],
+) -> tuple[bytes, str]:
+    """Encode multipart/form-data fields and file specs into bytes + Content-Type header."""
+    boundary = f"----laravelMigrateBoundary{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+
+    for k, v in (fields or {}).items():
+        chunks.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8")
+        )
+
+    for field_name, file_spec in files.items():
+        spec_d = file_spec if isinstance(file_spec, dict) else {"content": str(file_spec)}
+        filename = str(spec_d.get("filename") or f"{field_name}.bin")
+        ctype = str(spec_d.get("content_type") or "application/octet-stream")
+        if spec_d.get("content_base64"):
+            raw_content = base64.b64decode(str(spec_d["content_base64"]))
+        elif spec_d.get("path"):
+            raw_content = Path(str(spec_d["path"])).read_bytes()
+        else:
+            raw_val = spec_d.get("content", "")
+            raw_content = raw_val if isinstance(raw_val, bytes) else str(raw_val).encode("utf-8")
+        chunks.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\nContent-Type: {ctype}\r\n\r\n'.encode(
+                "utf-8"
+            )
+            + raw_content
+            + b"\r\n"
+        )
+
+    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
 def _lookup_dotpath(obj: Any, path: str) -> Any:
     cur = obj
     for part in path.split("."):
@@ -173,7 +211,11 @@ class HttpSessionClient:
         headers.setdefault("Accept", "application/json")
 
         body_bytes: bytes | None = None
-        if spec.get("json_body") is not None:
+        multipart_files = spec.get("multipart_files") or spec.get("files")
+        if isinstance(multipart_files, dict) and multipart_files:
+            body_bytes, mp_ctype = _encode_multipart(spec.get("form_body"), multipart_files)
+            headers["Content-Type"] = mp_ctype
+        elif spec.get("json_body") is not None:
             body_bytes = json.dumps(spec["json_body"]).encode("utf-8")
             headers.setdefault("Content-Type", "application/json")
         elif spec.get("form_body") is not None:
@@ -241,6 +283,8 @@ class HttpSessionClient:
             "headers": resp_headers,
             "set_cookies": set_cookies,
             "body": text_body,
+            "byte_length": len(raw_body),
+            "raw_sha256": hashlib.sha256(raw_body).hexdigest(),
             "json": parsed_json,
         }
 
