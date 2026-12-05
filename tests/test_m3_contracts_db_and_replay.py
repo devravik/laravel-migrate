@@ -277,6 +277,36 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             )
             self.assertTrue(delta_cmp["parity"])
             self.assertEqual(delta_cmp["applied_column_policies"][0]["column"], "orders.updated_at")
+            self.assertEqual(delta_cmp["applied_column_policies"][0]["affected_row_count"], 1)
+
+            # Protected columns (PK/FK/tenant/financial) cannot be ignored without explicit override + approver
+            prot_src = {"orders": {"inserted": [{"id": 1, "tenant_id": 100, "total": "10.00", "updated_at": "2026-01-01T00:00:00Z"}], "updated": [], "deleted": []}}
+            prot_tgt = {"orders": {"inserted": [{"id": 1, "tenant_id": 200, "total": "10.00", "updated_at": "2026-01-01T00:00:00Z"}], "updated": [], "deleted": []}}
+            prot_fail = db_mod.compare_deltas(
+                prot_src, prot_tgt, column_policies={"orders.tenant_id": {"mode": "ignored", "reason": "trying to hide mismatch"}}
+            )
+            self.assertFalse(prot_fail["parity"])
+            self.assertTrue(prot_fail["policy_errors"])
+
+            # Patternless deterministic policy & negative/NaN tolerance must also fail
+            bad_det = db_mod.compare_deltas(
+                prot_src, prot_tgt, column_policies={"orders.updated_at": {"mode": "deterministic"}}
+            )
+            self.assertFalse(bad_det["parity"])
+            self.assertTrue(bad_det["policy_errors"])
+            bad_tol = db_mod.compare_deltas(
+                prot_src, prot_tgt, column_policies={"orders.updated_at": {"mode": "tolerance", "max_delta": -1}}
+            )
+            self.assertFalse(bad_tol["parity"])
+            self.assertTrue(bad_tol["policy_errors"])
+
+            # Transform/regex deterministic policy works cleanly when format matches
+            det_ok = db_mod.compare_deltas(
+                src_delta,
+                {"orders": {"inserted": [{"id": 2, "sku": "SKU-2", "qty": 5, "updated_at": "2026-02-09"}], "updated": [], "deleted": []}},
+                column_policies={"orders.updated_at": {"mode": "deterministic", "pattern": r"^\d{4}-\d{2}-\d{2}$", "reason": "date stamp"}},
+            )
+            self.assertTrue(det_ok["parity"], det_ok)
 
             # Introduce schema drift on another DB and confirm detection
             drifted_db = ws / "drifted.sqlite"

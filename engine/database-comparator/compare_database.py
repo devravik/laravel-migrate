@@ -8,6 +8,7 @@ import base64
 from collections import Counter
 import hashlib
 import json
+import math
 import re
 import shutil
 import sqlite3
@@ -461,48 +462,185 @@ def compute_delta(
     return deltas
 
 
+PROTECTED_COLUMN_NAMES = {
+    "id",
+    "tenant_id",
+    "organization_id",
+    "org_id",
+    "account_id",
+    "owner_id",
+    "user_id",
+    "amount",
+    "amount_cents",
+    "total",
+    "subtotal",
+    "price",
+    "tax",
+    "fee",
+    "balance",
+    "currency",
+    "qty",
+    "quantity",
+    "rate",
+    "password",
+    "token",
+    "secret",
+    "hash",
+    "role",
+    "roles",
+    "permissions",
+    "is_admin",
+    "api_key",
+    "webhook_secret",
+}
+
+
+def _protected_column_reason(
+    tbl: str,
+    col: str,
+    source_schema: dict[str, Any] | None,
+    target_schema: dict[str, Any] | None,
+) -> str | None:
+    col_l = col.lower()
+    if col_l in PROTECTED_COLUMN_NAMES or col_l.endswith("_cents") or col_l.endswith("_secret"):
+        return f"protected identifier/financial/tenant/security column '{col}'"
+    for sch in (source_schema, target_schema):
+        if not isinstance(sch, dict) or tbl not in sch:
+            continue
+        meta = sch[tbl] or {}
+        if col in (meta.get("primary_key") or []):
+            return f"primary key column '{tbl}.{col}'"
+        for fk in meta.get("foreign_keys") or []:
+            fk_cols = fk.get("columns") or ([fk["from"]] if fk.get("from") else [])
+            if col in fk_cols:
+                return f"foreign key column '{tbl}.{col}'"
+    return None
+
+
+_DETERMINISTIC_TRANSFORMS = {
+    "uuid": r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+    "ulid": r"^[0-9A-HJKMNP-TV-Z]{26}$",
+    "iso8601": r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}",
+    "integer_seq": r"^\d+$",
+}
+
+
+def _validate_single_policy(
+    tbl: str,
+    col: str,
+    col_key: str,
+    policy: dict[str, Any],
+    source_schema: dict[str, Any] | None = None,
+    target_schema: dict[str, Any] | None = None,
+    allow_protected_overrides: bool = False,
+) -> tuple[str | None, str | None]:
+    """Validate policy schema, reason, bounds, and protected-column rules. Returns (error_or_None, resolved_pattern_or_None)."""
+    mode = str(policy.get("mode") or "exact").strip().lower()
+    reason = str(policy.get("reason") or "").strip()
+    if mode not in {"exact", "tolerance", "deterministic", "ignored"}:
+        return f"{col_key}: unsupported column policy mode '{mode}'", None
+
+    protected_why = _protected_column_reason(tbl, col, source_schema, target_schema)
+    if protected_why and mode in ("ignored", "deterministic"):
+        approved_by = str(policy.get("approved_by") or "").strip()
+        if not (allow_protected_overrides and approved_by and reason):
+            return (
+                f"{col_key}: cannot apply '{mode}' to {protected_why} without explicit allow_protected_overrides=True, approved_by, and reason",
+                None,
+            )
+
+    if mode == "ignored" and not reason:
+        return f"{col_key}: 'ignored' policy requires a non-empty 'reason'", None
+
+    if mode == "tolerance":
+        if "max_delta" not in policy:
+            return f"{col_key}: 'tolerance' policy requires numeric 'max_delta'", None
+        try:
+            max_delta = float(policy["max_delta"])
+        except (TypeError, ValueError):
+            return f"{col_key}: 'max_delta' must be numeric (got {policy['max_delta']!r})", None
+        if not math.isfinite(max_delta) or max_delta < 0:
+            return f"{col_key}: 'max_delta' must be a finite number >= 0 (got {policy['max_delta']!r})", None
+
+    if mode == "deterministic":
+        pattern = str(policy.get("pattern") or "").strip()
+        transform = str(policy.get("transform") or "").strip().lower()
+        if not pattern and transform in _DETERMINISTIC_TRANSFORMS:
+            pattern = _DETERMINISTIC_TRANSFORMS[transform]
+        if not pattern:
+            return (
+                f"{col_key}: 'deterministic' policy requires an explicit regex 'pattern' or known 'transform' ({sorted(_DETERMINISTIC_TRANSFORMS)})",
+                None,
+            )
+        return None, pattern
+
+    return None, None
+
+
 def _values_equal_with_policy(
+    tbl: str,
+    col: str,
     col_key: str,
     s_val: Any,
     t_val: Any,
     policy: dict[str, Any],
-    applied_policies: list[dict[str, Any]],
+    applied_counts: dict[str, dict[str, Any]],
     policy_errors: list[str],
+    source_schema: dict[str, Any] | None = None,
+    target_schema: dict[str, Any] | None = None,
+    allow_protected_overrides: bool = False,
 ) -> bool:
     mode = str(policy.get("mode") or "exact").strip().lower()
     reason = str(policy.get("reason") or "").strip()
-    if mode not in {"exact", "tolerance", "deterministic", "ignored"}:
-        policy_errors.append(f"{col_key}: unsupported column policy mode '{mode}'")
-        return s_val == t_val
+    err, resolved_pattern = _validate_single_policy(
+        tbl,
+        col,
+        col_key,
+        policy,
+        source_schema=source_schema,
+        target_schema=target_schema,
+        allow_protected_overrides=allow_protected_overrides,
+    )
+    if err:
+        if err not in policy_errors:
+            policy_errors.append(err)
+        return False
+
+    protected_why = _protected_column_reason(tbl, col, source_schema, target_schema)
+    rec = applied_counts.setdefault(
+        col_key,
+        {
+            "column": col_key,
+            "mode": mode,
+            "reason": reason or ("numeric tolerance" if mode == "tolerance" else "deterministic format"),
+            "affected_row_count": 0,
+            "protected_column": bool(protected_why),
+            **({"approved_by": str(policy.get("approved_by"))} if policy.get("approved_by") else {}),
+        },
+    )
+    rec["affected_row_count"] += 1
 
     if mode == "ignored":
-        if not reason:
-            policy_errors.append(f"{col_key}: 'ignored' policy requires a non-empty 'reason'")
-            return False
-        applied_policies.append({"column": col_key, "mode": mode, "reason": reason})
         return True
 
     if mode == "tolerance":
-        if "max_delta" not in policy:
-            policy_errors.append(f"{col_key}: 'tolerance' policy requires numeric 'max_delta'")
-            return False
+        max_delta = float(policy["max_delta"])
         try:
-            max_delta = float(policy["max_delta"])
-            ok = abs(float(s_val) - float(t_val)) <= max_delta
+            s_num = float(s_val)
+            t_num = float(t_val)
+            if not (math.isfinite(s_num) and math.isfinite(t_num)):
+                return False
+            ok = abs(s_num - t_num) <= max_delta
         except (TypeError, ValueError):
             ok = False
-        applied_policies.append({"column": col_key, "mode": mode, "max_delta": policy["max_delta"], "reason": reason or "numeric tolerance"})
+        rec["max_delta"] = policy["max_delta"]
         return ok
 
     if mode == "deterministic":
-        pattern = str(policy.get("pattern") or "").strip()
-        if pattern:
-            rx = re.compile(pattern)
-            ok = s_val is not None and t_val is not None and bool(rx.search(str(s_val))) and bool(rx.search(str(t_val)))
-        else:
-            ok = (s_val is None and t_val is None) or (s_val is not None and t_val is not None and str(s_val) != "" and str(t_val) != "")
-        applied_policies.append({"column": col_key, "mode": mode, "pattern": pattern or None, "reason": reason or "deterministic generated value"})
-        return ok
+        assert resolved_pattern is not None
+        rx = re.compile(resolved_pattern)
+        rec["pattern"] = resolved_pattern
+        return s_val is not None and t_val is not None and bool(rx.search(str(s_val))) and bool(rx.search(str(t_val)))
 
     return s_val == t_val
 
@@ -512,8 +650,11 @@ def _rows_equal_with_policies(
     s_row: Any,
     t_row: Any,
     column_policies: dict[str, dict[str, Any]],
-    applied_policies: list[dict[str, Any]],
+    applied_counts: dict[str, dict[str, Any]],
     policy_errors: list[str],
+    source_schema: dict[str, Any] | None = None,
+    target_schema: dict[str, Any] | None = None,
+    allow_protected_overrides: bool = False,
 ) -> bool:
     if not isinstance(s_row, dict) or not isinstance(t_row, dict):
         return s_row == t_row
@@ -522,7 +663,17 @@ def _rows_equal_with_policies(
         col_key = f"{tbl}.{col}"
         if col_key in column_policies:
             if not _values_equal_with_policy(
-                col_key, s_row.get(col), t_row.get(col), column_policies[col_key], applied_policies, policy_errors
+                tbl,
+                col,
+                col_key,
+                s_row.get(col),
+                t_row.get(col),
+                column_policies[col_key],
+                applied_counts,
+                policy_errors,
+                source_schema=source_schema,
+                target_schema=target_schema,
+                allow_protected_overrides=allow_protected_overrides,
             ):
                 return False
         elif s_row.get(col) != t_row.get(col):
@@ -535,8 +686,11 @@ def _table_deltas_equal_with_policies(
     s_tbl: dict[str, Any],
     t_tbl: dict[str, Any],
     column_policies: dict[str, dict[str, Any]],
-    applied_policies: list[dict[str, Any]],
+    applied_counts: dict[str, dict[str, Any]],
     policy_errors: list[str],
+    source_schema: dict[str, Any] | None = None,
+    target_schema: dict[str, Any] | None = None,
+    allow_protected_overrides: bool = False,
 ) -> bool:
     for op in ("inserted", "deleted"):
         s_list = s_tbl.get(op) or []
@@ -544,7 +698,17 @@ def _table_deltas_equal_with_policies(
         if len(s_list) != len(t_list):
             return False
         for sr, tr in zip(s_list, t_list):
-            if not _rows_equal_with_policies(tbl, sr, tr, column_policies, applied_policies, policy_errors):
+            if not _rows_equal_with_policies(
+                tbl,
+                sr,
+                tr,
+                column_policies,
+                applied_counts,
+                policy_errors,
+                source_schema=source_schema,
+                target_schema=target_schema,
+                allow_protected_overrides=allow_protected_overrides,
+            ):
                 return False
     s_upd = s_tbl.get("updated") or []
     t_upd = t_tbl.get("updated") or []
@@ -553,9 +717,29 @@ def _table_deltas_equal_with_policies(
     for su, tu in zip(s_upd, t_upd):
         if su.get("key") != tu.get("key"):
             return False
-        if not _rows_equal_with_policies(tbl, su.get("before"), tu.get("before"), column_policies, applied_policies, policy_errors):
+        if not _rows_equal_with_policies(
+            tbl,
+            su.get("before"),
+            tu.get("before"),
+            column_policies,
+            applied_counts,
+            policy_errors,
+            source_schema=source_schema,
+            target_schema=target_schema,
+            allow_protected_overrides=allow_protected_overrides,
+        ):
             return False
-        if not _rows_equal_with_policies(tbl, su.get("after"), tu.get("after"), column_policies, applied_policies, policy_errors):
+        if not _rows_equal_with_policies(
+            tbl,
+            su.get("after"),
+            tu.get("after"),
+            column_policies,
+            applied_counts,
+            policy_errors,
+            source_schema=source_schema,
+            target_schema=target_schema,
+            allow_protected_overrides=allow_protected_overrides,
+        ):
             return False
     return True
 
@@ -564,32 +748,57 @@ def compare_deltas(
     source_delta: dict[str, Any],
     target_delta: dict[str, Any],
     column_policies: dict[str, dict[str, Any]] | None = None,
+    source_schema: dict[str, Any] | None = None,
+    target_schema: dict[str, Any] | None = None,
+    allow_protected_overrides: bool = False,
 ) -> dict[str, Any]:
-    """Verify whether target DB transitions match source PHP DB transitions strictly or via explicit column policies."""
+    """Verify whether target DB transitions match source PHP DB transitions strictly or via validated column policies."""
     policies = column_policies or {}
     all_tables = sorted(set(source_delta.keys()) | set(target_delta.keys()))
     discrepancies: dict[str, Any] = {}
-    applied_policies: list[dict[str, Any]] = []
+    applied_counts: dict[str, dict[str, Any]] = {}
     policy_errors: list[str] = []
+
+    for col_key, pol in sorted(policies.items()):
+        p_tbl, _, p_col = col_key.partition(".")
+        if p_tbl and p_col and isinstance(pol, dict):
+            err, _ = _validate_single_policy(
+                p_tbl,
+                p_col,
+                col_key,
+                pol,
+                source_schema=source_schema,
+                target_schema=target_schema,
+                allow_protected_overrides=allow_protected_overrides,
+            )
+            if err and err not in policy_errors:
+                policy_errors.append(err)
 
     for tbl in all_tables:
         s_tbl = source_delta.get(tbl, {"inserted": [], "updated": [], "deleted": []})
         t_tbl = target_delta.get(tbl, {"inserted": [], "updated": [], "deleted": []})
         if policies:
-            matched = _table_deltas_equal_with_policies(tbl, s_tbl, t_tbl, policies, applied_policies, policy_errors)
+            matched = _table_deltas_equal_with_policies(
+                tbl,
+                s_tbl,
+                t_tbl,
+                policies,
+                applied_counts,
+                policy_errors,
+                source_schema=source_schema,
+                target_schema=target_schema,
+                allow_protected_overrides=allow_protected_overrides,
+            )
         else:
             matched = s_tbl == t_tbl
         if not matched:
             discrepancies[tbl] = {"source": s_tbl, "target": t_tbl}
 
-    # Deduplicate applied_policies deterministically
-    unique_applied = list({json.dumps(p, sort_keys=True): p for p in applied_policies}.values())
-
     return {
         "parity": len(discrepancies) == 0 and len(policy_errors) == 0,
         "tables_compared": all_tables,
         "discrepancies": discrepancies,
-        "applied_column_policies": unique_applied,
+        "applied_column_policies": [applied_counts[k] for k in sorted(applied_counts.keys())],
         "policy_errors": policy_errors,
     }
 
@@ -613,12 +822,39 @@ def _map_canonical_type_to_postgres(col_name: str, col_type: str, is_pk: bool, a
     return t or "TEXT"
 
 
+def _pg_ident(ident: str) -> str:
+    clean = ident.strip()
+    if not clean or "\x00" in clean:
+        raise ValueError(f"Invalid SQL identifier: {ident!r}")
+    return '"' + clean.replace('"', '""') + '"'
+
+
+def _pg_qualified_ident(name: str) -> str:
+    parts = [p for p in name.split(".") if p]
+    if not parts:
+        raise ValueError(f"Invalid qualified identifier: {name!r}")
+    return ".".join(_pg_ident(p) for p in parts)
+
+
 def generate_postgres_ddl_from_effective_schema(
     effective_schema: dict[str, Any],
     include_migrations_table: bool = True,
 ) -> dict[str, Any]:
-    """Generate PostgreSQL DDL statements from audited Laravel migration effective_schema."""
+    """Generate structured PostgreSQL DDL statements from effective_schema, deferring FKs for circular graphs."""
     stmts: list[str] = []
+    deferred_fk_stmts: list[str] = []
+    unsupported_constructs: list[str] = []
+
+    schemas_to_create = sorted(
+        {
+            tbl.split(".", 1)[0]
+            for tbl in effective_schema.keys()
+            if not tbl.startswith("__") and "." in tbl and tbl.split(".", 1)[0] != "public"
+        }
+    )
+    for sch in schemas_to_create:
+        stmts.append(f"CREATE SCHEMA IF NOT EXISTS {_pg_ident(sch)};")
+
     if include_migrations_table and "migrations" not in effective_schema:
         stmts.append(
             "CREATE TABLE IF NOT EXISTS migrations ("
@@ -628,28 +864,13 @@ def generate_postgres_ddl_from_effective_schema(
             ");"
         )
 
-    # Order referenced tables before dependents when possible
-    table_names = [t for t in effective_schema.keys() if not t.startswith("__")]
-    deps: dict[str, set[str]] = {}
+    table_names = sorted(t for t in effective_schema.keys() if not t.startswith("__"))
     for tbl in table_names:
-        deps[tbl] = {
-            str(fk.get("table"))
-            for fk in (effective_schema[tbl].get("foreign_keys") or [])
-            if fk.get("table") in table_names and fk.get("table") != tbl
-        }
-    ordered: list[str] = []
-    remaining = set(table_names)
-    while remaining:
-        ready = sorted(t for t in remaining if not (deps[t] & remaining))
-        if not ready:
-            ready = sorted(remaining)
-        ordered.extend(ready)
-        remaining -= set(ready)
-
-    for tbl in ordered:
         meta = effective_schema[tbl] or {}
         cols = meta.get("columns") or {}
         pks = list(meta.get("primary_key") or [])
+        q_tbl = _pg_qualified_ident(tbl)
+        tbl_short = tbl.replace(".", "_")
         col_defs: list[str] = []
         for col_name, cmeta in cols.items():
             is_pk = col_name in pks and len(pks) == 1
@@ -661,39 +882,70 @@ def generate_postgres_ddl_from_effective_schema(
             )
             notnull = " NOT NULL" if cmeta.get("notnull") or col_name in pks else ""
             default_val = cmeta.get("default")
-            default_sql = f" DEFAULT {default_val}" if default_val is not None else ""
-            col_defs.append(f'"{col_name}" {pg_type}{notnull}{default_sql}')
+            if default_val is not None and not (
+                pg_type in ("BIGSERIAL", "SERIAL")
+                and str(default_val).strip().lower().startswith("nextval(")
+            ):
+                default_sql = f" DEFAULT {default_val}"
+            else:
+                default_sql = ""
+            col_defs.append(f"{_pg_ident(col_name)} {pg_type}{notnull}{default_sql}")
 
         if pks:
-            pk_cols = ", ".join(f'"{c}"' for c in pks)
+            pk_cols = ", ".join(_pg_ident(c) for c in pks)
             col_defs.append(f"PRIMARY KEY ({pk_cols})")
 
-        for fk in meta.get("foreign_keys") or []:
+        for chk in meta.get("check_constraints") or []:
+            chk_clean = str(chk).strip()
+            if chk_clean:
+                col_defs.append(f"CHECK ({chk_clean})")
+
+        stmts.append(f"CREATE TABLE {q_tbl} ({', '.join(col_defs)});")
+
+        for idx_i, fk in enumerate(meta.get("foreign_keys") or []):
             src_cols = fk.get("columns") or ([fk["from"]] if fk.get("from") else [])
             ref_cols = fk.get("referenced_columns") or ([fk["to"]] if fk.get("to") else [])
-            if src_cols and ref_cols and fk.get("table"):
-                src_list = ", ".join(f'"{c}"' for c in src_cols)
-                ref_list = ", ".join(f'"{c}"' for c in ref_cols)
+            ref_tbl = fk.get("table")
+            if src_cols and ref_cols and ref_tbl:
+                src_list = ", ".join(_pg_ident(c) for c in src_cols)
+                ref_list = ", ".join(_pg_ident(c) for c in ref_cols)
                 on_upd = str(fk.get("on_update") or "NO ACTION")
                 on_del = str(fk.get("on_delete") or "NO ACTION")
-                col_defs.append(
-                    f'FOREIGN KEY ({src_list}) REFERENCES "{fk["table"]}" ({ref_list}) '
-                    f"ON UPDATE {on_upd} ON DELETE {on_del}"
+                fk_name = fk.get("constraint") or f"{tbl_short}_{'_'.join(src_cols)}_fkey_{idx_i}"
+                deferred_fk_stmts.append(
+                    f"ALTER TABLE {q_tbl} ADD CONSTRAINT {_pg_ident(fk_name)} "
+                    f"FOREIGN KEY ({src_list}) REFERENCES {_pg_qualified_ident(str(ref_tbl))} ({ref_list}) "
+                    f"ON UPDATE {on_upd} ON DELETE {on_del};"
                 )
-
-        stmts.append(f'CREATE TABLE "{tbl}" ({", ".join(col_defs)});')
 
         for idx in meta.get("indexes") or []:
             is_unique = bool(idx.get("unique") or idx.get("kind") == "unique")
             suffix = "unique" if is_unique else "idx"
-            idx_name = idx.get("name") or f"{tbl}_{'_'.join(idx.get('columns') or ['idx'])}_{suffix}"
+            idx_name = idx.get("name") or f"{tbl_short}_{'_'.join(idx.get('columns') or ['expr'])}_{suffix}"
             uniq = "UNIQUE " if is_unique else ""
-            idx_cols = ", ".join(f'"{c}"' for c in (idx.get("columns") or []))
+            expr_sql = idx.get("expression")
+            if expr_sql and str(expr_sql).strip().upper().startswith("CREATE "):
+                stmts.append(str(expr_sql).rstrip(";") + ";")
+                continue
+            idx_cols = ", ".join(_pg_ident(c) for c in (idx.get("columns") or []) if not str(c).startswith("__expr_"))
             if idx_cols:
                 where_part = f" WHERE {idx['where']}" if idx.get("where") else ""
-                stmts.append(f'CREATE {uniq}INDEX "{idx_name}" ON "{tbl}" ({idx_cols}){where_part};')
+                stmts.append(f"CREATE {uniq}INDEX {_pg_ident(idx_name)} ON {q_tbl} ({idx_cols}){where_part};")
 
-    return {"sql_statements": stmts, "ddl_sql": "\n".join(stmts) + "\n"}
+    # Apply all foreign keys AFTER all tables exist (handles mutual/circular references cleanly)
+    stmts.extend(deferred_fk_stmts)
+
+    objs = effective_schema.get("__objects__") or {}
+    for kind in ("views", "triggers", "procedures", "unsupported"):
+        items = objs.get(kind)
+        if items:
+            unsupported_constructs.append(f"{kind}: {len(items)} object(s) require manual DDL/review")
+
+    return {
+        "sql_statements": stmts,
+        "ddl_sql": "\n".join(stmts) + "\n",
+        "unsupported_constructs": unsupported_constructs,
+    }
 
 
 def _strip_ident(raw: str) -> str:
@@ -1144,6 +1396,13 @@ def _normalize_catalog_columns(raw_cols: dict[str, Any]) -> tuple[dict[str, Any]
     return columns, pks
 
 
+def _strip_schema_ident(raw: str) -> str:
+    clean = ".".join(p.strip().strip("`\"") for p in raw.split(".") if p.strip().strip("`\""))
+    if clean.startswith("public."):
+        return clean[len("public."):]
+    return clean
+
+
 def _group_catalog_foreign_keys(raw_fks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Group either already-grouped FKs or per-column rows sharing constraint name into composite FKs."""
     grouped: list[dict[str, Any]] = []
@@ -1157,7 +1416,7 @@ def _group_catalog_foreign_keys(raw_fks: list[dict[str, Any]]) -> list[dict[str,
             rec: dict[str, Any] = {
                 **({"constraint": str(f["constraint"])} if f.get("constraint") else {}),
                 "columns": from_cols,
-                "table": _strip_ident(str(f["table"])),
+                "table": _strip_schema_ident(str(f["table"])),
                 "referenced_columns": to_cols,
                 "on_update": str(f.get("on_update") or "NO ACTION").upper(),
                 "on_delete": str(f.get("on_delete") or "NO ACTION").upper(),
@@ -1176,7 +1435,7 @@ def _group_catalog_foreign_keys(raw_fks: list[dict[str, Any]]) -> list[dict[str,
                 {
                     "columns": [from_col],
                     "from": from_col,
-                    "table": _strip_ident(str(f["table"])),
+                    "table": _strip_schema_ident(str(f["table"])),
                     "referenced_columns": [to_col],
                     "to": to_col,
                     "on_update": str(f.get("on_update") or "NO ACTION").upper(),
@@ -1190,7 +1449,7 @@ def _group_catalog_foreign_keys(raw_fks: list[dict[str, Any]]) -> list[dict[str,
         rec = {
             "constraint": con_name,
             "columns": from_cols,
-            "table": _strip_ident(str(rows[0]["table"])),
+            "table": _strip_schema_ident(str(rows[0]["table"])),
             "referenced_columns": to_cols,
             "on_update": str(rows[0].get("on_update") or "NO ACTION").upper(),
             "on_delete": str(rows[0].get("on_delete") or "NO ACTION").upper(),
@@ -1303,7 +1562,7 @@ def parse_mysql_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
 
 
 def snapshot_postgres(dsn: str, output_path: Path | None = None) -> dict[str, Any]:
-    """Capture consistent repeatable-read catalog schema, sequences, and row JSON snapshot from PostgreSQL."""
+    """Capture consistent single-transaction REPEATABLE READ catalog, sequences, and row JSON snapshot from PostgreSQL."""
     for tool in ("pg_dump", "psql"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"Required PostgreSQL CLI '{tool}' not installed")
@@ -1312,31 +1571,66 @@ def snapshot_postgres(dsn: str, output_path: Path | None = None) -> dict[str, An
     schemas_inspected: list[str] = []
     inspection_method = "pg_catalog"
     inspection_status = "complete"
+    single_tx_snapshot = False
     schema: dict[str, Any] = {}
+    data: dict[str, list[dict[str, Any]]] = {}
 
-    cat_raw = subprocess.run(
-        ["psql", dsn, "-X", "-t", "-A", "-c", f"BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; {POSTGRES_CATALOG_SQL} COMMIT;"],
+    single_tx_sql = (
+        "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+        f"SELECT '__LARAVEL_MIGRATE_CAT__:' || ({POSTGRES_CATALOG_SQL.rstrip(';')});\n"
+        "SELECT q.stmt FROM (\n"
+        "  SELECT t.table_schema, t.table_name, v.ord, v.stmt\n"
+        "  FROM information_schema.tables t\n"
+        "  CROSS JOIN LATERAL (\n"
+        "    VALUES\n"
+        "      (1, format('SELECT %L;', '__LARAVEL_MIGRATE_TBL__:' || CASE WHEN t.table_schema = 'public' THEN t.table_name ELSE t.table_schema || '.' || t.table_name END)),\n"
+        "      (2, format('SELECT row_to_json(r)::text FROM %I.%I r;', t.table_schema, t.table_name))\n"
+        "  ) AS v(ord, stmt)\n"
+        "  WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema')\n"
+        "    AND t.table_schema NOT LIKE 'pg_toast%'\n"
+        "    AND t.table_type = 'BASE TABLE'\n"
+        "  ORDER BY t.table_schema, t.table_name, v.ord\n"
+        ") q \\gexec\n"
+        "COMMIT;\n"
+    )
+    tx_raw = subprocess.run(
+        ["psql", dsn, "-X", "-t", "-A", "-v", "ON_ERROR_STOP=1", "-f", "-"],
+        input=single_tx_sql,
         capture_output=True,
         text=True,
         check=False,
     )
-    if cat_raw.returncode == 0 and cat_raw.stdout.strip():
-        json_line = next((ln.strip() for ln in cat_raw.stdout.splitlines() if ln.strip().startswith("{")), "")
-        if json_line:
-            try:
-                parsed_cat = json.loads(json_line)
-                schemas_inspected = [str(s) for s in (parsed_cat.get("schemas_inspected") or [])]
-                schema = parse_postgres_catalog(parsed_cat)
-            except json.JSONDecodeError as err:
-                inspection_errors.append(f"PostgreSQL catalog JSON parse error: {err}")
-        else:
-            inspection_errors.append("PostgreSQL catalog query returned empty JSON payload.")
+    if tx_raw.returncode == 0 and tx_raw.stdout.strip():
+        cur_tbl: str | None = None
+        for line in tx_raw.stdout.splitlines():
+            line_s = line.strip()
+            if not line_s:
+                continue
+            if line_s.startswith("__LARAVEL_MIGRATE_CAT__:"):
+                cat_json = line_s.split(":", 1)[1]
+                try:
+                    parsed_cat = json.loads(cat_json)
+                    schemas_inspected = [str(s) for s in (parsed_cat.get("schemas_inspected") or [])]
+                    schema = parse_postgres_catalog(parsed_cat)
+                    data = {tbl: [] for tbl in sorted(k for k in schema.keys() if not k.startswith("__"))}
+                    single_tx_snapshot = True
+                except json.JSONDecodeError as err:
+                    inspection_errors.append(f"PostgreSQL catalog JSON parse error: {err}")
+            elif line_s.startswith("__LARAVEL_MIGRATE_TBL__:"):
+                cur_tbl = line_s.split(":", 1)[1]
+            elif cur_tbl is not None and line_s.startswith("{"):
+                data.setdefault(cur_tbl, []).append(json.loads(line_s))
+        if not schema and not inspection_errors:
+            inspection_errors.append("PostgreSQL single-transaction snapshot returned empty catalog payload.")
     else:
-        inspection_errors.append(f"PostgreSQL catalog query failed: {cat_raw.stderr.strip() or 'exit ' + str(cat_raw.returncode)}")
+        inspection_errors.append(
+            f"PostgreSQL single-transaction snapshot failed: {tx_raw.stderr.strip() or 'exit ' + str(tx_raw.returncode)}"
+        )
 
     if not schema:
         inspection_method = "ddl_fallback"
         inspection_status = "fallback"
+        single_tx_snapshot = False
         ddl_proc = subprocess.run(
             ["pg_dump", "--schema-only", "--no-owner", "--no-privileges", dsn],
             capture_output=True,
@@ -1344,34 +1638,32 @@ def snapshot_postgres(dsn: str, output_path: Path | None = None) -> dict[str, An
             check=True,
         )
         schema = parse_sql_ddl_schema(ddl_proc.stdout, dialect="pgsql")
-
-    tables_sorted = sorted(k for k in schema.keys() if not k.startswith("__"))
-    data: dict[str, list[dict[str, Any]]] = {tbl: [] for tbl in tables_sorted}
-    if tables_sorted:
-        sql_lines = ["BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;"]
-        for tbl in tables_sorted:
-            meta = schema[tbl]
-            pks = meta.get("primary_key") or []
-            order_by = f" ORDER BY {', '.join(pks)}" if pks else ""
-            quoted_tbl = ".".join(f'"{part}"' for part in tbl.split("."))
-            sql_lines.append(f"SELECT '__LARAVEL_MIGRATE_TBL__:{tbl}';")
-            sql_lines.append(f"SELECT row_to_json(t) FROM (SELECT * FROM {quoted_tbl}{order_by}) t;")
-        sql_lines.append("COMMIT;")
-        out = subprocess.run(
-            ["psql", dsn, "-X", "-t", "-A", "-c", "\n".join(sql_lines)],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        cur_tbl: str | None = None
-        for line in out.splitlines():
-            line_s = line.strip()
-            if not line_s:
-                continue
-            if line_s.startswith("__LARAVEL_MIGRATE_TBL__:"):
-                cur_tbl = line_s.split(":", 1)[1]
-            elif cur_tbl is not None and line_s.startswith("{"):
-                data.setdefault(cur_tbl, []).append(json.loads(line_s))
+        tables_sorted = sorted(k for k in schema.keys() if not k.startswith("__"))
+        data = {tbl: [] for tbl in tables_sorted}
+        if tables_sorted:
+            sql_lines = ["BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;"]
+            for tbl in tables_sorted:
+                meta = schema[tbl]
+                pks = meta.get("primary_key") or []
+                order_by = f" ORDER BY {', '.join(_pg_ident(pk) for pk in pks)}" if pks else ""
+                sql_lines.append(f"SELECT '__LARAVEL_MIGRATE_TBL__:{tbl}';")
+                sql_lines.append(f"SELECT row_to_json(t) FROM (SELECT * FROM {_pg_qualified_ident(tbl)}{order_by}) t;")
+            sql_lines.append("COMMIT;")
+            out = subprocess.run(
+                ["psql", dsn, "-X", "-t", "-A", "-c", "\n".join(sql_lines)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            cur_tbl = None
+            for line in out.splitlines():
+                line_s = line.strip()
+                if not line_s:
+                    continue
+                if line_s.startswith("__LARAVEL_MIGRATE_TBL__:"):
+                    cur_tbl = line_s.split(":", 1)[1]
+                elif cur_tbl is not None and line_s.startswith("{"):
+                    data.setdefault(cur_tbl, []).append(json.loads(line_s))
 
     snap = {
         "schema_version": 1,
@@ -1379,6 +1671,7 @@ def snapshot_postgres(dsn: str, output_path: Path | None = None) -> dict[str, An
         "catalog_inspection": {
             "status": inspection_status,
             "method": inspection_method,
+            "single_transaction_snapshot": single_tx_snapshot,
             "schemas_inspected": schemas_inspected,
             "inspection_errors": inspection_errors,
         },

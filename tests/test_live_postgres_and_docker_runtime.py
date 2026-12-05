@@ -308,18 +308,23 @@ func main() {
 
             deploy_mod.generate_deployment_artifacts(target_dir, "go", app_name="live-docker-go")
 
-            # Verify generated Compose file parses cleanly if `docker compose` is available
+            # Fail strictly if Compose config fails or misses expected services/healthcheck
             compose_file = target_dir / "deployment" / "docker-compose.yml"
+            (target_dir / "deployment" / ".env").write_text("DB_PASSWORD=compose_probe_pw\n", encoding="utf-8")
             compose_cfg = subprocess.run(
-                ["docker", "compose", "-f", str(compose_file), "config", "-q"],
+                ["docker", "compose", "-f", str(compose_file), "config", "--format", "json"],
+                env={**os.environ, "DB_PASSWORD": "compose_probe_pw", "DB_ROOT_PASSWORD": "compose_probe_root_pw"},
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            if compose_cfg.returncode == 0:
-                self.assertEqual(compose_cfg.returncode, 0)
+            self.assertEqual(compose_cfg.returncode, 0, f"docker compose config failed: {compose_cfg.stderr}\n{compose_cfg.stdout}")
+            parsed_compose = json.loads(compose_cfg.stdout)
+            self.assertIn("app", parsed_compose.get("services") or {})
+            self.assertIn("db", parsed_compose.get("services") or {})
+            self.assertIn("healthcheck", parsed_compose["services"]["db"])
 
-            # Verify real DB check command if PostgreSQL is also configured, otherwise verify SQLite/file persistence query
+            # Verify real DB check command if PostgreSQL is configured, otherwise verify SQLite query
             base_dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
             if base_dsn and shutil.which("psql"):
                 db_check_cmd = ["psql", base_dsn, "-X", "-t", "-A", "-c", "SELECT 1;"]
@@ -331,21 +336,31 @@ func main() {
                 conn.close()
                 db_check_cmd = ["python3", "-c", f"import sqlite3; sqlite3.connect({str(db_path)!r}).execute('SELECT 1').fetchone()"]
 
-            # Test Docker image build + /up + SIGTERM graceful shutdown + DB check
+            # Test image build + real container start + host binary start + compose config + DB check + graceful shutdown
             ver = deploy_mod.verify_deployment_runtime(
                 target_dir,
                 binary_path=bin_path,
                 business_route="/orders",
                 docker_build=True,
+                docker_run=True,
+                compose_verify=True,
+                container_env={"ORDER_STORE": "/tmp/orders.jsonl"},
                 db_check_cmd=db_check_cmd,
             )
             self.assertTrue(ver["ready"], f"Runtime verification failed: {json.dumps(ver, indent=2)}")
-            self.assertEqual(ver["runtime_check_statuses"]["image_build_verified"], "passed")
-            self.assertEqual(ver["runtime_check_statuses"]["business_endpoint_verified"], "passed")
-            self.assertEqual(ver["runtime_check_statuses"]["database_connectivity_verified"], "passed")
-            self.assertEqual(ver["runtime_check_statuses"]["graceful_shutdown_verified"], "passed")
+            for chk_key in (
+                "image_build_verified",
+                "binary_start_verified",
+                "container_start_verified",
+                "compose_stack_start_verified",
+                "health_endpoint_verified",
+                "business_endpoint_verified",
+                "database_connectivity_verified",
+                "graceful_shutdown_verified",
+            ):
+                self.assertEqual(ver["runtime_check_statuses"][chk_key], "passed", f"{chk_key}: {ver}")
 
-            # Verify live container execution, write persistence across container restart, and zero leaked .env secrets
+            # Verify exported image layers contain zero .env trap secrets + HTTP write persistence across docker restart
             img_tag = "laravel-migrate-stack-probe:test"
             subprocess.run(
                 ["docker", "build", "-f", str(target_dir / "deployment" / "Dockerfile"), "-t", img_tag, str(target_dir)],
@@ -353,8 +368,15 @@ func main() {
                 capture_output=True,
                 text=True,
             )
+            img_tar = ws / "image-export.tar"
             c_name = "lm-stack-restart-probe"
             try:
+                subprocess.run(["docker", "save", "-o", str(img_tar), img_tag], check=True, capture_output=True)
+                tar_bytes = img_tar.read_bytes()
+                self.assertNotIn(b"super-secret-do-not-leak", tar_bytes)
+                self.assertNotIn(b"topsecret", tar_bytes)
+
+                data_dir.chmod(0o777)
                 host_port = _free_port()
                 env_flags = ["-e", "LISTEN_ADDR=0.0.0.0:8080", "-e", "ORDER_STORE=/data/orders.jsonl"]
                 subprocess.run(
@@ -374,9 +396,6 @@ func main() {
                 with opener.open(post_req, timeout=5.0) as resp:
                     self.assertEqual(resp.status, 201)
 
-                # Confirm .env excluded from container runtime filesystem
-                ls_chk = subprocess.run(["docker", "exec", c_name, "sh", "-c", "test ! -f /app/.env && echo clean"], capture_output=True, text=True, check=False)
-                # distroless may not have sh; check logs & state file on host volume
                 self.assertTrue(state_file.is_file() and "CONT-1" in state_file.read_text(encoding="utf-8"))
 
                 # Restart container cleanly and confirm persisted write remains readable via HTTP GET
@@ -385,10 +404,72 @@ func main() {
                 with opener.open(f"http://127.0.0.1:{host_port}/orders", timeout=5.0) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(body["count"], 1)
-                _ = ls_chk
             finally:
                 subprocess.run(["docker", "rm", "-f", c_name], capture_output=True, check=False)
                 subprocess.run(["docker", "rmi", "-f", img_tag], capture_output=True, check=False)
+
+    def test_live_postgres_multischema_circular_fk_and_single_tx_snapshot(self) -> None:
+        base_dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
+        if not base_dsn:
+            self.skipTest("Set TEST_POSTGRES_DSN to run multi-schema circular FK PostgreSQL test.")
+        if not shutil.which("psql") or not shutil.which("pg_dump"):
+            self.skipTest("Requires PostgreSQL CLI tools (`psql` and `pg_dump`).")
+
+        src_db = "lm_ms_src"
+        tgt_db = "lm_ms_tgt"
+        src_dsn = _replace_db_in_dsn(base_dsn, src_db)
+        tgt_dsn = _replace_db_in_dsn(base_dsn, tgt_db)
+
+        multi_schema_sql = """
+        CREATE SCHEMA billing;
+        CREATE SCHEMA hr;
+        CREATE TABLE public.invoices (
+            id BIGSERIAL PRIMARY KEY,
+            code VARCHAR(40) NOT NULL UNIQUE
+        );
+        CREATE TABLE billing.invoices (
+            id BIGSERIAL PRIMARY KEY,
+            invoice_no VARCHAR(40) NOT NULL UNIQUE,
+            public_invoice_id BIGINT REFERENCES public.invoices(id) ON DELETE SET NULL
+        );
+        CREATE TABLE hr.departments (
+            id BIGSERIAL PRIMARY KEY,
+            name VARCHAR(80) NOT NULL,
+            lead_emp_id BIGINT
+        );
+        CREATE TABLE hr.employees (
+            id BIGSERIAL PRIMARY KEY,
+            dept_id BIGINT NOT NULL REFERENCES hr.departments(id) ON DELETE RESTRICT
+        );
+        ALTER TABLE hr.departments
+            ADD CONSTRAINT departments_lead_fkey FOREIGN KEY (lead_emp_id) REFERENCES hr.employees(id) ON DELETE SET NULL;
+        """
+
+        try:
+            for db_name in (src_db, tgt_db):
+                subprocess.run(["psql", base_dsn, "-v", "ON_ERROR_STOP=1", "-c", f"DROP DATABASE IF EXISTS {db_name};"], check=True, capture_output=True, text=True)
+                subprocess.run(["psql", base_dsn, "-v", "ON_ERROR_STOP=1", "-c", f"CREATE DATABASE {db_name};"], check=True, capture_output=True, text=True)
+
+            subprocess.run(["psql", src_dsn, "-v", "ON_ERROR_STOP=1", "-c", multi_schema_sql], check=True, capture_output=True, text=True)
+            src_snap = db_mod.snapshot_postgres(src_dsn)
+
+            # Confirm single repeatable-read transaction snapshot & non-collapsed dual schemas
+            self.assertTrue(src_snap["catalog_inspection"]["single_transaction_snapshot"])
+            self.assertIn("invoices", src_snap["schema"])
+            self.assertIn("billing.invoices", src_snap["schema"])
+            self.assertIn("hr.departments", src_snap["schema"])
+            self.assertIn("hr.employees", src_snap["schema"])
+
+            # Translate captured schema back to DDL with deferred ALTER TABLE FKs -> must handle mutual circular FKs!
+            gen = db_mod.generate_postgres_ddl_from_effective_schema(src_snap["schema"], include_migrations_table=False)
+            subprocess.run(["psql", tgt_dsn, "-v", "ON_ERROR_STOP=1", "-c", gen["ddl_sql"]], check=True, capture_output=True, text=True)
+            tgt_snap = db_mod.snapshot_postgres(tgt_dsn)
+
+            cmp_res = db_mod.compare_schemas(src_snap["schema"], tgt_snap["schema"])
+            self.assertTrue(cmp_res["compatible"], f"Multi-schema/circular-FK parity failed: {cmp_res}")
+        finally:
+            for db_name in (src_db, tgt_db):
+                subprocess.run(["psql", base_dsn, "-c", f"DROP DATABASE IF EXISTS {db_name};"], check=False, capture_output=True, text=True)
 
 
 if __name__ == "__main__":

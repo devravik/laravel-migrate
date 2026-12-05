@@ -545,11 +545,12 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             (mig / "verification" / "database-parity.json").write_text(json.dumps({"compatible": True, "parity": True}), encoding="utf-8")
             (mig / "verification" / "deployment-check.json").write_text(json.dumps({"status": "verified", "ready": True, "static_ready": True}), encoding="utf-8")
 
-            # Missing security-scan, migration-history, applied-migrations MUST prevent overall verified
+            # Missing security-scan, migration-history, applied-migrations, state-compatibility MUST prevent overall verified
             rep_incomplete = report_mod.build_parity_report(ws)
             self.assertEqual(rep_incomplete["gates"]["security_scan"], "unverified")
             self.assertEqual(rep_incomplete["gates"]["migration_history"], "unverified")
             self.assertEqual(rep_incomplete["gates"]["applied_migrations"], "unverified")
+            self.assertEqual(rep_incomplete["gates"]["state_compatibility"], "unverified")
             self.assertNotEqual(rep_incomplete["overall_status"], "verified")
 
             ledger = json.loads((mig / "reports" / "compatibility-ledger.json").read_text(encoding="utf-8"))
@@ -562,6 +563,7 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             (mig / "verification" / "security-scan.json").write_text(json.dumps({"status": "verified", "passed": True}), encoding="utf-8")
             (mig / "verification" / "migration-history.json").write_text(json.dumps({"compatible": True}), encoding="utf-8")
             (mig / "verification" / "applied-migrations.json").write_text(json.dumps({"compatible": True}), encoding="utf-8")
+            state_mod.record_state_verification(ws, "state.database_records", "preserve", rollback_verified=True, approved=True, evidence="sqlite schema parity")
             (mig / "verification" / "database-parity.json").write_text(
                 json.dumps({"compatible": True, "parity": True, "catalog_inspection": {"status": "fallback", "method": "ddl_fallback"}}),
                 encoding="utf-8",
@@ -570,12 +572,13 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertEqual(rep_fallback["gates"]["database_parity"], "unverified")
             self.assertNotEqual(rep_fallback["overall_status"], "verified")
 
-            # Now satisfy all 8 gates cleanly
+            # Now satisfy all 9 gates cleanly
             (mig / "verification" / "database-parity.json").write_text(
                 json.dumps({"compatible": True, "parity": True, "catalog_inspection": {"status": "complete"}}),
                 encoding="utf-8",
             )
             rep_full = report_mod.build_parity_report(ws)
+            self.assertEqual(rep_full["gates"]["state_compatibility"], "verified")
             self.assertEqual(rep_full["overall_status"], "verified")
 
             # Verify generator Compose DB env & static_ready flag
@@ -658,7 +661,22 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertEqual(rt_partial["runtime_check_statuses"]["image_build_verified"], "not_run")
             self.assertEqual(rt_partial["verification_scope"], "runtime_incomplete")
 
-            # With docker_build passing alongside live binary + worker/scheduler/DB probes -> ALL pass!
+            # Host binary verification passes binary_start_verified without faking container_start_verified
+            rt_host_only = deploy_mod.verify_deployment_runtime(
+                app_dir,
+                binary_path=bin_script,
+                business_route="/api/ping",
+                worker_cmd=[sys.executable, "-c", "print('queue ok')"],
+                scheduler_cmd=[sys.executable, "-c", "print('sched ok')"],
+                db_check_cmd=[sys.executable, "-c", "print('db ok')"],
+            )
+            # Dockerfile exists in deployment/, so skipping docker_build leaves image_build_verified = not_run
+            self.assertFalse(rt_host_only["runtime_verified"])
+            self.assertEqual(rt_host_only["runtime_check_statuses"]["binary_start_verified"], "passed")
+            self.assertEqual(rt_host_only["runtime_check_statuses"]["container_start_verified"], "not_applicable")
+            self.assertEqual(rt_host_only["runtime_check_statuses"]["image_build_verified"], "not_run")
+
+            # Running docker_build without docker_run MUST leave container_start_verified = not_run (never host-spoofed!)
             real_sub = subprocess.run
             def _sub_with_docker(cmd, *a, **kw):
                 if cmd and str(cmd[0]).endswith("docker"):
@@ -679,11 +697,11 @@ class TestM4ToM6Pipeline(unittest.TestCase):
                         scheduler_cmd=[sys.executable, "-c", "print('sched ok')"],
                         db_check_cmd=[sys.executable, "-c", "print('db ok')"],
                     )
-            self.assertTrue(rt_ok["runtime_verified"], rt_ok)
-            self.assertEqual(rt_ok["verification_scope"], "static_and_runtime")
+            self.assertFalse(rt_ok["runtime_verified"], rt_ok)
+            self.assertEqual(rt_ok["runtime_check_statuses"]["container_start_verified"], "not_run")
             for k in (
                 "image_build_verified",
-                "container_start_verified",
+                "binary_start_verified",
                 "health_endpoint_verified",
                 "business_endpoint_verified",
                 "worker_execution_verified",

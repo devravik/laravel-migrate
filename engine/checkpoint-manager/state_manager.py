@@ -443,6 +443,36 @@ def record_framework_evidence(
     return state
 
 
+def record_state_verification(
+    workspace: Path,
+    boundary_id: str,
+    strategy_selected: str,
+    implementation_status: str = "implemented",
+    verification_status: str = "verified",
+    rollback_verified: bool = True,
+    approved: bool = True,
+    evidence: str = "",
+) -> dict[str, Any]:
+    """Record per-boundary M37 state compatibility implementation, approval, verification, and rollback proof."""
+    ws = workspace.resolve()
+    ver_path = ws / ".laravel-migrate" / "verification" / "state-compatibility.json"
+    existing = json.loads(ver_path.read_text(encoding="utf-8")) if ver_path.is_file() else {"schema_version": 1, "boundaries": {}}
+    boundaries = existing.setdefault("boundaries", {})
+    boundaries[boundary_id] = {
+        "boundary_id": boundary_id,
+        "strategy_selected": strategy_selected,
+        "implementation_status": implementation_status,
+        "verification_status": verification_status,
+        "rollback_verified": bool(rollback_verified),
+        "approved": bool(approved),
+        "evidence": evidence,
+        "updated_at": utc_now(),
+    }
+    existing["updated_at"] = utc_now()
+    atomic_write_json(ver_path, existing)
+    return existing
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Manage .laravel-migrate persistent state.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -513,6 +543,16 @@ def main(argv: list[str] | None = None) -> int:
     p_fwe.add_argument("--doc-ref", action="append", default=[])
     p_fwe.add_argument("--reviewed", action="store_true")
 
+    p_st = sub.add_parser("verify-state", help="Record M37 state compatibility boundary verification & rollback proof.")
+    p_st.add_argument("--workspace", default=".")
+    p_st.add_argument("--boundary-id", required=True)
+    p_st.add_argument("--strategy", required=True, choices=["preserve", "transform", "drain", "bridge", "invalidate_with_approval"])
+    p_st.add_argument("--implementation-status", default="implemented", choices=["pending", "implemented", "failed"])
+    p_st.add_argument("--verification-status", default="verified", choices=["unverified", "partially_verified", "verified", "failed"])
+    p_st.add_argument("--rollback-verified", action="store_true")
+    p_st.add_argument("--approved", action="store_true")
+    p_st.add_argument("--evidence", default="")
+
     args = parser.parse_args(argv)
     ws = Path(args.workspace)
 
@@ -571,6 +611,17 @@ def main(argv: list[str] | None = None) -> int:
             loaded_instructions=args.instruction,
             documentation_references=args.doc_ref,
             implementation_reviewed=args.reviewed,
+        )
+    elif args.command == "verify-state":
+        res = record_state_verification(
+            ws,
+            boundary_id=args.boundary_id,
+            strategy_selected=args.strategy,
+            implementation_status=args.implementation_status,
+            verification_status=args.verification_status,
+            rollback_verified=args.rollback_verified,
+            approved=args.approved,
+            evidence=args.evidence,
         )
     else:
         return 1

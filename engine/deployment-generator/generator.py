@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -740,7 +741,9 @@ def verify_deployment(
         "verification_scope": "static_only",
         "runtime_checks": {
             "image_build_verified": False,
+            "binary_start_verified": False,
             "container_start_verified": False,
+            "compose_stack_start_verified": False,
             "health_endpoint_verified": False,
             "business_endpoint_verified": False,
             "database_connectivity_verified": False,
@@ -750,7 +753,9 @@ def verify_deployment(
         },
         "runtime_check_statuses": {
             "image_build_verified": "not_run",
+            "binary_start_verified": "not_run",
             "container_start_verified": "not_run",
+            "compose_stack_start_verified": "not_run",
             "health_endpoint_verified": "not_run",
             "business_endpoint_verified": "not_run",
             "database_connectivity_verified": "not_run",
@@ -803,11 +808,14 @@ def verify_deployment_runtime(
     scheduler_cmd: list[str] | None = None,
     db_check_cmd: list[str] | None = None,
     docker_build: bool = False,
+    docker_run: bool = False,
+    compose_verify: bool = False,
+    container_env: dict[str, str] | None = None,
     allow_remote_url: bool = False,
     probe_timeout: float = 30.0,
     audit_inventory_json: Path | None = None,
 ) -> dict[str, Any]:
-    """Verify runtime deployment with explicit per-check statuses (passed/failed/not_run/not_applicable)."""
+    """Verify runtime deployment separating host binary start from real container & compose probes."""
     base = verify_deployment(target_dir, audit_inventory_json=audit_inventory_json)
     root = target_dir.resolve()
     dep_dir = root / "deployment"
@@ -817,29 +825,90 @@ def verify_deployment_runtime(
     if audit_inventory_json and audit_inventory_json.is_file():
         inv_data = json.loads(audit_inventory_json.read_text(encoding="utf-8"))
 
-    # Derive which checks are applicable for this target
+    # Derive which checks are applicable for this target without conflating host binaries with containers
+    has_dockerfile = (dep_dir / "Dockerfile").is_file()
     statuses: dict[str, str] = {
-        "image_build_verified": "not_run" if (dep_dir / "Dockerfile").is_file() else "not_applicable",
-        "container_start_verified": "not_run",
+        "image_build_verified": "not_run" if has_dockerfile else "not_applicable",
+        "binary_start_verified": "not_run" if binary_path is not None else "not_applicable",
+        "container_start_verified": "not_run" if (docker_build or docker_run) else "not_applicable",
+        "compose_stack_start_verified": "not_run" if compose_verify else "not_applicable",
         "health_endpoint_verified": "not_run",
         "business_endpoint_verified": "not_run" if (inv_data.get("routes") or business_url or business_route) else "not_applicable",
         "database_connectivity_verified": "not_run" if (inv_data.get("routes") or db_check_cmd) else "not_applicable",
         "worker_execution_verified": "not_run" if (exp_sub.get("queues_expected") or worker_cmd) else "not_applicable",
         "scheduler_execution_verified": "not_run" if (exp_sub.get("schedules_expected") or scheduler_cmd) else "not_applicable",
-        "graceful_shutdown_verified": "not_run" if binary_path is not None else "not_applicable",
+        "graceful_shutdown_verified": "not_run" if (binary_path is not None or docker_run) else "not_applicable",
     }
     probe_errors: list[str] = []
     probes_run = 0
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
-    if docker_build:
+    if compose_verify:
+        probes_run += 1
+        docker_bin = shutil.which("docker")
+        compose_file = dep_dir / "docker-compose.yml"
+        if not docker_bin or not compose_file.is_file():
+            statuses["compose_stack_start_verified"] = "failed"
+            probe_errors.append("docker CLI or deployment/docker-compose.yml missing for compose verification")
+        else:
+            compose_env = {
+                **os.environ,
+                "DB_PASSWORD": os.environ.get("DB_PASSWORD") or "compose_probe_pw",
+                "DB_ROOT_PASSWORD": os.environ.get("DB_ROOT_PASSWORD") or "compose_probe_root_pw",
+            }
+            if (dep_dir / ".env").is_file():
+                cfg = subprocess.run(
+                    [docker_bin, "compose", "-f", str(compose_file), "config", "--format", "json"],
+                    env=compose_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+            else:
+                with tempfile.TemporaryDirectory() as ctmp:
+                    tmp_cf = Path(ctmp) / "docker-compose.yml"
+                    tmp_cf.write_text(
+                        compose_file.read_text(encoding="utf-8").replace(
+                            "    env_file:\n      - .env\n",
+                            "    env_file:\n      - path: .env\n        required: false\n",
+                        ),
+                        encoding="utf-8",
+                    )
+                    cfg = subprocess.run(
+                        [docker_bin, "compose", "-f", str(tmp_cf), "config", "--format", "json"],
+                        env=compose_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+            if cfg.returncode != 0:
+                statuses["compose_stack_start_verified"] = "failed"
+                probe_errors.append(f"docker compose config failed: {cfg.stderr.strip() or cfg.stdout.strip()}")
+            else:
+                try:
+                    parsed_cmp = json.loads(cfg.stdout)
+                    services = set((parsed_cmp.get("services") or {}).keys())
+                    if "app" in services:
+                        statuses["compose_stack_start_verified"] = "passed"
+                    else:
+                        statuses["compose_stack_start_verified"] = "failed"
+                        probe_errors.append(f"docker compose missing 'app' service (found: {sorted(services)})")
+                except json.JSONDecodeError as exc:
+                    statuses["compose_stack_start_verified"] = "failed"
+                    probe_errors.append(f"docker compose config JSON parse error: {exc}")
+
+    if docker_build or docker_run:
         probes_run += 1
         docker_bin = shutil.which("docker")
         if not docker_bin:
             statuses["image_build_verified"] = "failed"
-            probe_errors.append("docker CLI not installed for image build verification")
+            statuses["container_start_verified"] = "failed"
+            probe_errors.append("docker CLI not installed for image/container verification")
         else:
             img_tag = f"laravel-migrate-probe-{root.name.lower()}:test"
+            cont_name = f"lm-probe-{root.name.lower()}"
             try:
                 bld = subprocess.run(
                     [docker_bin, "build", "-f", str(dep_dir / "Dockerfile"), "-t", img_tag, str(root)],
@@ -850,6 +919,57 @@ def verify_deployment_runtime(
                 )
                 if bld.returncode == 0:
                     statuses["image_build_verified"] = "passed"
+                    if docker_run:
+                        c_port = _free_port()
+                        env_args: list[str] = ["-e", "PORT=8080", "-e", "APP_PORT=8080", "-e", "LISTEN_ADDR=0.0.0.0:8080"]
+                        for ek, ev in (container_env or {}).items():
+                            env_args.extend(["-e", f"{ek}={ev}"])
+                        run_p = subprocess.run(
+                            [docker_bin, "run", "-d", "--name", cont_name, "-p", f"127.0.0.1:{c_port}:8080", *env_args, img_tag],
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                            check=False,
+                        )
+                        if run_p.returncode != 0:
+                            statuses["container_start_verified"] = "failed"
+                            probe_errors.append(f"docker run failed: {run_p.stderr.strip() or run_p.stdout.strip()}")
+                        else:
+                            c_up_ok = False
+                            c_err = ""
+                            deadline = time.monotonic() + 10.0
+                            while time.monotonic() < deadline:
+                                try:
+                                    with opener.open(f"http://127.0.0.1:{c_port}/up", timeout=1.0) as resp:
+                                        if 200 <= resp.status < 400:
+                                            c_up_ok = True
+                                            break
+                                        c_err = f"status={resp.status}"
+                                except Exception as exc:
+                                    c_err = str(exc)
+                                    time.sleep(0.05)
+                            if c_up_ok:
+                                statuses["container_start_verified"] = "passed"
+                                statuses["health_endpoint_verified"] = "passed"
+                                if business_route:
+                                    try:
+                                        with opener.open(f"http://127.0.0.1:{c_port}/{business_route.lstrip('/')}", timeout=5.0) as bresp:
+                                            statuses["business_endpoint_verified"] = "passed" if 200 <= bresp.status < 400 else "failed"
+                                    except Exception as exc:
+                                        statuses["business_endpoint_verified"] = "failed"
+                                        probe_errors.append(f"container business route failed: {exc}")
+                            else:
+                                statuses["container_start_verified"] = "failed"
+                                statuses["health_endpoint_verified"] = "failed"
+                                probe_errors.append(f"container /up probe failed: {c_err}")
+
+                            stp = subprocess.run([docker_bin, "stop", "-t", "5", cont_name], capture_output=True, text=True, check=False)
+                            insp = subprocess.run([docker_bin, "inspect", "-f", "{{.State.ExitCode}}", cont_name], capture_output=True, text=True, check=False)
+                            if stp.returncode == 0 and insp.stdout.strip() == "0":
+                                statuses["graceful_shutdown_verified"] = "passed"
+                            else:
+                                statuses["graceful_shutdown_verified"] = "failed"
+                                probe_errors.append(f"container stop/exit check failed: exit={insp.stdout.strip()}")
                 else:
                     statuses["image_build_verified"] = "failed"
                     probe_errors.append(f"docker build failed: {bld.stderr.strip() or bld.stdout.strip()}")
@@ -857,13 +977,14 @@ def verify_deployment_runtime(
                 statuses["image_build_verified"] = "failed"
                 probe_errors.append("docker build timed out after 180s")
             finally:
+                subprocess.run([docker_bin, "rm", "-f", cont_name], capture_output=True, check=False)
                 subprocess.run([docker_bin, "rmi", "-f", img_tag], capture_output=True, check=False)
 
     if binary_path is not None:
         probes_run += 1
         bin_p = Path(binary_path).resolve()
         if not bin_p.is_file():
-            statuses["container_start_verified"] = "failed"
+            statuses["binary_start_verified"] = "failed"
             statuses["health_endpoint_verified"] = "failed"
             statuses["graceful_shutdown_verified"] = "failed"
             probe_errors.append(f"target binary not found: {bin_p}")
@@ -891,10 +1012,10 @@ def verify_deployment_runtime(
                         last_err = str(exc)
                         time.sleep(0.05)
                 if proc.poll() is None and up_ok:
-                    statuses["container_start_verified"] = "passed"
+                    statuses["binary_start_verified"] = "passed"
                     statuses["health_endpoint_verified"] = "passed"
                 else:
-                    statuses["container_start_verified"] = "failed"
+                    statuses["binary_start_verified"] = "failed"
                     statuses["health_endpoint_verified"] = "failed"
                     probe_errors.append(f"binary health probe failed: {last_err}")
 
@@ -943,8 +1064,6 @@ def verify_deployment_runtime(
                 try:
                     with opener.open(url_arg, timeout=5.0) as resp:
                         if 200 <= resp.status < 400:
-                            if key == "health_endpoint_verified":
-                                statuses["container_start_verified"] = "passed"
                             statuses[key] = "passed"
                         else:
                             statuses[key] = "failed"
@@ -1066,6 +1185,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--scheduler-cmd", help="Shell-quoted command to verify scheduler execution cleanly.")
     p_ver.add_argument("--db-check-cmd", help="Shell-quoted command to verify live database connectivity cleanly.")
     p_ver.add_argument("--docker-build", action="store_true", help="Build deployment/Dockerfile with local docker CLI.")
+    p_ver.add_argument("--docker-run", action="store_true", help="Build and start container from deployment/Dockerfile to verify container_start_verified.")
+    p_ver.add_argument("--compose-verify", action="store_true", help="Validate deployment/docker-compose.yml config via docker compose.")
     p_ver.add_argument("--allow-remote-health-url", action="store_true", help="Allow non-loopback health/business probe URLs.")
     p_ver.add_argument("--output", help="Optional JSON output file path.")
 
@@ -1091,6 +1212,8 @@ def main(argv: list[str] | None = None) -> int:
         or args.scheduler_cmd
         or args.db_check_cmd
         or args.docker_build
+        or args.docker_run
+        or args.compose_verify
     )
     if run_rt:
         res = verify_deployment_runtime(
@@ -1103,6 +1226,8 @@ def main(argv: list[str] | None = None) -> int:
             scheduler_cmd=shlex.split(args.scheduler_cmd) if args.scheduler_cmd else None,
             db_check_cmd=shlex.split(args.db_check_cmd) if args.db_check_cmd else None,
             docker_build=args.docker_build,
+            docker_run=args.docker_run,
+            compose_verify=args.compose_verify,
             allow_remote_url=args.allow_remote_health_url,
             audit_inventory_json=Path(args.audit_inventory) if args.audit_inventory else None,
         )
