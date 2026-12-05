@@ -419,6 +419,83 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             audit_md = (out_dir / "audit-report.md").read_text(encoding="utf-8")
             self.assertIn("Data-Format & Cryptographic Compatibility", audit_md)
 
+    def test_deeper_config_frontend_stack_seeders_and_raw_sql_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            php_app = Path(tmp) / "deep-cfg-app"
+            _create_sample_laravel_php(php_app)
+            for d in ("app/Providers", "app/Livewire", "database/seeders", "lang/es", "public/build"):
+                (php_app / d).mkdir(parents=True, exist_ok=True)
+            (php_app / "composer.json").write_text(
+                json.dumps(
+                    {
+                        "name": "acme/deep",
+                        "require": {
+                            "php": "^8.3",
+                            "laravel/framework": "^12.0",
+                            "livewire/livewire": "^3.5",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (php_app / "config" / "auth.php").write_text(
+                "<?php return ['guards' => ['web' => ['driver' => 'session'], 'api' => ['driver' => 'sanctum']]];\n",
+                encoding="utf-8",
+            )
+            (php_app / "config" / "cors.php").write_text(
+                "<?php return ['supports_credentials' => true, 'paths' => ['api/*']];\n",
+                encoding="utf-8",
+            )
+            (php_app / "config" / "services.php").write_text(
+                "<?php return [\n  'stripe' => ['key' => 'x'],\n  'postmark' => ['token' => 'y'],\n];\n",
+                encoding="utf-8",
+            )
+            (php_app / "bootstrap" / "app.php").write_text(
+                "<?php Application::configure()->withExceptions(function ($e) {})->create();\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Providers" / "AppServiceProvider.php").write_text(
+                "<?php RateLimiter::for('api', fn($r) => Limit::perMinute(60));\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Livewire" / "BillingWidget.php").write_text(
+                "<?php class BillingWidget { public function mount() { DB::raw('COUNT(*)'); } }\n",
+                encoding="utf-8",
+            )
+            (php_app / "routes" / "console.php").write_text(
+                "<?php\nSchedule::call(function () { return true; })->hourly();\n",
+                encoding="utf-8",
+            )
+            (php_app / "database" / "seeders" / "RoleSeeder.php").write_text(
+                "<?php\nRole::firstOrCreate(['name' => 'admin']);\n",
+                encoding="utf-8",
+            )
+            (php_app / "lang" / "en.json").write_text("{}", encoding="utf-8")
+            (php_app / "vite.config.ts").write_text("export default {};\n", encoding="utf-8")
+            (php_app / "public" / "build" / "manifest.json").write_text("{}", encoding="utf-8")
+
+            out_dir = Path(tmp) / "deep-out"
+            report = audit_mod.audit_laravel_app(php_app, output_dir=out_dir)
+            inv = report["inventory"]
+
+            self.assertEqual(inv["config_policies"]["auth_guards"], ["api", "web"])
+            self.assertTrue(inv["config_policies"]["cors_supports_credentials"])
+            self.assertEqual(inv["config_policies"]["external_services"], ["postmark", "stripe"])
+            self.assertTrue(inv["has_custom_exception_handler"])
+            self.assertEqual(inv["rate_limiters"][0]["name"], "api")
+            self.assertEqual(inv["frontend_stack"]["primary_stack"], "livewire")
+            self.assertTrue(inv["frontend_stack"]["uses_vite"])
+            self.assertTrue(inv["frontend_stack"]["has_vite_manifest"])
+            self.assertEqual(inv["schedules"][0]["kind"], "call")
+            self.assertEqual(inv["schedules"][0]["target"], "closure")
+            self.assertEqual(inv["seeder_details"][0]["kind"], "reference")
+            self.assertEqual(inv["localization"]["locales"], ["en", "es"])
+            self.assertEqual(inv["raw_sql_and_db_objects"][0]["file"], "app/Livewire/BillingWidget.php")
+            pkg_recs = {p["package"]: p for p in report["package_recommendations"]["packages"]}
+            self.assertTrue(pkg_recs["livewire/livewire"]["requires_developer_decision"])
+            audit_md = (out_dir / "audit-report.md").read_text(encoding="utf-8")
+            self.assertIn("Config, Frontend Stack & Query Hazards", audit_md)
+
 
 if __name__ == "__main__":
     unittest.main()

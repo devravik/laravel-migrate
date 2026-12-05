@@ -165,6 +165,26 @@ PACKAGE_REGISTRY: dict[str, dict[str, Any]] = {
         "rust_alternatives": [{"package": "aws-sdk-s3", "purpose": "Official AWS SDK Rust S3 client"}],
         "fallback_strategies": ["Configure target storage driver or AWS S3 SDK with existing bucket credentials."],
     },
+    "livewire/livewire": {
+        "classification": "custom_implementation_recommended",
+        "requires_developer_decision": True,
+        "summary": "Stateful PHP Livewire server-rendered components; no 1:1 Go/Rust drop-in.",
+        "go_alternatives": [],
+        "rust_alternatives": [],
+        "fallback_strategies": [
+            "Option A (Recommended): Port Livewire components to Inertia.js + React/Vue pages using target inertia-frontend skill.",
+            "Option B: Replace interactive widgets with HTMX / Alpine.js backed by plain Go/Rust HTTP endpoints.",
+            "Option C: Keep Livewire admin UI temporarily behind reverse proxy while migrating API/workers first.",
+        ],
+    },
+    "tightenco/ziggy": {
+        "classification": "custom_implementation_recommended",
+        "requires_developer_decision": False,
+        "summary": "Exports Laravel named routes to JS; replace with Inertia Wayfinder / typed route helpers or explicit path constants.",
+        "go_alternatives": [],
+        "rust_alternatives": [],
+        "fallback_strategies": ["Replace route('...') JS calls with target Wayfinder helpers or explicit URL constants."],
+    },
 }
 
 

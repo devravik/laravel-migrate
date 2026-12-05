@@ -321,6 +321,27 @@ def generate_migration_plan(
         )
         subsystem_specs.append(("data_compatibility", sorted(set(dc_src)), ["auth-and-authorization", "database-and-models"], t_files))
 
+    fs = inventory.get("frontend_stack") or {}
+    if fs.get("uses_livewire"):
+        lw_src = list(fs.get("livewire_components") or []) + list(fs.get("livewire_blade_refs") or [])
+        subsystem_specs.append(
+            (
+                "frontend_livewire",
+                sorted(set(lw_src)),
+                ["inertia-frontend", f"writing-laravel-{target_kind}-apps"],
+                ["resources/js/pages/"] if target_kind == "go" else ["resources/js/pages/"],
+            )
+        )
+    elif fs.get("uses_inertia"):
+        subsystem_specs.append(
+            (
+                "frontend_inertia",
+                list(fs.get("inertia_files") or []),
+                ["inertia-frontend"],
+                ["http/middleware/", "resources/js/pages/"],
+            )
+        )
+
     for sub_name, sub_files, skill_hints, sub_targets in subsystem_specs:
         filtered_skills = [s for s in skill_hints if s in discovered_skill_names] or discovered_skill_names
         sub_contracts = [str(c["contract_id"]) for c in contracts if c.get("feature") == sub_name] or [f"{sub_name}.baseline.v1"]
@@ -378,6 +399,9 @@ def generate_migration_plan(
             "storage_disks": inventory.get("storage_disks", []),
         },
         "data_compatibility_warnings": list(data_compat.get("warnings") or []),
+        "frontend_stack": fs,
+        "rate_limiters": list(inventory.get("rate_limiters") or []),
+        "raw_sql_hazards": list(inventory.get("raw_sql_and_db_objects") or []),
         "discovered_target_skills": discovered_skill_names,
         "package_compatibility": pkg_assessments,
         "features": entries,
@@ -441,6 +465,13 @@ def generate_migration_plan(
         md_lines.extend(f"- {w}" for w in plan["data_compatibility_warnings"])
     else:
         md_lines.append("- Standard schema & auth format rules apply.")
+
+    if plan.get("raw_sql_hazards") or plan.get("rate_limiters"):
+        md_lines.extend(["", "## Rate Limiters & Raw SQL / DB Object Hazards", ""])
+        for rl in plan.get("rate_limiters", []):
+            md_lines.append(f"- RateLimiter `{rl['name']}` (`{rl['file']}`) -> port limit policy & headers.")
+        for hz in plan.get("raw_sql_hazards", []):
+            md_lines.append(f"- Raw SQL / DB objects in `{hz['file']}`: {', '.join(hz['patterns'])}")
 
     md_lines.extend(
         [

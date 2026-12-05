@@ -317,8 +317,7 @@ def inspect_console_and_schedules(source_dir: Path) -> tuple[list[dict[str, Any]
         r"->(every[A-Za-z]+|hourly|hourlyAt|daily|dailyAt|twiceDaily|weekly|weeklyOn|monthly|monthlyOn|yearly|cron)\s*\(([^)]*)\)"
     )
     sched_call_re = re.compile(
-        r"(?:Schedule::|\$schedule->)(command|job|exec|call)\s*\(\s*([^)]+)\)",
-        re.DOTALL,
+        r"(?:Schedule::|\$schedule->)(command|job|exec|call)\s*\(",
     )
     for rel_path in ("routes/console.php", "app/Console/Kernel.php"):
         fpath = source_dir / rel_path
@@ -327,11 +326,23 @@ def inspect_console_and_schedules(source_dir: Path) -> tuple[list[dict[str, Any]
         text = _read_text(fpath)
         for m in sched_call_re.finditer(text):
             kind = m.group(1).lower()
-            raw_target = m.group(2).strip()
-            target_m = re.match(r"['\"]([^'\"]+)['\"]|([A-Za-z0-9_\\]+::class)", raw_target)
-            target = (target_m.group(1) or target_m.group(2)) if target_m else raw_target.splitlines()[0][:80]
-            stmt_end = text.find(";", m.end())
-            chain = text[m.end() : stmt_end] if stmt_end != -1 else ""
+            # Balance parentheses to capture nested closures in Schedule::call(function () { ... })
+            depth = 1
+            pos = m.end()
+            while pos < len(text) and depth > 0:
+                if text[pos] == "(":
+                    depth += 1
+                elif text[pos] == ")":
+                    depth -= 1
+                pos += 1
+            raw_target = text[m.end() : pos - 1].strip()
+            if kind == "call":
+                target = "closure"
+            else:
+                target_m = re.match(r"['\"]([^'\"]+)['\"]|([A-Za-z0-9_\\]+::class)", raw_target)
+                target = (target_m.group(1) or target_m.group(2)) if target_m else raw_target.splitlines()[0][:80]
+            stmt_end = text.find(";", pos)
+            chain = text[pos:stmt_end] if stmt_end != -1 else ""
             freqs = [f"{fm.group(1)}({fm.group(2).strip()})" for fm in freq_re.finditer(chain)]
             schedules.append(
                 {
@@ -658,6 +669,169 @@ def inspect_data_compatibility(
     }
 
 
+def _extract_array_keys(text: str, section_key: str) -> list[str]:
+    m = re.search(rf"['\"]{re.escape(section_key)}['\"]\s*=>\s*\[", text)
+    if not m:
+        return []
+    pos = m.end()
+    depth = 1
+    keys: list[str] = []
+    key_re = re.compile(r"['\"]([a-zA-Z0-9_.-]+)['\"]\s*=>")
+    while pos < len(text) and depth > 0:
+        ch = text[pos]
+        if ch == "[":
+            depth += 1
+            pos += 1
+        elif ch == "]":
+            depth -= 1
+            pos += 1
+        elif depth == 1 and ch in ("'", '"'):
+            km = key_re.match(text, pos)
+            if km:
+                keys.append(km.group(1))
+                pos = km.end()
+            else:
+                pos += 1
+        else:
+            pos += 1
+    return sorted(set(keys))
+
+
+def inspect_config_frontend_and_queries(
+    source_dir: Path,
+    packages: dict[str, Any],
+    blade_views: list[str],
+) -> dict[str, Any]:
+    """Audit config/*.php, bootstrap/app.php, RateLimiters, frontend stack, seeders, lang/, and raw SQL/DB objects."""
+    composer_req = (packages.get("composer") or {}).get("require") or {}
+    npm_deps = (packages.get("npm") or {}).get("dependencies") or {}
+
+    # 1. Config files
+    auth_text = _read_text(source_dir / "config" / "auth.php") if (source_dir / "config" / "auth.php").is_file() else ""
+    queue_text = _read_text(source_dir / "config" / "queue.php") if (source_dir / "config" / "queue.php").is_file() else ""
+    cors_text = _read_text(source_dir / "config" / "cors.php") if (source_dir / "config" / "cors.php").is_file() else ""
+    sanctum_text = _read_text(source_dir / "config" / "sanctum.php") if (source_dir / "config" / "sanctum.php").is_file() else ""
+    session_text = _read_text(source_dir / "config" / "session.php") if (source_dir / "config" / "session.php").is_file() else ""
+    services_text = _read_text(source_dir / "config" / "services.php") if (source_dir / "config" / "services.php").is_file() else ""
+
+    services_configured: list[str] = []
+    if services_text:
+        services_configured = sorted(
+            k
+            for k in set(re.findall(r"^\s*['\"]([a-zA-Z0-9_.-]+)['\"]\s*=>\s*\[", services_text, re.MULTILINE))
+            if k not in ("return",)
+        )
+
+    config_policies = {
+        "auth_guards": _extract_array_keys(auth_text, "guards"),
+        "queue_connections": _extract_array_keys(queue_text, "connections"),
+        "cors_configured": bool(cors_text),
+        "cors_supports_credentials": "supports_credentials" in cors_text and "true" in cors_text.lower(),
+        "sanctum_stateful_configured": "stateful" in sanctum_text,
+        "session_configured": bool(session_text),
+        "external_services": services_configured,
+    }
+
+    # 2. Bootstrap & Rate Limiters
+    bootstrap_app = source_dir / "bootstrap" / "app.php"
+    bootstrap_text = _read_text(bootstrap_app) if bootstrap_app.is_file() else ""
+    has_custom_exception_handler = (
+        "withExceptions(" in bootstrap_text or (source_dir / "app" / "Exceptions" / "Handler.php").is_file()
+    )
+    php_trees = _scan_php_trees(source_dir, ("app", "routes", "bootstrap"))
+    rate_limiters: list[dict[str, str]] = []
+    for rel, text in php_trees:
+        for rl_name in re.findall(r"RateLimiter::for\s*\(\s*['\"]([^'\"]+)['\"]", text):
+            rate_limiters.append({"name": rl_name, "file": rel})
+
+    # 3. Frontend stack (Inertia, Livewire, Vite, Blade)
+    inertia_files = sorted(
+        rel for rel, text in php_trees if "Inertia::render" in text or "HandleInertiaRequests" in text
+    )
+    uses_inertia = "inertiajs/inertia-laravel" in composer_req or bool(inertia_files) or any(
+        k.startswith("@inertiajs/") for k in npm_deps
+    )
+    livewire_php = _list_php_files(source_dir, "app/Livewire") + _list_php_files(source_dir, "app/Http/Livewire")
+    livewire_blade = [
+        bv for bv in blade_views if "<livewire:" in _read_text(source_dir / bv) or "@livewire(" in _read_text(source_dir / bv)
+    ]
+    uses_livewire = "livewire/livewire" in composer_req or bool(livewire_php) or bool(livewire_blade)
+    vite_config = any((source_dir / f).is_file() for f in ("vite.config.js", "vite.config.ts", "vite.config.mjs"))
+    vite_manifest = (source_dir / "public" / "build" / "manifest.json").is_file()
+
+    if uses_livewire:
+        primary_stack = "livewire"
+    elif uses_inertia:
+        primary_stack = "inertia"
+    elif blade_views:
+        primary_stack = "blade"
+    else:
+        primary_stack = "api_only"
+
+    frontend_stack = {
+        "primary_stack": primary_stack,
+        "uses_inertia": uses_inertia,
+        "inertia_files": inertia_files,
+        "uses_livewire": uses_livewire,
+        "livewire_components": sorted(set(livewire_php)),
+        "livewire_blade_refs": sorted(set(livewire_blade)),
+        "uses_vite": vite_config or vite_manifest,
+        "has_vite_manifest": vite_manifest,
+        "blade_view_count": len(blade_views),
+    }
+
+    # 4. Seeders classification & localization
+    seeder_details: list[dict[str, Any]] = []
+    for rel in _list_php_files(source_dir, "database/seeders"):
+        text = _read_text(source_dir / rel)
+        tables = sorted(set(re.findall(r"DB::table\s*\(\s*['\"]([^'\"]+)['\"]", text)))
+        models = sorted(set(re.findall(r"\b([A-Z][A-Za-z0-9_]+)::(?:create|firstOrCreate|updateOrCreate|upsert)\s*\(", text)))
+        called = sorted(set(re.findall(r"([A-Za-z0-9_]+)::class", text)))
+        lower_rel = rel.lower()
+        is_reference = any(tok in lower_rel for tok in ("role", "permission", "lookup", "country", "plan", "setting", "seed")) and "fake" not in text.lower()
+        seeder_details.append(
+            {
+                "file": rel,
+                "kind": "reference" if is_reference else "general_or_factory",
+                "tables": tables,
+                "models": models,
+                "calls": called,
+            }
+        )
+
+    lang_dir = source_dir / "lang"
+    if not lang_dir.is_dir():
+        lang_dir = source_dir / "resources" / "lang"
+    locales: list[str] = []
+    if lang_dir.is_dir():
+        for entry in sorted(lang_dir.iterdir()):
+            if entry.is_dir():
+                locales.append(entry.name)
+            elif entry.is_file() and entry.suffix == ".json":
+                locales.append(entry.stem)
+
+    # 5. Raw SQL & DB views/triggers/procedures
+    raw_sql_findings: list[dict[str, Any]] = []
+    for rel, text in _scan_php_trees(source_dir, ("app", "database/migrations", "database/seeders")):
+        patterns = re.findall(
+            r"\b(DB::raw|DB::statement|DB::unprepared|whereRaw|selectRaw|orderByRaw|CREATE\s+TRIGGER|CREATE\s+(?:OR\s+REPLACE\s+)?VIEW|CREATE\s+PROCEDURE)\b",
+            text,
+            re.IGNORECASE,
+        )
+        if patterns:
+            raw_sql_findings.append({"file": rel, "patterns": sorted({p.upper() if p.lower().startswith("create") else p for p in patterns})})
+
+    return {
+        "config_policies": config_policies,
+        "has_custom_exception_handler": has_custom_exception_handler,
+        "rate_limiters": rate_limiters,
+        "frontend_stack": frontend_stack,
+        "seeder_details": seeder_details,
+        "localization": {"locales": sorted(set(locales))},
+        "raw_sql_and_db_objects": raw_sql_findings,
+    }
+
+
 def _extract_up_body(text: str) -> str:
     """Return only the forward up() migration body so down() does not pollute schema state."""
     up_m = re.search(r"function\s+up\s*\([^)]*\)[^{]*\{", text)
@@ -955,6 +1129,7 @@ def audit_laravel_app(
     roles_permissions, webhooks = inspect_gates_roles_and_webhooks(src, routes)
     async_and_infra = inspect_events_observers_channels_storage(src)
     data_compatibility = inspect_data_compatibility(src, database, model_details, packages)
+    deep_context = inspect_config_frontend_and_queries(src, packages, blade_views)
 
     inventory = {
         "source_path": str(src),
@@ -990,6 +1165,13 @@ def audit_laravel_app(
         "broadcast_channels": async_and_infra["broadcast_channels"],
         "storage_disks": async_and_infra["storage_disks"],
         "data_compatibility": data_compatibility,
+        "config_policies": deep_context["config_policies"],
+        "has_custom_exception_handler": deep_context["has_custom_exception_handler"],
+        "rate_limiters": deep_context["rate_limiters"],
+        "frontend_stack": deep_context["frontend_stack"],
+        "seeder_details": deep_context["seeder_details"],
+        "localization": deep_context["localization"],
+        "raw_sql_and_db_objects": deep_context["raw_sql_and_db_objects"],
         "tests": {
             "feature": _list_php_files(src, "tests/Feature"),
             "unit": _list_php_files(src, "tests/Unit"),
@@ -1016,6 +1198,9 @@ def audit_laravel_app(
         "migrations": database["migration_count"],
         "tables": len(database["created_tables"]),
         "data_compatibility_warnings": len(data_compatibility["warnings"]),
+        "frontend_stack": deep_context["frontend_stack"]["primary_stack"],
+        "rate_limiters": len(deep_context["rate_limiters"]),
+        "raw_sql_files": len(deep_context["raw_sql_and_db_objects"]),
         "feature_tests": len(inventory["tests"]["feature"]),
         "unit_tests": len(inventory["tests"]["unit"]),
         "composer_packages": len(packages["composer"]["require"]),
@@ -1086,6 +1271,21 @@ def audit_laravel_app(
         report_lines.extend(f"- {w}" for w in data_compatibility["warnings"])
     else:
         report_lines.append("- No special polymorphic, encrypted-column, or serialization risks detected.")
+
+    fs = deep_context["frontend_stack"]
+    report_lines.extend(
+        [
+            "",
+            "## Config, Frontend Stack & Query Hazards",
+            "",
+            f"- **Primary Frontend Stack**: `{fs['primary_stack']}` (Inertia: `{fs['uses_inertia']}`, Livewire: `{fs['uses_livewire']}`, Vite: `{fs['uses_vite']}`)",
+            f"- **Auth Guards**: {', '.join(f'`{g}`' for g in deep_context['config_policies']['auth_guards']) or 'default'}",
+            f"- **External Services Configured**: {', '.join(f'`{s}`' for s in deep_context['config_policies']['external_services']) or 'none'}",
+            f"- **Rate Limiters**: {', '.join(f'`{r['name']}`' for r in deep_context['rate_limiters']) or 'none'}",
+            f"- **Locales**: {', '.join(f'`{l}`' for l in deep_context['localization']['locales']) or 'default'}",
+            f"- **Raw SQL / DB Views & Triggers Files**: {len(deep_context['raw_sql_and_db_objects'])}",
+        ]
+    )
 
     report_text = "\n".join(report_lines) + "\n"
 

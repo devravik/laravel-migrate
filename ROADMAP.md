@@ -242,7 +242,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Sample PHP app with polymorphic models, `encrypted` casts, `SoftDeletes`, and signed URLs produces accurate `data_compatibility` findings in `audit` and mandatory compatibility tasks in `plan.json`.
 
 ### 16. Deeper Config, Frontend Stack (Inertia / Livewire / Vite) & Query Audit
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — added `inspect_config_frontend_and_queries`, balanced `Schedule::call` closure parsing, `livewire/livewire` + `tightenco/ziggy` package entries, planner Livewire/Inertia/rate-limiter/raw-SQL propagation, and unit tests.
 - **Priority**: High
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
