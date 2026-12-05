@@ -700,11 +700,14 @@ This roadmap tracks pending improvements and hardening items after the initial M
 - **Status**: `[x]` Implemented — Added `validate_feature_dependency_graph()` in `planner.py` and upgraded `parity_report.py` (`build_compatibility_ledger()` + `build_parity_report()`) to reject missing `depends_on` dependencies, detect DFS cycles, propagate transitive dependency blockers, verify `required_database_objects`, `required_state_boundaries`, and `required_framework_capabilities`, and enforce `compatibility_ledger` as a mandatory **10th gate** blocking `overall_status = "verified"` whenever any mandatory ledger entry remains unverified or blocked.
 - **Priority**: P0
 
-### 59. M38–M50 — Prioritized Production Verification Backlog
+### 59. M38 — P0: End-to-End Composer Laravel PHP Migration to Generated Go & Rust on PostgreSQL 16
+- **Status**: `[x]` Implemented (core CRUD/validation/transaction workflow; expanded Eloquent/events/queues/auth tracked in M39/M45/M46) — Added `engine/target-adapters/scaffold_target.py` generating framework-native **Laravel Go (`go.laravel.com`)** and **Laravel Rust (`laravel-rust`)** migrations (`.Length()`/`.length()`, `.Unique()`/`.unique()`, FKs, decimals, timestamps), models (Go `ID`/`UUID`/`CustomerID` initialisms, `numeric.Decimal`, `Timestamp`), typed input/validation structs (`validation.For` + `model.Unique` / `#[laravel::input]` + `unique`), transactional handlers (`db.TransactionValue` / `db::transaction`), API middleware headers (`Cache-Control: no-cache, private`, `Access-Control-Allow-Origin: *`), routes, and native feature tests (`tests.New` / `#[laravel::test]`) strictly from `.laravel-migrate/audit/{inventory,database}.json`. Verified end-to-end in `tests/test_m38_real_laravel_postgres_migration.py` against a live Composer-installed `laravel/laravel` PHP app on PostgreSQL 16 and fresh `laravel new --go` / `laravel new --rust` targets (`php artisan migrate --force`, `go run . migrate`, `cargo run -- migrate`, native Go/Rust test suites, `go test -race ./...`, `runner.py` differential + shadow replay across PHP ↔ Go ↔ Rust, `pg_catalog` schema/delta/sequence parity, storage & integration probes, and verified ledger-tracked gates).
+- **Priority**: P0
+
+### 60. M39–M50 — Prioritized Production Verification Backlog
 - **Status**: `[ ]` Pending
 - **Priority**: P0–P2
 - **Scope (Recommended Order)**:
-  - **M38 (P0)**: End-to-end migration of a real Composer-installed Laravel PHP app (routes, controllers, Eloquent models/relations, FormRequests, migrations, events, queues, auth, feature tests) on PostgreSQL into toolkit-generated Laravel Go & Laravel Rust targets using native migrations, native DB layers, and live behavioral/transaction/concurrency parity.
   - **M41 (P0)**: Live PHP/target dual-traffic coexistence sharing DB/Redis and rollback verification after target-format writes.
   - **M39 (P1)**: Real Sanctum token persistence & revocation middleware, DB-backed PHP session handoff, and Laravel-dispatched `serialize()` queue drain/bridge E2E.
   - **M40 (P1)**: Full multi-container Compose stack (`compose_up=True`: app + Postgres + Redis + worker + scheduler) runtime lifecycle with non-root container UID enforcement.
