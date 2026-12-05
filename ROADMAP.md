@@ -48,6 +48,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Normalized schema comparison and delta diffing work for SQLite, PostgreSQL DDL/exports, and MySQL DDL/exports with unit tests covering all three.
 
 ### 3. Deeper Laravel PHP Introspection (`php artisan` Integration)
+- **Status**: `[x]` Completed — added grouped/prefixed/middleware route parsing, `Route::resource` / `apiResource` expansion, FormRequest rules, Policy abilities, Eloquent model details, and optional read-only `--run-artisan` (`php artisan route:list --json`) with clean static fallback.
 - **Priority**: High
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`

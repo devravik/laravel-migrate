@@ -149,6 +149,50 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             self.assertNotIn("top_secret_password", report_md)
             self.assertIn("orders", result["database"]["created_tables"])
 
+    def test_grouped_resource_routes_requests_policies_and_artisan_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_app = ws / "grouped-app"
+            _create_sample_laravel_php(php_app)
+            (php_app / "app" / "Http" / "Requests").mkdir(parents=True)
+            (php_app / "routes" / "api.php").write_text(
+                "<?php\n"
+                "Route::prefix('v1')->middleware(['auth:sanctum'])->group(function () {\n"
+                "    Route::apiResource('orders', OrderController::class);\n"
+                "});\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Http" / "Requests" / "StoreOrderRequest.php").write_text(
+                "<?php\nclass StoreOrderRequest { public function rules() { return ['sku' => 'required', 'qty' => 'integer']; } }\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Policies" / "OrderPolicy.php").write_text(
+                "<?php\nclass OrderPolicy { public function viewAny($u) {} public function create($u) {} }\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Models" / "Order.php").write_text(
+                "<?php\nclass Order { use SoftDeletes; protected $table = 'orders'; protected $fillable = ['sku', 'qty']; protected $casts = ['qty' => 'integer']; }\n",
+                encoding="utf-8",
+            )
+
+            # run_artisan=True without vendor/ should cleanly fall back to static parser
+            result = audit_mod.audit_laravel_app(php_app, run_artisan=True)
+            inv = result["inventory"]
+            self.assertEqual(inv["route_discovery_mode"], "static")
+            api_uris = [r["uri"] for r in inv["routes"] if r["file"] == "routes/api.php"]
+            self.assertIn("/api/v1/orders", api_uris)
+            self.assertIn("/api/v1/orders/{id}", api_uris)
+            self.assertEqual(len(api_uris), 5)
+            api_mw = [r["middleware"] for r in inv["routes"] if r["file"] == "routes/api.php"][0]
+            self.assertIn("auth:sanctum", api_mw)
+            self.assertIn("sku", inv["request_rules"]["app/Http/Requests/StoreOrderRequest.php"])
+            self.assertEqual(
+                inv["policy_abilities"]["app/Policies/OrderPolicy.php"],
+                ["viewAny", "create"],
+            )
+            self.assertTrue(inv["model_details"]["app/Models/Order.php"]["soft_deletes"])
+            self.assertEqual(inv["model_details"]["app/Models/Order.php"]["fillable"], ["sku", "qty"])
+
 
 if __name__ == "__main__":
     unittest.main()
