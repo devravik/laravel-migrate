@@ -586,6 +586,90 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertTrue(dep_ver["static_ready"])
             self.assertFalse(dep_ver["runtime_verified"])
 
+    def test_m21_m23_runtime_deployment_verification_cycles_and_crypto_interop(self) -> None:
+        import base64
+        import hashlib
+        import hmac
+        import importlib.util
+        import sys
+
+        repo_root = Path(__file__).resolve().parent.parent
+        runner_spec = importlib.util.spec_from_file_location(
+            "m23_runner", repo_root / "engine" / "differential-runner" / "runner.py"
+        )
+        assert runner_spec and runner_spec.loader
+        runner_mod = importlib.util.module_from_spec(runner_spec)
+        runner_spec.loader.exec_module(runner_mod)
+
+        # 1. M21 runtime deployment probe (mock live executable script serving /up + worker/scheduler)
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            app_dir = ws / "rt-go"
+            app_dir.mkdir()
+            (app_dir / "go.mod").write_text("module rtgo\n\ngo 1.25\n", encoding="utf-8")
+            deploy_mod.generate_deployment_artifacts(app_dir, "go", "rtgo")
+
+            # Tiny executable script mimicking compiled Go binary serving /up and handling SIGTERM
+            bin_script = app_dir / "probe_srv.py"
+            bin_script.write_text(
+                f"#!{sys.executable}\n"
+                "import os, signal, sys\n"
+                "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "class H(BaseHTTPRequestHandler):\n"
+                "  def log_message(self, *a): pass\n"
+                "  def do_GET(self):\n"
+                "    self.send_response(200 if self.path == '/up' else 404)\n"
+                "    self.end_headers()\n"
+                "    self.wfile.write(b'ok')\n"
+                "HTTPServer(('127.0.0.1', int(os.environ['PORT'])), H).serve_forever()\n",
+                encoding="utf-8",
+            )
+            bin_script.chmod(0o755)
+
+            rt_ok = deploy_mod.verify_deployment_runtime(
+                app_dir,
+                binary_path=bin_script,
+                worker_cmd=[sys.executable, "-c", "print('queue ok')"],
+                scheduler_cmd=[sys.executable, "-c", "print('sched ok')"],
+                db_check_cmd=[sys.executable, "-c", "print('db ok')"],
+            )
+            self.assertTrue(rt_ok["runtime_verified"], rt_ok)
+            self.assertEqual(rt_ok["verification_scope"], "static_and_runtime")
+            self.assertTrue(rt_ok["runtime_checks"]["container_start_verified"])
+            self.assertTrue(rt_ok["runtime_checks"]["health_verified"])
+            self.assertTrue(rt_ok["runtime_checks"]["worker_verified"])
+            self.assertTrue(rt_ok["runtime_checks"]["scheduler_verified"])
+            self.assertTrue(rt_ok["runtime_checks"]["database_connectivity_verified"])
+            self.assertTrue(rt_ok["runtime_checks"]["graceful_shutdown_verified"])
+
+            # Failing worker command MUST fail runtime_verified
+            rt_fail = deploy_mod.verify_deployment_runtime(
+                app_dir,
+                worker_cmd=[sys.executable, "-c", "import sys; sys.exit(1)"],
+            )
+            self.assertFalse(rt_fail["runtime_verified"])
+            self.assertEqual(rt_fail["verification_scope"], "runtime_failed")
+            self.assertFalse(rt_fail["ready"])
+
+        # 2. M23 Crypt/Sanctum/bcrypt interop helpers
+        raw_key = b"0123456789abcdef0123456789abcdef"
+        app_key = "base64:" + base64.b64encode(raw_key).decode("ascii")
+        iv_b64 = base64.b64encode(b"1234567890abcdef").decode("ascii")
+        val_b64 = base64.b64encode(b"encrypted_bytes").decode("ascii")
+        mac = hmac.new(raw_key, (iv_b64 + val_b64).encode("utf-8"), hashlib.sha256).hexdigest()
+        payload = base64.b64encode(json.dumps({"iv": iv_b64, "value": val_b64, "mac": mac}).encode("utf-8")).decode("ascii")
+        self.assertTrue(runner_mod.verify_laravel_crypt_envelope(payload, app_key)["valid"])
+        self.assertFalse(runner_mod.verify_laravel_crypt_envelope(payload, "base64:" + base64.b64encode(b"wrongkeywrongkeywrongkeywrongkey").decode("ascii"))["valid"])
+
+        sanctum_plain = "42|secret_tok_abc"
+        sanctum_hash = hashlib.sha256(b"secret_tok_abc").hexdigest()
+        self.assertTrue(runner_mod.verify_sanctum_token_hash(sanctum_plain, sanctum_hash))
+        self.assertFalse(runner_mod.verify_sanctum_token_hash("42|wrong", sanctum_hash))
+
+        self.assertEqual(runner_mod.classify_php_password_hash("$2y$12$abcdefghij")["normalized_prefix_for_go_rust"], "$2b$")
+        self.assertEqual(runner_mod.classify_php_password_hash("$argon2id$v=19$m=65536")["algorithm"], "argon2id")
+
 
 if __name__ == "__main__":
     unittest.main()

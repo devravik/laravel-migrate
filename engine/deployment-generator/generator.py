@@ -5,8 +5,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shutil
+import socket
+import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -681,6 +688,134 @@ def verify_deployment(
     }
 
 
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def verify_deployment_runtime(
+    target_dir: Path,
+    health_url: str | None = None,
+    binary_path: Path | None = None,
+    worker_cmd: list[str] | None = None,
+    scheduler_cmd: list[str] | None = None,
+    db_check_cmd: list[str] | None = None,
+    docker_build: bool = False,
+    audit_inventory_json: Path | None = None,
+) -> dict[str, Any]:
+    """Run static deployment checks plus requested live container/binary/health/worker/scheduler probes."""
+    base = verify_deployment(target_dir, audit_inventory_json=audit_inventory_json)
+    root = target_dir.resolve()
+    dep_dir = root / "deployment"
+    checks = dict(base["runtime_checks"])
+    checks["graceful_shutdown_verified"] = False
+    probe_errors: list[str] = []
+    probes_run = 0
+
+    if docker_build:
+        probes_run += 1
+        docker_bin = shutil.which("docker")
+        if not docker_bin:
+            probe_errors.append("docker CLI not installed for image build verification")
+        else:
+            img_tag = f"laravel-migrate-probe-{root.name.lower()}:test"
+            bld = subprocess.run(
+                [docker_bin, "build", "-f", str(dep_dir / "Dockerfile"), "-t", img_tag, str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if bld.returncode == 0:
+                checks["image_build_verified"] = True
+            else:
+                probe_errors.append(f"docker build failed: {bld.stderr.strip() or bld.stdout.strip()}")
+
+    if binary_path is not None:
+        probes_run += 1
+        bin_p = Path(binary_path).resolve()
+        if not bin_p.is_file():
+            probe_errors.append(f"target binary not found: {bin_p}")
+        else:
+            port = _free_port()
+            proc = subprocess.Popen(
+                [str(bin_p)],
+                cwd=str(root),
+                env={**os.environ, "PORT": str(port), "APP_PORT": str(port), "LISTEN_ADDR": f"127.0.0.1:{port}"},
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                deadline = time.monotonic() + 8.0
+                up_ok = False
+                last_err = ""
+                while time.monotonic() < deadline:
+                    try:
+                        with opener.open(f"http://127.0.0.1:{port}/up", timeout=1.0) as resp:
+                            if 200 <= resp.status < 400:
+                                up_ok = True
+                                break
+                            last_err = f"status={resp.status}"
+                    except Exception as exc:
+                        last_err = str(exc)
+                        time.sleep(0.05)
+                if proc.poll() is None and up_ok:
+                    checks["container_start_verified"] = True
+                    checks["health_verified"] = True
+                else:
+                    probe_errors.append(f"binary health probe failed: {last_err}")
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        rc = proc.wait(timeout=5)
+                        checks["graceful_shutdown_verified"] = rc in (0, -15, 143)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        probe_errors.append("target binary did not terminate cleanly on SIGTERM")
+
+    if health_url:
+        probes_run += 1
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(health_url, timeout=5.0) as resp:
+                if 200 <= resp.status < 400:
+                    checks["health_verified"] = True
+                else:
+                    probe_errors.append(f"health URL returned HTTP {resp.status}")
+        except urllib.error.URLError as err:
+            probe_errors.append(f"health URL unreachable: {err.reason}")
+
+    for key, cmd in (
+        ("database_connectivity_verified", db_check_cmd),
+        ("worker_verified", worker_cmd),
+        ("scheduler_verified", scheduler_cmd),
+    ):
+        if cmd:
+            probes_run += 1
+            proc = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, check=False)
+            if proc.returncode == 0:
+                checks[key] = True
+            else:
+                probe_errors.append(f"{key} command failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
+
+    runtime_ok = probes_run > 0 and not probe_errors
+    overall_ready = bool(base["static_ready"]) and (runtime_ok if probes_run > 0 else True)
+    scope = "static_and_runtime" if runtime_ok else ("runtime_failed" if probe_errors else "static_only")
+
+    return {
+        **base,
+        "ready": overall_ready,
+        "runtime_verified": runtime_ok,
+        "verification_scope": scope,
+        "runtime_checks": checks,
+        "runtime_probes_run": probes_run,
+        "runtime_errors": probe_errors,
+        "status": "verified" if overall_ready else "failed",
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate or verify target deployment artifacts.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -696,6 +831,10 @@ def main(argv: list[str] | None = None) -> int:
     p_ver = sub.add_parser("verify", help="Verify deployment readiness & PHP independence.")
     p_ver.add_argument("--target", required=True)
     p_ver.add_argument("--audit-inventory")
+    p_ver.add_argument("--verify-runtime", action="store_true", help="Run live runtime deployment verification probes.")
+    p_ver.add_argument("--binary", help="Compiled target binary to launch and probe /up + SIGTERM shutdown.")
+    p_ver.add_argument("--health-url", help="Already running health check URL to probe.")
+    p_ver.add_argument("--docker-build", action="store_true", help="Build deployment/Dockerfile with local docker CLI.")
     p_ver.add_argument("--output", help="Optional JSON output file path.")
 
     args = parser.parse_args(argv)
@@ -711,10 +850,19 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0
 
-    res = verify_deployment(
-        Path(args.target),
-        audit_inventory_json=Path(args.audit_inventory) if args.audit_inventory else None,
-    )
+    if args.verify_runtime or args.binary or args.health_url or args.docker_build:
+        res = verify_deployment_runtime(
+            Path(args.target),
+            health_url=args.health_url,
+            binary_path=Path(args.binary) if args.binary else None,
+            docker_build=args.docker_build,
+            audit_inventory_json=Path(args.audit_inventory) if args.audit_inventory else None,
+        )
+    else:
+        res = verify_deployment(
+            Path(args.target),
+            audit_inventory_json=Path(args.audit_inventory) if args.audit_inventory else None,
+        )
     encoded = json.dumps(res, indent=2) + "\n"
     if args.output:
         out_p = Path(args.output)

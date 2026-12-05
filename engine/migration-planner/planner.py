@@ -419,6 +419,33 @@ def generate_migration_plan(
         },
     }
 
+    ext_integrations = list(inventory.get("external_integrations") or [])
+    # Detect explicit feature dependency cycles when dependencies form cycles
+    adj: dict[str, list[str]] = {
+        str(e["feature"]): [str(d) for d in (e.get("depends_on") or [])]
+        for e in entries
+    }
+    cycles: list[list[str]] = []
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _dfs(node: str, stack: list[str]) -> None:
+        visiting.add(node)
+        stack.append(node)
+        for nxt in adj.get(node, []):
+            if nxt in visiting and nxt in stack:
+                idx = stack.index(nxt)
+                cycles.append(stack[idx:] + [nxt])
+            elif nxt not in visited and nxt in adj:
+                _dfs(nxt, stack)
+        stack.pop()
+        visiting.remove(node)
+        visited.add(node)
+
+    for fname in sorted(adj):
+        if fname not in visited:
+            _dfs(fname, [])
+
     plan = {
         "schema_version": 1,
         "source_path": inventory.get("source_path"),
@@ -428,6 +455,8 @@ def generate_migration_plan(
         "framework_version": fw_version,
         "approval_required": True,
         "decisions_required_packages": decisions_required,
+        "dependency_cycles": cycles,
+        "external_integrations": ext_integrations,
         "database_continuity": {
             "driver": (database.get("env_metadata") or {}).get("DB_CONNECTION", "unknown"),
             "tables_to_preserve": database.get("created_tables", []),

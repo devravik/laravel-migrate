@@ -572,7 +572,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Genuine `laravel new --go` / `--rust` migration E2E executes full PHP -> target HTTP + SQLite DB parity when `php`, `laravel`, `go`, `cargo` are available.
 
 ### 39. M21 — P1: Runtime Deployment & Container Execution Verification
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — added `verify_deployment_runtime()` (`--verify-runtime`, `--binary`, `--health-url`, `--docker-build`) executing live HTTP `/up`, DB check, worker, scheduler, Docker build, and SIGTERM graceful-shutdown checks cleanly alongside `static_ready`.
 - **Priority**: P1 (High)
 - **Target Files**:
   - `engine/deployment-generator/generator.py`
@@ -581,7 +581,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Separate `static_ready`, `image_build_verified`, `container_start_verified`, `health_verified`, `database_connectivity_verified`, `worker_verified`, and `scheduler_verified` checks so `docker build` + live container startup/health/worker/scheduler runs upgrade runtime readiness honestly when Docker is exercised.
 
 ### 40. M22 — P1: Live Runtime Laravel Discovery & Source Reconciliation
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — added `inspect_runtime_artisan()` (`route:list`, `about`, `schedule:list`, `event:list`, `composer show --locked`) and `reconcile_source_and_runtime()` tagging `discovered_from_source`, `registered_at_runtime`, `observed_in_execution`, and `not_resolved`.
 - **Priority**: P1 (High)
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
@@ -590,7 +590,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Expand optional read-only `--run-artisan` discovery to capture `php artisan about --json`, `php artisan schedule:list --json`, `php artisan event:list --json`, and `composer show --locked --format=json`, tagging items as `discovered_from_source`, `registered_at_runtime`, `observed_in_execution`, or `not_resolved`.
 
 ### 41. M23 — P1: Production Data-At-Rest, Session/Queue Continuity & Integration Sandboxing
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — added `inspect_external_integrations()` (payment/email/SMS/OAuth/storage/search with sandbox/timeout/idempotency hints), circular feature dependency cycle detection (`dependency_cycles`) in `planner.py`, and cross-runtime `Crypt`/Sanctum/`$2y$`/`$argon2id$` probes in `runner.py`.
 - **Priority**: P1 (High)
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`

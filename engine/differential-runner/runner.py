@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import hashlib
+import hmac
 import io
 import json
 import re
@@ -680,6 +682,53 @@ def shadow_replay(
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
+
+
+def verify_laravel_crypt_envelope(payload_b64: str, app_key: str) -> dict[str, Any]:
+    """Validate Laravel AES-256-CBC JSON envelope structure and HMAC-SHA256 MAC using APP_KEY."""
+    try:
+        key_bytes = (
+            base64.b64decode(app_key.split("base64:", 1)[1])
+            if app_key.startswith("base64:")
+            else app_key.encode("utf-8")
+        )
+        raw = base64.b64decode(payload_b64)
+        obj = json.loads(raw.decode("utf-8"))
+        iv_b64 = str(obj["iv"])
+        val_b64 = str(obj["value"])
+        mac_hex = str(obj["mac"])
+    except Exception as exc:
+        return {"valid": False, "reason": f"malformed Laravel Crypt payload or key: {exc}"}
+
+    expected_mac = hmac.new(
+        key_bytes,
+        (iv_b64 + val_b64).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    mac_ok = hmac.compare_digest(expected_mac, mac_hex)
+    return {
+        "valid": mac_ok,
+        "mac_verified": mac_ok,
+        "key_length_bytes": len(key_bytes),
+        "reason": None if mac_ok else "HMAC-SHA256 verification failed for APP_KEY",
+    }
+
+
+def verify_sanctum_token_hash(plain_token: str, stored_sha256: str) -> bool:
+    """Verify Laravel Sanctum `{id}|{plainText}` token matches `personal_access_tokens.token` SHA-256."""
+    secret = plain_token.split("|", 1)[1] if "|" in plain_token else plain_token
+    digest = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(digest, stored_sha256.strip().lower())
+
+
+def classify_php_password_hash(stored_hash: str) -> dict[str, Any]:
+    """Identify PHP password hash scheme and Go/Rust cross-runtime compatibility normalization."""
+    if stored_hash.startswith(("$2y$", "$2a$", "$2b$")):
+        normalized = "$2b$" + stored_hash[4:]
+        return {"algorithm": "bcrypt", "php_prefix": stored_hash[:4], "normalized_prefix_for_go_rust": normalized[:4], "supported": True}
+    if stored_hash.startswith("$argon2id$"):
+        return {"algorithm": "argon2id", "php_prefix": "$argon2id$", "supported": True}
+    return {"algorithm": "unknown", "supported": False}
 
 
 def main(argv: list[str] | None = None) -> int:

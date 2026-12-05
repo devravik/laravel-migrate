@@ -1288,6 +1288,144 @@ def inspect_database(source_dir: Path) -> dict[str, Any]:
     }
 
 
+def inspect_runtime_artisan(source_dir: Path, run_artisan: bool = False) -> dict[str, Any]:
+    """Optional read-only runtime Laravel discovery (route:list, about, schedule:list, event:list, composer show)."""
+    runtime: dict[str, Any] = {
+        "executed": False,
+        "about": None,
+        "routes": None,
+        "schedules": None,
+        "events": None,
+        "locked_packages": None,
+        "errors": [],
+    }
+    if not run_artisan:
+        return runtime
+
+    php_exe = shutil.which("php")
+    if php_exe and (source_dir / "artisan").is_file() and (source_dir / "vendor").is_dir():
+        runtime["executed"] = True
+        for sub_key, args in (
+            ("routes", ["route:list", "--json"]),
+            ("about", ["about", "--json"]),
+            ("schedules", ["schedule:list", "--json"]),
+            ("events", ["event:list", "--json"]),
+        ):
+            proc = subprocess.run(
+                [php_exe, "artisan", *args],
+                cwd=str(source_dir),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                try:
+                    runtime[sub_key] = json.loads(proc.stdout)
+                except json.JSONDecodeError:
+                    runtime[sub_key] = proc.stdout.strip().splitlines()
+            else:
+                runtime["errors"].append(f"artisan {' '.join(args)} exit={proc.returncode}")
+
+    composer_exe = shutil.which("composer")
+    if composer_exe and (source_dir / "composer.lock").is_file():
+        c_proc = subprocess.run(
+            [composer_exe, "show", "--locked", "--format=json"],
+            cwd=str(source_dir),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if c_proc.returncode == 0 and c_proc.stdout.strip():
+            try:
+                runtime["locked_packages"] = json.loads(c_proc.stdout).get("locked")
+            except json.JSONDecodeError:
+                pass
+    return runtime
+
+
+def reconcile_source_and_runtime(
+    static_routes: list[dict[str, Any]],
+    runtime_info: dict[str, Any],
+    test_cases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Classify discovered routes by provenance: discovered_from_source, registered_at_runtime, observed_in_execution, not_resolved."""
+    src_keys = {(str(r.get("method") or "get").upper(), str(r.get("uri") or "/")) for r in static_routes}
+    test_uris: set[str] = set()
+    for tc in test_cases or []:
+        for u in tc.get("signals") or []:
+            if isinstance(u, str) and u.startswith("/"):
+                test_uris.add(u)
+
+    rt_raw = runtime_info.get("routes") if isinstance(runtime_info.get("routes"), list) else []
+    rt_keys: set[tuple[str, str]] = set()
+    for row in rt_raw:
+        if isinstance(row, dict):
+            raw_m = str(row.get("method", "GET")).split("|")
+            m = next((x for x in raw_m if x.upper() != "HEAD"), raw_m[0]).upper()
+            u = "/" + str(row.get("uri", "")).lstrip("/")
+            rt_keys.add((m, u))
+
+    runtime_only = sorted(f"{m} {u}" for m, u in (rt_keys - src_keys))
+    source_only = sorted(f"{m} {u}" for m, u in (src_keys - rt_keys)) if rt_keys else []
+    observed = sorted(u for _, u in src_keys if u in test_uris)
+    return {
+        "discovered_from_source": sorted(f"{m} {u}" for m, u in src_keys),
+        "registered_at_runtime": sorted(f"{m} {u}" for m, u in rt_keys),
+        "observed_in_execution": observed,
+        "not_resolved": sorted(set(runtime_only + source_only)),
+        "runtime_executed": bool(runtime_info.get("executed")),
+    }
+
+
+def inspect_external_integrations(
+    source_dir: Path,
+    packages: dict[str, Any],
+    env_keys: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Inventory external payment/email/SMS/OAuth/storage/search/webhook integrations with sandbox/retry/idempotency hints."""
+    req_pkgs = set((packages.get("composer") or {}).get("require", {}).keys())
+    all_scan = _scan_php_trees(source_dir, ("app", "config", "routes", "services"))
+    catalog_specs = (
+        ("payment", "stripe_cashier", ("laravel/cashier", "stripe/stripe-php"), r"\b(?:Stripe|Cashier|PaymentIntent|checkout\.sessions)\b"),
+        ("email", "mail_provider", ("symfony/mailgun-mailer", "symfony/postmark-mailer", "aws/aws-sdk-php"), r"\b(?:Mailgun|Postmark|SesClient|Resend)\b"),
+        ("sms", "twilio_vonage", ("twilio/sdk", "laravel/vonage-notification-channel"), r"\b(?:Twilio|VonageClient)\b"),
+        ("oauth", "socialite", ("laravel/socialite",), r"\bSocialite::"),
+        ("storage", "cloud_storage", ("league/flysystem-aws-s3-v3",), r"Storage::disk\s*\(\s*['\"](?:s3|gcs|r2)"),
+        ("search", "search_engine", ("laravel/scout", "meilisearch/meilisearch-php", "algolia/algoliasearch-client-php"), r"\b(?:MeiliSearch|Algolia|Scout)\b"),
+    )
+    integrations: list[dict[str, Any]] = []
+    for category, provider, pkg_hints, code_pat in catalog_specs:
+        matched_pkgs = sorted(req_pkgs & set(pkg_hints))
+        matched_files: list[str] = []
+        has_timeout_retry = False
+        has_idempotency = False
+        has_sandbox = False
+        for rel, text in all_scan:
+            if re.search(code_pat, text):
+                matched_files.append(rel)
+                if re.search(r"timeout|retry|backoff", text, re.IGNORECASE):
+                    has_timeout_retry = True
+                if re.search(r"idempoten|Idempotency-Key", text, re.IGNORECASE):
+                    has_idempotency = True
+                if re.search(r"sandbox|test_mode|STRIPE_TEST|sk_test_", text, re.IGNORECASE):
+                    has_sandbox = True
+        if matched_pkgs or matched_files:
+            integrations.append(
+                {
+                    "category": category,
+                    "provider": provider,
+                    "packages": matched_pkgs,
+                    "files": sorted(set(matched_files)),
+                    "timeout_retry_configured": has_timeout_retry,
+                    "idempotency_hint": has_idempotency,
+                    "sandbox_mode_hint": has_sandbox,
+                }
+            )
+    return integrations
+
+
 def audit_laravel_app(
     source_dir: Path,
     output_dir: Path | None = None,
@@ -1303,7 +1441,12 @@ def audit_laravel_app(
     package_recommendations = assess_packages(
         packages, source_dir=src, check_versions=check_versions
     )
-    routes, route_source = inspect_routes(src, run_artisan=run_artisan)
+    static_routes = inspect_routes_static(src)
+    runtime_info = inspect_runtime_artisan(src, run_artisan=run_artisan)
+    if run_artisan and isinstance(runtime_info.get("routes"), list):
+        routes, route_source = inspect_routes(src, run_artisan=True)
+    else:
+        routes, route_source = static_routes, "static"
     database = inspect_database(src)
     request_rules, policy_abilities, model_details = inspect_requests_and_policies(src)
     resource_details = inspect_api_resources(src)
@@ -1315,6 +1458,8 @@ def audit_laravel_app(
     deep_context = inspect_config_frontend_and_queries(src, packages, blade_views)
     tenancy_and_databases = inspect_tenancy_and_connections(src, packages, database)
     test_cases = inspect_test_cases(src)
+    runtime_reconciliation = reconcile_source_and_runtime(static_routes, runtime_info, test_cases)
+    external_integrations = inspect_external_integrations(src, packages, database.get("env_keys_present"))
 
     inventory = {
         "source_path": str(src),
@@ -1360,6 +1505,9 @@ def audit_laravel_app(
         "localization": deep_context["localization"],
         "raw_sql_and_db_objects": deep_context["raw_sql_and_db_objects"],
         "tenancy_and_databases": tenancy_and_databases,
+        "runtime_info": runtime_info,
+        "runtime_reconciliation": runtime_reconciliation,
+        "external_integrations": external_integrations,
         "tests": {
             "feature": _list_php_files(src, "tests/Feature"),
             "unit": _list_php_files(src, "tests/Unit"),

@@ -705,6 +705,72 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             self.assertIn(("get", "/api/orders"), uris)
             self.assertIn(("post", "/webhooks/stripe"), uris)
 
+    def test_m22_m23_runtime_reconciliation_and_external_integrations(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            php_app = Path(tmp) / "runtime-app"
+            _create_sample_laravel_php(php_app)
+            (php_app / "vendor").mkdir()
+            (php_app / "composer.json").write_text(
+                json.dumps(
+                    {
+                        "name": "acme/runtime-shop",
+                        "require": {
+                            "php": "^8.3",
+                            "laravel/framework": "^12.0",
+                            "laravel/cashier": "^15.0",
+                            "laravel/socialite": "^5.0",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (php_app / "composer.lock").write_text(json.dumps({"packages": []}), encoding="utf-8")
+            (php_app / "app" / "Services").mkdir(parents=True)
+            (php_app / "app" / "Services" / "BillingService.php").write_text(
+                "<?php\n// Stripe sandbox sk_test_123 timeout retry Idempotency-Key\n$x = new PaymentIntent();\n",
+                encoding="utf-8",
+            )
+
+            def fake_artisan(cmd, **_kw):
+                class R:
+                    def __init__(self, rc, out, err=""):
+                        self.returncode, self.stdout, self.stderr = rc, out, err
+                joined = " ".join(cmd)
+                if "route:list" in joined:
+                    return R(0, json.dumps([
+                        {"method": "GET|HEAD", "uri": "health", "name": "health", "action": "Closure", "middleware": []},
+                        {"method": "GET|HEAD", "uri": "dynamic/macro", "name": "macro", "action": "Macro", "middleware": ["web"]},
+                    ]))
+                if "about" in joined:
+                    return R(0, json.dumps({"environment": {"laravel_version": "12.0"}}))
+                if "schedule:list" in joined:
+                    return R(0, json.dumps([{"command": "inspire", "expression": "* * * * *"}]))
+                if "event:list" in joined:
+                    return R(0, json.dumps({"App\\Events\\Paid": ["App\\Listeners\\SendReceipt"]}))
+                if "show" in joined:
+                    return R(0, json.dumps({"locked": [{"name": "laravel/framework", "version": "12.1.0"}]}))
+                return R(1, "")
+
+            with patch("shutil.which", side_effect=lambda x: f"/usr/bin/{x}"):
+                with patch("subprocess.run", side_effect=fake_artisan):
+                    rep = audit_mod.audit_laravel_app(php_app, run_artisan=True)
+
+            inv = rep["inventory"]
+            self.assertTrue(inv["runtime_info"]["executed"])
+            self.assertEqual(inv["runtime_info"]["about"]["environment"]["laravel_version"], "12.0")
+            rec = inv["runtime_reconciliation"]
+            self.assertIn("GET /dynamic/macro", rec["registered_at_runtime"])
+            self.assertIn("GET /dynamic/macro", rec["not_resolved"])
+
+            exts = {e["category"]: e for e in inv["external_integrations"]}
+            self.assertIn("payment", exts)
+            self.assertTrue(exts["payment"]["timeout_retry_configured"])
+            self.assertTrue(exts["payment"]["idempotency_hint"])
+            self.assertTrue(exts["payment"]["sandbox_mode_hint"])
+            self.assertIn("oauth", exts)
+
 
 if __name__ == "__main__":
     unittest.main()
