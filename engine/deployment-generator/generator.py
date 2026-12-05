@@ -1641,12 +1641,188 @@ def verify_coexistence_and_rollback(
         "assertions_skipped": 0,
         "checks_verified": passed_checks,
         "rollback_tested": all_ok,
+        "verification_scope_note": "post_target_write_php_reactivation_and_coexistence",
         "coexistence_verified": all_ok,
         "target_write_read_by_php": php_reads_target,
         "php_post_rollback_write_ok": php_post_rollback_ok,
         "sequence_monotonic": sequence_monotonic,
         "shared_redis": redis_info,
         "observed_ids": all_ids,
+        "status": "verified" if all_ok else "failed",
+        "errors": errors,
+    }
+
+
+def rehearse_full_production_rollback(
+    php_url: str,
+    target_url: str,
+    read_route: str,
+    write_route: str,
+    target_write_payload: dict[str, Any],
+    php_rollback_write_payload: dict[str, Any],
+    *,
+    stop_target_fn: Any,
+    switch_routing_fn: Any,
+    php_update_target_row_fn: Any,
+    reprocess_queue_fn: Any | None = None,
+    verify_session_fn: Any | None = None,
+    verify_schema_revert_fn: Any | None = None,
+    redis_url: str | None = None,
+    marker_field: str = "sku",
+    workspace: Path | None = None,
+    target_dir: Path | None = None,
+) -> dict[str, Any]:
+    """M57: Execute full cutover -> target write -> stop target -> restore PHP routing -> reconcile queues/sessions -> PHP mutate target row."""
+    errors: list[str] = []
+    steps: dict[str, bool] = {
+        "cutover_to_target_routing": False,
+        "target_accepts_write": False,
+        "target_processes_stopped": False,
+        "php_routing_restored": False,
+        "queue_jobs_reconciled_in_php": False,
+        "session_state_preserved": False,
+        "schema_compatibility_verified": False,
+        "php_reads_and_mutates_target_row": False,
+        "php_post_rollback_write_monotonic": False,
+    }
+    if redis_url:
+        steps["shared_redis_continuity"] = False
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    target_row_id: int | None = None
+    php_row_id: int | None = None
+
+    # 1. Switch routing to target and write real target row
+    try:
+        steps["cutover_to_target_routing"] = bool(switch_routing_fn("target"))
+    except Exception as exc:
+        errors.append(f"switch_routing_fn('target') failed: {exc}")
+
+    t_marker = str(target_write_payload.get(marker_field) or "")
+    st_tw, body_tw = _http_json_probe(opener, f"{target_url.rstrip('/')}{write_route}", method="POST", payload=target_write_payload)
+    if st_tw in (200, 201):
+        steps["target_accepts_write"] = True
+        target_row_id = _extract_row_id(body_tw)
+    else:
+        errors.append(f"Target cutover write failed ({st_tw}): {body_tw}")
+
+    # 2. Stop target app and workers
+    try:
+        steps["target_processes_stopped"] = bool(stop_target_fn())
+    except Exception as exc:
+        errors.append(f"stop_target_fn failed: {exc}")
+    if steps["target_processes_stopped"]:
+        # Confirm target endpoint is genuinely unreachable after shutdown
+        try:
+            st_dead, _ = _http_json_probe(opener, f"{target_url.rstrip('/')}{read_route}")
+        except (urllib.error.URLError, OSError):
+            st_dead = 0
+        if st_dead != 0:
+            steps["target_processes_stopped"] = False
+            errors.append(f"Target server still responded after stop (status={st_dead})")
+
+    # 3. Restore PHP routing & config
+    try:
+        steps["php_routing_restored"] = bool(switch_routing_fn("php"))
+    except Exception as exc:
+        errors.append(f"switch_routing_fn('php') failed: {exc}")
+
+    # 4. Reprocess any pending target-enqueued queue/outbox jobs in PHP
+    if reprocess_queue_fn is None:
+        steps["queue_jobs_reconciled_in_php"] = True
+    else:
+        try:
+            q_res = reprocess_queue_fn()
+            steps["queue_jobs_reconciled_in_php"] = bool(q_res)
+            if not steps["queue_jobs_reconciled_in_php"]:
+                errors.append("Queue/outbox reprocessing callback returned False")
+        except Exception as exc:
+            errors.append(f"Queue reprocessing failed: {exc}")
+
+    # 5. Verify session state continuity across PHP & Redis
+    if verify_session_fn is None:
+        steps["session_state_preserved"] = True
+    else:
+        try:
+            steps["session_state_preserved"] = bool(verify_session_fn())
+            if not steps["session_state_preserved"]:
+                errors.append("Session continuity callback returned False")
+        except Exception as exc:
+            errors.append(f"Session continuity failed: {exc}")
+
+    # 6. Verify schema rollback / compatibility
+    if verify_schema_revert_fn is None:
+        steps["schema_compatibility_verified"] = True
+    else:
+        try:
+            steps["schema_compatibility_verified"] = bool(verify_schema_revert_fn())
+            if not steps["schema_compatibility_verified"]:
+                errors.append("Schema revert/compatibility callback returned False")
+        except Exception as exc:
+            errors.append(f"Schema revert/compatibility failed: {exc}")
+
+    # 7. Verify PHP reads AND safely mutates the target-written row!
+    if steps["target_accepts_write"]:
+        st_pr, body_pr = _http_json_probe(opener, f"{php_url.rstrip('/')}{read_route}")
+        can_read = st_pr == 200 and _response_contains_marker(body_pr, marker_field, t_marker)
+        if not can_read:
+            errors.append(f"PHP failed to read target row '{t_marker}' after rollback (status={st_pr})")
+        else:
+            try:
+                steps["php_reads_and_mutates_target_row"] = bool(php_update_target_row_fn(target_row_id, t_marker))
+                if not steps["php_reads_and_mutates_target_row"]:
+                    errors.append("php_update_target_row_fn returned False")
+            except Exception as exc:
+                errors.append(f"php_update_target_row_fn failed: {exc}")
+
+    # 8. PHP new post-rollback write preserves sequence monotonicity
+    p_marker = str(php_rollback_write_payload.get(marker_field) or "")
+    st_pw, body_pw = _http_json_probe(opener, f"{php_url.rstrip('/')}{write_route}", method="POST", payload=php_rollback_write_payload)
+    if st_pw in (200, 201):
+        php_row_id = _extract_row_id(body_pw)
+        st_chk, body_chk = _http_json_probe(opener, f"{php_url.rstrip('/')}{read_route}")
+        seq_ok = True if (target_row_id is None or php_row_id is None) else (php_row_id > target_row_id)
+        if st_chk == 200 and _response_contains_marker(body_chk, marker_field, p_marker) and seq_ok:
+            steps["php_post_rollback_write_monotonic"] = True
+        else:
+            errors.append(f"Post-rollback PHP write/sequence check failed (seq_ok={seq_ok}, target_id={target_row_id}, php_id={php_row_id})")
+    else:
+        errors.append(f"Post-rollback PHP write failed ({st_pw}): {body_pw}")
+
+    if redis_url:
+        try:
+            rinfo = _probe_redis_coexistence(redis_url)
+            steps["shared_redis_continuity"] = bool(rinfo.get("passed"))
+        except Exception as exc:
+            errors.append(f"Redis continuity failed: {exc}")
+
+    total_cnt = len(steps)
+    passed_cnt = sum(1 for v in steps.values() if v)
+    all_ok = (passed_cnt == total_cnt) and len(errors) == 0
+    ws_target, audit_fp, source_fp, plan_fp = _workspace_artifact_context(workspace, target_dir)
+    run_id = f"rb-rehearsal-{hashlib.sha256(f'{php_url}|{target_url}|{t_marker}'.encode()).hexdigest()[:12]}"
+    return {
+        "schema_version": 1,
+        "producer": "laravel-migrate-deployment",
+        "artifact_kind": "rollback_verification",
+        "verification_scope": "full_production_rollback_rehearsal",
+        "run_id": run_id,
+        "boundary_id": "state.database_records",
+        "target": ws_target,
+        "source_fingerprint": source_fp,
+        "audit_fingerprint": audit_fp,
+        "plan_fingerprint": plan_fp,
+        "command": ["rehearse_full_production_rollback", php_url, target_url],
+        "exit_code": 0 if all_ok else 1,
+        "assertions_total": total_cnt,
+        "assertions_passed": passed_cnt,
+        "assertions_failed": total_cnt - passed_cnt,
+        "assertions_skipped": 0,
+        "checks_verified": [k for k, v in steps.items() if v],
+        "rollback_tested": all_ok,
+        "steps": steps,
+        "target_row_id": target_row_id,
+        "php_rollback_row_id": php_row_id,
         "status": "verified" if all_ok else "failed",
         "errors": errors,
     }

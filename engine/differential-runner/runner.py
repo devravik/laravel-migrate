@@ -852,9 +852,9 @@ def verify_sanctum_token_hash(plain_token: str, stored_sha256: str) -> bool:
     return hmac.compare_digest(digest, stored_sha256.strip().lower())
 
 
-def parse_php_serialized_value(raw_value: str) -> tuple[Any, bool]:
-    """Safely decode PHP serialize() primitives and arrays without instantiation; flag PHP objects."""
-    buf = raw_value.encode("utf-8")
+def parse_php_serialized_value(raw_value: str | bytes) -> tuple[Any, bool]:
+    """Safely decode PHP serialize() payloads strictly (full input consumed, binary preserved & flagged)."""
+    buf = raw_value.encode("utf-8") if isinstance(raw_value, str) else bytes(raw_value)
 
     def _parse(pos: int) -> tuple[Any, int, bool]:
         if pos >= len(buf):
@@ -875,8 +875,14 @@ def parse_php_serialized_value(raw_value: str) -> tuple[Any, bool]:
             colon2 = buf.index(b":", pos + 2)
             slen = int(buf[pos + 2 : colon2].decode("ascii"))
             start = colon2 + 2  # skip :"
-            text = buf[start : start + slen].decode("utf-8", errors="replace")
-            return text, start + slen + 2, True  # skip ";
+            if slen < 0 or start + slen + 2 > len(buf) or buf[start + slen : start + slen + 2] != b'";':
+                raise ValueError(f"truncated or malformed PHP serialized string at byte {pos}")
+            slice_bytes = buf[start : start + slen]
+            try:
+                text = slice_bytes.decode("utf-8", errors="strict")
+                return text, start + slen + 2, True
+            except UnicodeDecodeError:
+                return {"__php_binary__": base64.b64encode(slice_bytes).decode("ascii"), "byte_len": slen}, start + slen + 2, False
         if tag == "a" and buf[pos : pos + 2] == b"a:":
             colon2 = buf.index(b":", pos + 2)
             count = int(buf[pos + 2 : colon2].decode("ascii"))
@@ -897,7 +903,7 @@ def parse_php_serialized_value(raw_value: str) -> tuple[Any, bool]:
             c1 = buf.index(b":", pos + 2)
             clen = int(buf[pos + 2 : c1].decode("ascii"))
             c_start = c1 + 2
-            cname = buf[c_start : c_start + clen].decode("utf-8", errors="replace")
+            cname = buf[c_start : c_start + clen].decode("utf-8", errors="strict")
             pcount_start = c_start + clen + 2  # skip ":
             c2 = buf.index(b":", pcount_start)
             prop_count = int(buf[pcount_start:c2].decode("ascii"))
@@ -910,14 +916,45 @@ def parse_php_serialized_value(raw_value: str) -> tuple[Any, bool]:
             return {"__php_object__": cname}, cur + 1, False
         raise ValueError(f"unsupported PHP serialize tag at byte {pos}: {buf[pos:pos+16]!r}")
 
-    parsed, _, bridgeable = _parse(0)
+    parsed, end_pos, bridgeable = _parse(0)
+    if end_pos != len(buf):
+        raise ValueError(f"trailing unconsumed bytes in PHP serialized payload at offset {end_pos} of {len(buf)}")
     return parsed, bridgeable
 
 
+def encode_php_serialized_value(val: Any) -> bytes:
+    """M56: Encode Python primitives/lists/dicts into PHP serialize() byte format."""
+    if val is None:
+        return b"N;"
+    if isinstance(val, bool):
+        return b"b:1;" if val else b"b:0;"
+    if isinstance(val, int):
+        return f"i:{val};".encode("ascii")
+    if isinstance(val, float):
+        return f"d:{val};".encode("ascii")
+    if isinstance(val, bytes):
+        return f's:{len(val)}:"'.encode("ascii") + val + b'";'
+    if isinstance(val, str):
+        b = val.encode("utf-8")
+        return f's:{len(b)}:"'.encode("ascii") + b + b'";'
+    if isinstance(val, list):
+        inner = b"".join(encode_php_serialized_value(i) + encode_php_serialized_value(v) for i, v in enumerate(val))
+        return f"a:{len(val)}:{{".encode("ascii") + inner + b"}"
+    if isinstance(val, dict):
+        inner = b"".join(encode_php_serialized_value(str(k)) + encode_php_serialized_value(v) for k, v in val.items())
+        return f"a:{len(val)}:{{".encode("ascii") + inner + b"}"
+    raise TypeError(f"Unsupported value for PHP serialize(): {type(val).__name__}")
+
+
+def build_laravel_session_payload(data: dict[str, Any]) -> str:
+    """M56: Build base64 PHP serialize() payload compatible with Laravel database session driver."""
+    return base64.b64encode(encode_php_serialized_value(data)).decode("ascii")
+
+
 def inspect_laravel_session_row(payload_b64: str) -> dict[str, Any]:
-    """Decode Laravel `sessions.payload` (base64 PHP serialize()) for cross-runtime DB session handoff."""
-    raw_txt = base64.b64decode(payload_b64).decode("utf-8", errors="replace")
-    data, bridgeable = parse_php_serialized_value(raw_txt)
+    """Decode Laravel `sessions.payload` (base64 PHP serialize()) strictly preserving raw bytes."""
+    raw_bytes = base64.b64decode(payload_b64, validate=True)
+    data, bridgeable = parse_php_serialized_value(raw_bytes)
     if not isinstance(data, dict):
         return {"bridgeable": False, "reason": "decoded session payload is not an associative array", "data": data}
     login_user_id: Any = None
@@ -935,21 +972,36 @@ def inspect_laravel_session_row(payload_b64: str) -> dict[str, Any]:
 
 
 def inspect_laravel_queue_job_payload(job_payload_json: str | dict[str, Any]) -> dict[str, Any]:
-    """Classify a Laravel `jobs.payload` entry for PHP worker drain vs Go/Rust queue bridging."""
+    """Classify a Laravel `jobs.payload` entry fail-closed when command metadata is missing or non-string/non-dict."""
     obj = json.loads(job_payload_json) if isinstance(job_payload_json, str) else dict(job_payload_json)
     data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
     cmd_raw = data.get("command")
-    cmd_info = (
-        inspect_php_serialized_payload(str(cmd_raw))
-        if isinstance(cmd_raw, str)
-        else {"format": "json", "kind": "json_command", "json_convertible": True, "requires_drain_or_php_bridge": False}
-    )
+    if isinstance(cmd_raw, str) and cmd_raw.strip():
+        cmd_info = inspect_php_serialized_payload(cmd_raw)
+        status = "verified" if cmd_info.get("json_convertible") else "requires_php_worker_drain"
+    elif isinstance(cmd_raw, dict) and cmd_raw:
+        cmd_info = {
+            "format": "json",
+            "kind": "json_command",
+            "json_convertible": True,
+            "requires_drain_or_php_bridge": False,
+        }
+        status = "verified"
+    else:
+        cmd_info = {
+            "format": "unknown",
+            "kind": "missing_or_unverified_command",
+            "json_convertible": False,
+            "requires_drain_or_php_bridge": True,
+        }
+        status = "unverified"
     return {
         "uuid": obj.get("uuid"),
         "display_name": obj.get("displayName"),
         "job_handler": obj.get("job"),
         "command_name": data.get("commandName"),
         "command_analysis": cmd_info,
+        "status": status,
         "requires_php_worker_drain": bool(cmd_info.get("requires_drain_or_php_bridge")),
     }
 

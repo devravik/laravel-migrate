@@ -740,40 +740,88 @@ class TestM4ToM6Pipeline(unittest.TestCase):
                     evidence_artifact=mig / "verification" / "database-parity.json",
                     rollback_artifact=mig / "verification" / "cutover-rehearsal.json",
                 )
-            # Trusted execute_state_probe MUST reject arbitrary print/true commands that run zero real test assertions!
+            # M52: Trusted execute_state_probe MUST reject arbitrary print/fabricated stdout/JSON commands!
             import sys
-            fake_cmd_probe = state_mod.execute_state_probe(
-                ws,
-                "state.sessions_and_auth",
+            for fake_cmd in (
                 [sys.executable, "-c", "print('session ok')"],
-                checks_verified=["login_roundtrip", "session_restoration", "logout_or_revocation"],
-            )
-            self.assertEqual(fake_cmd_probe["payload"]["status"], "unverified")
-            self.assertEqual(fake_cmd_probe["payload"]["assertions_total"], 0)
-            with self.assertRaises(ValueError):
-                state_mod.record_state_verification(
-                    ws,
-                    "state.sessions_and_auth",
-                    "bridge",
-                    implementation_status="implemented",
-                    verification_status="verified",
-                    approved=True,
-                    evidence_artifact=Path(fake_cmd_probe["artifact"]),
-                    approved_by="security-lead",
-                )
+                [
+                    sys.executable,
+                    "-c",
+                    'import json; print("LARAVEL_MIGRATE_PROBE_RESULT=" + json.dumps({"test_framework":"unittest","assertions_total":3,"assertions_passed":3,"assertions_failed":0,"checks_verified":["login_roundtrip","session_restoration","logout_or_revocation"]}))',
+                ],
+                [sys.executable, "-c", "print('Ran 3 tests in 0.01s\\n\\nOK')"],
+            ):
+                fake_cmd_probe = state_mod.execute_state_probe(ws, "state.sessions_and_auth", fake_cmd)
+                self.assertEqual(fake_cmd_probe["payload"]["status"], "unverified", fake_cmd_probe)
+                self.assertEqual(fake_cmd_probe["payload"]["assertions_total"], 0)
+                with self.assertRaises(ValueError):
+                    state_mod.record_state_verification(
+                        ws,
+                        "state.sessions_and_auth",
+                        "bridge",
+                        implementation_status="implemented",
+                        verification_status="verified",
+                        approved=True,
+                        evidence_artifact=Path(fake_cmd_probe["artifact"]),
+                        approved_by="security-lead",
+                    )
+
             # Destructive commands are blocked in execute_state_probe without explicit approval
             with self.assertRaises(ValueError):
                 state_mod.execute_state_probe(ws, "state.database_records", ["php", "artisan", "migrate:fresh"])
 
+            # Skipped tests inside a real unittest file MUST NOT count as passing!
+            skip_probe_py = ws / "session_skip_probe.py"
+            skip_probe_py.write_text(
+                "import unittest\n"
+                "class SessionSkipTest(unittest.TestCase):\n"
+                "    def test_login_roundtrip(self): self.assertTrue(True)\n"
+                "    @unittest.skip('skipped on purpose')\n"
+                "    def test_session_restoration(self): pass\n"
+                "    def test_logout_or_revocation(self): self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            state_mod.register_probe_test_manifest(
+                ws,
+                {
+                    "state.sessions_and_auth": {
+                        "SessionPartialTest.test_login_roundtrip": ["login_roundtrip"],
+                        "SessionSkipTest.test_login_roundtrip": ["login_roundtrip"],
+                        "SessionSkipTest.test_session_restoration": ["session_restoration"],
+                        "SessionSkipTest.test_logout_or_revocation": ["logout_or_revocation"],
+                        "SessionRealTest.test_login_roundtrip": ["login_roundtrip"],
+                        "SessionRealTest.test_session_restoration": ["session_restoration"],
+                        "SessionRealTest.test_logout_or_revocation": ["logout_or_revocation"],
+                    },
+                    "state.queues_and_events": {
+                        "QueueRealTest.test_php_payload_handling": ["php_payload_handling"],
+                        "QueueRealTest.test_retry_or_drain_safety": ["retry_or_drain_safety"],
+                    },
+                },
+            )
+            skip_probe = state_mod.execute_state_probe(
+                ws,
+                "state.sessions_and_auth",
+                [sys.executable, str(skip_probe_py)],
+                test_suite="session-skipped",
+            )
+            self.assertEqual(skip_probe["payload"]["status"], "failed", skip_probe)
+            self.assertEqual(skip_probe["payload"]["assertions_skipped"], 1)
+            with self.assertRaises(ValueError):
+                state_mod._validate_evidence_artifact(ws, Path(skip_probe["artifact"]), expected_boundary_id="state.sessions_and_auth")
+
             # Subset check: declaring only 1 of 3 required session checks must fail!
+            partial_probe_py = ws / "session_partial_probe.py"
+            partial_probe_py.write_text(
+                "import unittest\n"
+                "class SessionPartialTest(unittest.TestCase):\n"
+                "    def test_login_roundtrip(self): self.assertEqual(1 + 1, 2)\n",
+                encoding="utf-8",
+            )
             partial_probe = state_mod.execute_state_probe(
                 ws,
                 "state.sessions_and_auth",
-                [
-                    sys.executable,
-                    "-c",
-                    'import json; print("LARAVEL_MIGRATE_PROBE_RESULT=" + json.dumps({"test_framework":"unittest","assertions_total":2,"assertions_passed":2,"assertions_failed":0,"checks_verified":["login_roundtrip"]}))',
-                ],
+                [sys.executable, str(partial_probe_py)],
                 test_suite="session-partial",
             )
             with self.assertRaises(ValueError):
@@ -785,25 +833,26 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             with self.assertRaises(ValueError):
                 state_mod._validate_evidence_artifact(ws, shortcut_db, expected_boundary_id="state.database_records")
 
-            # Real unittest/structured runner probe passes with full required checks
+            # Real unittest execution mapped via trusted manifest passes with full required checks
+            real_sess_py = ws / "session_real_probe.py"
+            real_sess_py.write_text(
+                "import unittest\n"
+                "class SessionRealTest(unittest.TestCase):\n"
+                "    def test_login_roundtrip(self): self.assertEqual('ok', 'ok')\n"
+                "    def test_session_restoration(self): self.assertTrue(bool({'user_id': 1}))\n"
+                "    def test_logout_or_revocation(self): self.assertNotIn('user_id', {})\n",
+                encoding="utf-8",
+            )
             ev_probe = state_mod.execute_state_probe(
                 ws,
                 "state.sessions_and_auth",
-                [
-                    sys.executable,
-                    "-c",
-                    'import json; print("LARAVEL_MIGRATE_PROBE_RESULT=" + json.dumps({"test_framework":"unittest","assertions_total":3,"assertions_passed":3,"assertions_failed":0,"checks_verified":["login_roundtrip","session_restoration","logout_or_revocation"],"test_cases":["test_login","test_restore","test_logout"]}))',
-                ],
+                [sys.executable, str(real_sess_py)],
                 test_suite="session-interop",
             )
             rb_probe = state_mod.execute_state_probe(
                 ws,
                 "state.sessions_and_auth",
-                [
-                    sys.executable,
-                    "-c",
-                    'import json; print("LARAVEL_MIGRATE_PROBE_RESULT=" + json.dumps({"test_framework":"unittest","assertions_total":1,"assertions_passed":1,"assertions_failed":0,"checks_verified":["session_restoration"]}))',
-                ],
+                [sys.executable, str(real_sess_py)],
                 test_suite="session-rollback",
                 is_rollback=True,
             )
@@ -829,14 +878,18 @@ class TestM4ToM6Pipeline(unittest.TestCase):
                 approved_by="security-lead",
             )
             # M37.4: irreversible strategy `drain` without rollback artifact AND without recovery_limitation_acknowledged must fail
+            real_q_py = ws / "queue_real_probe.py"
+            real_q_py.write_text(
+                "import unittest\n"
+                "class QueueRealTest(unittest.TestCase):\n"
+                "    def test_php_payload_handling(self): self.assertEqual(2, 2)\n"
+                "    def test_retry_or_drain_safety(self): self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
             q_probe = state_mod.execute_state_probe(
                 ws,
                 "state.queues_and_events",
-                [
-                    sys.executable,
-                    "-c",
-                    'import json; print("LARAVEL_MIGRATE_PROBE_RESULT=" + json.dumps({"test_framework":"unittest","assertions_total":2,"assertions_passed":2,"assertions_failed":0,"checks_verified":["php_payload_handling","retry_or_drain_safety"]}))',
-                ],
+                [sys.executable, str(real_q_py)],
             )
             with self.assertRaises(ValueError):
                 state_mod.record_state_verification(

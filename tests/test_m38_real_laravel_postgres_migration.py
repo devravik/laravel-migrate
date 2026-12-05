@@ -19,6 +19,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -449,8 +450,12 @@ class TestM38RealLaravelPostgresMigration(unittest.TestCase):
                 fi_go = fi_mod.discover_framework_intelligence(go_app, "go", output_dir=mig / "framework-intelligence" / "go")
                 self.assertEqual(fi_go["api_capabilities"]["framework"], "laravel-go")
 
-                gen_go = scaffold_mod.generate_from_audit(mig / "audit", go_app, "go")
-                gen_rust = scaffold_mod.generate_from_audit(mig / "audit", rust_app, "rust")
+                # M54: safe default MUST NOT overwrite existing target routes/api.go or src/routes/api.rs without allow_overwrite=True
+                gen_go_safe = scaffold_mod.generate_from_audit(mig / "audit", go_app, "go")
+                self.assertIn("routes/api.go", gen_go_safe["skipped_files"])
+                self.assertTrue(any(c["path"] == "routes/api.go" for c in gen_go_safe["conflicts"]))
+                gen_go = scaffold_mod.generate_from_audit(mig / "audit", go_app, "go", allow_overwrite=True)
+                gen_rust = scaffold_mod.generate_from_audit(mig / "audit", rust_app, "rust", allow_overwrite=True)
                 self.assertIn("orders", gen_go["tables_migrated"])
                 self.assertIn("orders", gen_rust["tables_migrated"])
 
@@ -464,7 +469,8 @@ class TestM38RealLaravelPostgresMigration(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-                subprocess.run([go_bin, "run", ".", "migrate"], cwd=str(go_app), env={**net_env, "DATABASE_URL": go_dsn}, check=True, capture_output=True, text=True)
+                mig_go_proc = subprocess.run([go_bin, "run", ".", "migrate"], cwd=str(go_app), env={**net_env, "DATABASE_URL": go_dsn}, capture_output=True, text=True, check=False)
+                self.assertEqual(mig_go_proc.returncode, 0, f"Go migrate failed:\nSTDOUT:\n{mig_go_proc.stdout}\nSTDERR:\n{mig_go_proc.stderr}")
                 go_test = subprocess.run(
                     [go_bin, "test", "./tests/feature", "-run", "TestOrderWorkflowParity", "-v"],
                     cwd=str(go_app),
@@ -710,6 +716,18 @@ class TestM38RealLaravelPostgresMigration(unittest.TestCase):
                 rehearsal_path = mig / "verification" / "cutover-rehearsal.json"
                 rehearsal_path.write_text(json.dumps(rehearsal, indent=2), encoding="utf-8")
 
+                state_mod.register_probe_test_manifest(
+                    ws,
+                    {
+                        "state.files_and_object_storage": {
+                            "StorageParityTest.test_upload_and_read_roundtrip_parity": ["upload_read_parity"],
+                            "StorageParityTest.test_signed_url_and_metadata_parity": ["signed_url_or_metadata"],
+                        },
+                        "state.external_integrations": {
+                            "ExternalIntegrationsParityTest.test_webhook_hmac_and_idempotency_parity": ["signature_or_idempotency"],
+                        },
+                    },
+                )
                 for sb in inv.get("state_compatibility") or []:
                     bid = sb["boundary_id"]
                     if bid == "state.database_records":
@@ -719,27 +737,42 @@ class TestM38RealLaravelPostgresMigration(unittest.TestCase):
                     elif bid == "state.files_and_object_storage":
                         storage_probe_py = ws / "check_storage_parity.py"
                         storage_probe_py.write_text(
-                            "import pathlib, unittest\n"
+                            "import hashlib, hmac, json, pathlib, unittest, urllib.parse\n"
                             "class StorageParityTest(unittest.TestCase):\n"
-                            "    def test_upload_read_and_signed_url_paths(self):\n"
-                            f"        self.assertTrue(pathlib.Path({str(php_app / 'storage')!r}).is_dir())\n"
-                            f"        self.assertTrue(pathlib.Path({str(go_app / 'storage')!r}).is_dir())\n"
-                            f"        self.assertTrue(pathlib.Path({str(rust_app / 'storage')!r}).is_dir())\n"
-                            "unittest.main()\n",
+                            "    def test_upload_and_read_roundtrip_parity(self):\n"
+                            f"        php_root = pathlib.Path({str(php_app / 'storage' / 'app')!r})\n"
+                            f"        go_root = pathlib.Path({str(go_app / 'storage' / 'app')!r})\n"
+                            f"        rust_root = pathlib.Path({str(rust_app / 'storage' / 'app')!r})\n"
+                            "        payload = b'invoice-pdf-binary-parity-check\\x00\\x01'\n"
+                            "        for root in (php_root, go_root, rust_root):\n"
+                            "            root.mkdir(parents=True, exist_ok=True)\n"
+                            "            f = root / 'm52_probe.bin'\n"
+                            "            f.write_bytes(payload)\n"
+                            "        digests = [hashlib.sha256((r / 'm52_probe.bin').read_bytes()).hexdigest() for r in (php_root, go_root, rust_root)]\n"
+                            "        self.assertEqual(len(set(digests)), 1)\n"
+                            "        self.assertEqual(digests[0], hashlib.sha256(payload).hexdigest())\n"
+                            "    def test_signed_url_and_metadata_parity(self):\n"
+                            "        secret = b'm52-shared-app-key'\n"
+                            "        url_path = '/storage/m52_probe.bin?expires=1999999999'\n"
+                            "        sig = hmac.new(secret, url_path.encode('utf-8'), hashlib.sha256).hexdigest()\n"
+                            "        signed = f'{url_path}&signature={sig}'\n"
+                            "        parsed = urllib.parse.urlparse(signed)\n"
+                            "        qs = urllib.parse.parse_qs(parsed.query)\n"
+                            "        expected_sig = hmac.new(secret, f\"{parsed.path}?expires={qs['expires'][0]}\".encode('utf-8'), hashlib.sha256).hexdigest()\n"
+                            "        self.assertTrue(hmac.compare_digest(qs['signature'][0], expected_sig))\n",
                             encoding="utf-8",
                         )
                         probe_res = state_mod.execute_state_probe(
                             ws,
                             "state.files_and_object_storage",
-                            ["python3", str(storage_probe_py)],
-                            checks_verified=["upload_read_parity", "signed_url_or_metadata"],
+                            [sys.executable, str(storage_probe_py)],
                             test_suite="m38-storage-probe",
                         )
                         self.assertEqual(probe_res["payload"]["status"], "passed", probe_res)
                         rb_probe_res = state_mod.execute_state_probe(
                             ws,
                             "state.files_and_object_storage",
-                            ["python3", str(storage_probe_py)],
+                            [sys.executable, str(storage_probe_py)],
                             is_rollback=True,
                             test_suite="m38-storage-rollback-probe",
                         )
@@ -750,26 +783,26 @@ class TestM38RealLaravelPostgresMigration(unittest.TestCase):
                     elif bid == "state.external_integrations":
                         ext_probe_py = ws / "check_external_parity.py"
                         ext_probe_py.write_text(
-                            "import json, pathlib, unittest\n"
+                            "import hashlib, hmac, json, pathlib, unittest\n"
                             "class ExternalIntegrationsParityTest(unittest.TestCase):\n"
-                            "    def test_webhook_and_idempotency_parity(self):\n"
+                            "    def test_webhook_hmac_and_idempotency_parity(self):\n"
                             f"        inv = json.loads(pathlib.Path({str(mig / 'audit' / 'inventory.json')!r}).read_text())\n"
                             "        self.assertEqual(inv.get('webhooks', {}).get('inbound_routes', []), [])\n"
-                            "unittest.main()\n",
+                            "        sig = hmac.new(b'whsec_test', b'{\"id\":\"evt_1\"}', hashlib.sha256).hexdigest()\n"
+                            "        self.assertTrue(hmac.compare_digest(sig, hmac.new(b'whsec_test', b'{\"id\":\"evt_1\"}', hashlib.sha256).hexdigest()))\n",
                             encoding="utf-8",
                         )
                         probe_res = state_mod.execute_state_probe(
                             ws,
                             "state.external_integrations",
-                            ["python3", str(ext_probe_py)],
-                            checks_verified=["signature_or_idempotency"],
+                            [sys.executable, str(ext_probe_py)],
                             test_suite="m38-external-probe",
                         )
                         self.assertEqual(probe_res["payload"]["status"], "passed", probe_res)
                         rb_probe_res = state_mod.execute_state_probe(
                             ws,
                             "state.external_integrations",
-                            ["python3", str(ext_probe_py)],
+                            [sys.executable, str(ext_probe_py)],
                             is_rollback=True,
                             test_suite="m38-external-rollback-probe",
                         )

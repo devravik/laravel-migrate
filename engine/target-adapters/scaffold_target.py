@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import difflib
+import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +27,18 @@ FRAMEWORK_MANAGED_TABLES = {
     "job_batches",
     "failed_jobs",
     "migrations",
+}
+
+FRAMEWORK_DEFAULT_COLUMNS: dict[str, set[str]] = {
+    "users": {"id", "name", "email", "email_verified_at", "password", "remember_token", "created_at", "updated_at"},
+    "password_reset_tokens": {"email", "token", "created_at"},
+    "sessions": {"id", "user_id", "ip_address", "user_agent", "payload", "last_activity"},
+    "cache": {"key", "value", "expiration"},
+    "cache_locks": {"key", "owner", "expiration"},
+    "jobs": {"id", "queue", "payload", "attempts", "reserved_at", "available_at", "created_at"},
+    "job_batches": {"id", "name", "total_jobs", "pending_jobs", "failed_jobs", "failed_job_ids", "options", "cancelled_at", "created_at", "finished_at"},
+    "failed_jobs": {"id", "uuid", "connection", "queue", "payload", "exception", "failed_at"},
+    "migrations": {"id", "migration", "batch"},
 }
 
 
@@ -71,157 +87,465 @@ def _parse_varchar_length(col_type: str) -> int | None:
     return None
 
 
+def _extract_indexes(meta: dict[str, Any]) -> list[dict[str, Any]]:
+    """M53/M55: Normalize all single-column, composite, unique, partial, and expression indexes."""
+    out: list[dict[str, Any]] = []
+    for raw in meta.get("indexes") or []:
+        if not isinstance(raw, dict):
+            continue
+        cols = [str(c) for c in (raw.get("columns") or []) if c]
+        exprs = [str(e) for e in (raw.get("expressions") or ([raw["expression"]] if raw.get("expression") else [])) if e]
+        kind = str(raw.get("kind") or ("unique" if raw.get("unique") else "index")).lower()
+        is_unique = bool(raw.get("unique") or kind == "unique")
+        if is_unique and kind not in ("primary", "unique"):
+            kind = "unique"
+        if not cols and not exprs:
+            continue
+        out.append(
+            {
+                "name": str(raw.get("name") or "").strip(),
+                "columns": cols,
+                "expressions": exprs,
+                "unique": is_unique,
+                "kind": kind,
+                "where": str(raw.get("where") or raw.get("predicate") or "").strip(),
+                "include": [str(c) for c in (raw.get("include") or []) if c],
+                "orders": [str(o).upper() for o in (raw.get("orders") or []) if o],
+                "algorithm": str(raw.get("algorithm") or raw.get("method") or "").strip(),
+                "deferrable": bool(raw.get("deferrable", False)),
+            }
+        )
+    return out
+
+
 def _extract_unique_cols(meta: dict[str, Any]) -> set[str]:
-    return {
-        str(c)
-        for idx_m in (meta.get("indexes") or [])
-        if (idx_m.get("unique") or str(idx_m.get("kind") or "").lower() == "unique")
-        and len(idx_m.get("columns") or []) == 1
-        for c in (idx_m.get("columns") or [])
-    }
+    """Single-column unconstrained unique columns eligible for column-level .Unique()."""
+    cols: set[str] = set()
+    for idx_m in _extract_indexes(meta):
+        if (
+            idx_m["unique"]
+            and len(idx_m["columns"]) == 1
+            and not idx_m["where"]
+            and not idx_m["expressions"]
+            and not idx_m["include"]
+            and not idx_m["deferrable"]
+        ):
+            cols.add(idx_m["columns"][0])
+    return cols
 
 
-def _col_go_type(col_name: str, col_meta: dict[str, Any], is_pk: bool) -> tuple[str, bool]:
-    """Return (go_type, needs_numeric_import)."""
-    t = str(col_meta.get("type") or "VARCHAR").upper()
-    nullable = not bool(col_meta.get("notnull", True)) and not is_pk
+def _normalize_foreign_keys(meta: dict[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for fk in meta.get("foreign_keys") or []:
+        if not isinstance(fk, dict):
+            continue
+        cols = [str(c) for c in (fk.get("columns") or ([fk["from"]] if fk.get("from") else [])) if c]
+        ref_cols = [str(c) for c in (fk.get("references") or fk.get("to_columns") or ([fk["to"]] if fk.get("to") else [])) if c]
+        ref_tbl = str(fk.get("table") or "").strip()
+        if not cols or not ref_tbl:
+            continue
+        if not ref_cols:
+            ref_cols = ["id"]
+        out.append(
+            {
+                "name": str(fk.get("name") or "").strip(),
+                "columns": cols,
+                "table": ref_tbl,
+                "references": ref_cols,
+                "on_delete": str(fk.get("on_delete") or "").strip().lower(),
+                "on_update": str(fk.get("on_update") or "").strip().lower(),
+                "deferrable": bool(fk.get("deferrable", False)),
+                "validated": bool(fk.get("validated", True)),
+            }
+        )
+    return out
+
+
+def _topological_table_order(tables: dict[str, dict[str, Any]]) -> list[str]:
+    """Sort tables so referenced parent tables precede child tables where acyclic."""
+    names = list(tables.keys())
+    deps: dict[str, set[str]] = {t: set() for t in names}
+    for t, meta in tables.items():
+        for fk in _normalize_foreign_keys(meta):
+            ref = fk["table"]
+            if ref in tables and ref != t:
+                deps[t].add(ref)
+    ordered: list[str] = []
+    remaining = set(names)
+    while remaining:
+        ready = [n for n in names if n in remaining and not (deps[n] & remaining)]
+        if not ready:
+            # Break cycle deterministically using remaining order; cyclic FKs move to deferred Alter migration
+            nxt = next(n for n in names if n in remaining)
+            ordered.append(nxt)
+            remaining.remove(nxt)
+        else:
+            for n in ready:
+                ordered.append(n)
+                remaining.remove(n)
+    return ordered
+
+
+def _parse_enum_values(col_type: str) -> list[str]:
+    m = re.match(r"^\s*ENUM\s*\((.*)\)\s*$", col_type, flags=re.IGNORECASE)
+    if not m:
+        return []
+    return [v.strip().strip("'\"") for v in m.group(1).split(",") if v.strip()]
+
+
+def _classify_default(dflt: Any, col_type: str) -> tuple[str, str]:
+    """M53/M55: Classify default as ('none'|'raw_sql'|'use_current'|'int'|'float'|'bool'|'string', value)."""
+    if dflt is None:
+        return "none", ""
+    raw = str(dflt).strip()
+    if raw == "" or raw.upper() == "NULL":
+        return "none", ""
+    low = raw.lower()
+    t_up = col_type.upper()
+    if low in ("current_timestamp", "current_timestamp()", "now()", "current_date", "current_time"):
+        if "TIMESTAMP" in t_up or "DATETIME" in t_up or "DATE" in t_up or "TIME" in t_up:
+            return ("use_current", raw) if low in ("current_timestamp", "current_timestamp()") else ("raw_sql", raw)
+        return "raw_sql", raw
+    # Function calls or parenthesized SQL expressions (e.g. gen_random_uuid(), nextval('seq'), (uuid_generate_v4()))
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*\(.*\)$", raw) or (raw.startswith("(") and raw.endswith(")")):
+        return "raw_sql", raw
+    if "BOOL" in t_up or t_up.startswith("TINYINT(1)"):
+        stripped = raw.strip("'\"").lower()
+        if stripped in ("true", "1"):
+            return "bool", "true"
+        if stripped in ("false", "0"):
+            return "bool", "false"
+    stripped = raw.strip("'\"")
+    if ("INT" in t_up or "SERIAL" in t_up) and re.fullmatch(r"-?\d+", stripped):
+        return "int", stripped
+    if ("FLOAT" in t_up or "DOUBLE" in t_up or "DECIMAL" in t_up or "NUMERIC" in t_up) and re.fullmatch(r"-?\d+(?:\.\d+)?", stripped):
+        return "float", stripped
+    if raw.startswith("'") and raw.endswith("'") and len(raw) >= 2:
+        unescaped = raw[1:-1].replace("''", "'")
+        return "string", unescaped
+    if raw.startswith('"') and raw.endswith('"') and len(raw) >= 2:
+        return "string", raw[1:-1]
+    return "string", raw
+
+
+def _go_escape(text: str) -> str:
+    return json.dumps(text)
+
+
+def _col_kind_flags(col_name: str, col_meta: dict[str, Any]) -> str:
+    t = str(col_meta.get("type") or "VARCHAR").upper().strip()
+    if t.endswith("[]") or "ARRAY" in t:
+        if "INT" in t:
+            return "array_int"
+        return "array_str"
+    if "UUID" in t:
+        return "uuid"
+    if "ULID" in t:
+        return "ulid"
+    if "JSONB" in t:
+        return "jsonb"
+    if "JSON" in t:
+        return "json"
+    if "DECIMAL" in t or "NUMERIC" in t:
+        return "decimal"
+    if "DOUBLE" in t or "FLOAT8" in t or "REAL" in t or "FLOAT" in t:
+        return "float"
+    if t.startswith("TINYINT(1)") or "BOOL" in t:
+        return "bool"
+    if "UNSIGNED" in t and ("BIGINT" in t or "INT8" in t or "INT" in t):
+        return "uint"
+    if t.split("(")[0].strip() in ("BIGSERIAL", "BIGINT", "INT8", "SERIAL", "INTEGER", "INT", "INT4", "SMALLINT", "MEDIUMINT", "TINYINT"):
+        return "int"
+    if "BYTEA" in t or "BLOB" in t or "BINARY" in t or "VARBINARY" in t:
+        return "binary"
+    if "GEOMETRY" in t or "GEOGRAPHY" in t:
+        return "spatial"
+    if t.startswith("ENUM"):
+        return "enum"
+    if "TIMESTAMPTZ" in t or "TIMESTAMP" in t or "DATETIME" in t or t.split("(")[0].strip() in ("DATE", "TIME", "TIMETZ") or col_name in ("created_at", "updated_at", "deleted_at"):
+        return "time"
+    return "string"
+
+
+def _col_go_type(col_name: str, col_meta: dict[str, Any], is_pk: bool, *, force_nullable: bool = False) -> tuple[str, set[str]]:
+    """M53/M55: Return (go_type, required_imports) respecting true PK type and nullable flags."""
+    nullable = (not bool(col_meta.get("notnull", True)) and not is_pk) or force_nullable
+    kind = _col_kind_flags(col_name, col_meta)
+    imps: set[str] = set()
     base = "string"
-    uses_numeric = False
-    if is_pk or t in ("BIGSERIAL", "BIGINT", "INT8", "SERIAL", "INTEGER", "INT", "INT4", "SMALLINT", "TINYINT"):
+    if kind == "int":
         base = "int64"
-    elif "DECIMAL" in t or "NUMERIC" in t:
+    elif kind == "uint":
+        base = "uint64"
+    elif kind == "float":
+        base = "float64"
+    elif kind == "decimal":
         base = "numeric.Decimal"
-        uses_numeric = True
-    elif "BOOL" in t:
+        imps.add("go.laravel.com/numeric")
+    elif kind == "bool":
         base = "bool"
-    elif "TIMESTAMP" in t or "DATETIME" in t or col_name in ("created_at", "updated_at", "deleted_at"):
+    elif kind in ("json", "jsonb"):
+        base = "json.RawMessage"
+        imps.add("encoding/json")
+        # Slice alias already has nil state
+        return base, imps
+    elif kind == "binary":
+        return "[]byte", imps
+    elif kind == "array_int":
+        return "[]int64", imps
+    elif kind == "array_str":
+        return "[]string", imps
+    elif kind == "time":
         base = "time.Time"
-    return (f"*{base}" if nullable else base), uses_numeric
+        imps.add("time")
+    return (f"*{base}" if nullable else base), imps
 
 
-def _col_rust_type(col_name: str, col_meta: dict[str, Any], is_pk: bool) -> tuple[str, bool]:
-    """Return (rust_type, needs_decimal_import)."""
-    t = str(col_meta.get("type") or "VARCHAR").upper()
-    nullable = not bool(col_meta.get("notnull", True)) and not is_pk
+def _col_rust_type(col_name: str, col_meta: dict[str, Any], is_pk: bool, *, force_nullable: bool = False) -> tuple[str, set[str]]:
+    """M53/M55: Return (rust_type, required_crates_imports)."""
+    nullable = (not bool(col_meta.get("notnull", True)) and not is_pk) or force_nullable
+    kind = _col_kind_flags(col_name, col_meta)
+    imps: set[str] = set()
     base = "String"
-    uses_decimal = False
-    if is_pk or t in ("BIGSERIAL", "BIGINT", "INT8", "SERIAL", "INTEGER", "INT", "INT4", "SMALLINT", "TINYINT"):
+    if kind == "int":
         base = "i64"
-    elif "DECIMAL" in t or "NUMERIC" in t:
+    elif kind == "uint":
+        base = "u64"
+    elif kind == "float":
+        base = "f64"
+    elif kind == "decimal":
         base = "Decimal"
-        uses_decimal = True
-    elif "BOOL" in t:
+        imps.add("decimal")
+    elif kind == "bool":
         base = "bool"
-    elif "TIMESTAMP" in t or "DATETIME" in t or col_name in ("created_at", "updated_at", "deleted_at"):
+    elif kind in ("json", "jsonb"):
+        base = "serde_json::Value"
+    elif kind == "binary":
+        base = "Vec<u8>"
+    elif kind == "array_int":
+        base = "Vec<i64>"
+    elif kind == "array_str":
+        base = "Vec<String>"
+    elif kind == "time":
         base = "Timestamp"
-    return (f"Option<{base}>" if nullable else base), uses_decimal
+        imps.add("timestamp")
+    return (f"Option<{base}>" if nullable else base), imps
 
 
-def _render_go_schema_column(col_name: str, col_meta: dict[str, Any], is_pk: bool, fk_map: dict[str, dict[str, Any]], unique_cols: set[str]) -> str:
-    t = str(col_meta.get("type") or "VARCHAR").upper()
-    nullable = not bool(col_meta.get("notnull", True)) and not is_pk
-    if col_name == "id" and is_pk:
-        return "\t\ttable.ID()"
-    if col_name in fk_map:
-        fk = fk_map[col_name]
-        ref_tbl = fk.get("table") or "users"
-        line = f'\t\ttable.ForeignID("{col_name}").References("{ref_tbl}")'
+def _render_go_schema_column(
+    col_name: str,
+    col_meta: dict[str, Any],
+    pk_cols: list[str],
+    inline_fk_map: dict[str, dict[str, Any]],
+    unique_cols: set[str],
+) -> tuple[str, bool]:
+    """Return (blueprint_call_line, uses_db_raw)."""
+    raw_t = str(col_meta.get("type") or "VARCHAR").strip()
+    t = raw_t.upper()
+    is_single_pk = len(pk_cols) == 1 and pk_cols[0] == col_name
+    nullable = not bool(col_meta.get("notnull", True)) and (col_name not in pk_cols)
+    kind = _col_kind_flags(col_name, col_meta)
+    uses_db = False
+
+    if col_name == "id" and is_single_pk and kind in ("int", "uint"):
+        return "\t\ttable.ID()", False
+
+    if col_name in inline_fk_map:
+        fk = inline_fk_map[col_name]
+        ref_tbl = fk["table"]
+        if kind == "uuid":
+            line = f'\t\ttable.ForeignUUID("{col_name}").References("{ref_tbl}", "{fk["references"][0]}")'
+        elif kind == "ulid":
+            line = f'\t\ttable.ForeignULID("{col_name}").References("{ref_tbl}", "{fk["references"][0]}")'
+        else:
+            ref_suffix = f', "{fk["references"][0]}"' if fk["references"][0] != "id" else ""
+            line = f'\t\ttable.ForeignID("{col_name}").References("{ref_tbl}"{ref_suffix})'
         if nullable:
             line += ".Nullable()"
-        on_del = str(fk.get("on_delete") or "").upper()
-        if on_del == "CASCADE":
+        on_del = fk.get("on_delete", "")
+        if on_del == "cascade":
             line += ".CascadeOnDelete()"
-        elif on_del == "SET NULL":
+        elif on_del == "set null":
             line += ".NullOnDelete()"
-        return line
-    if t in ("BIGSERIAL", "BIGINT", "INT8"):
-        line = f'\t\ttable.BigInteger("{col_name}")'
-    elif t in ("INTEGER", "INT", "INT4", "SMALLINT", "TINYINT"):
-        line = f'\t\ttable.Integer("{col_name}")'
-    elif "DECIMAL" in t or "NUMERIC" in t:
+        elif on_del == "restrict":
+            line += ".RestrictOnDelete()"
+        on_upd = fk.get("on_update", "")
+        if on_upd == "cascade":
+            line += ".CascadeOnUpdate()"
+        elif on_upd == "set null":
+            line += ".NullOnUpdate()"
+        elif on_upd == "restrict":
+            line += ".RestrictOnUpdate()"
+        return line, False
+
+    if kind == "uuid":
+        line = f'\t\ttable.UUID("{col_name}")'
+    elif kind == "ulid":
+        line = f'\t\ttable.ULID("{col_name}")'
+    elif kind == "jsonb":
+        line = f'\t\ttable.JSONB("{col_name}")'
+    elif kind == "json":
+        line = f'\t\ttable.JSON("{col_name}")'
+    elif kind == "binary":
+        line = f'\t\ttable.Binary("{col_name}")'
+    elif kind == "spatial":
+        line = f'\t\ttable.Geography("{col_name}")' if "GEOGRAPHY" in t else f'\t\ttable.Geometry("{col_name}")'
+    elif kind == "enum":
+        vals = _parse_enum_values(raw_t)
+        vals_go = ", ".join(_go_escape(v) for v in (vals or ["default"]))
+        line = f'\t\ttable.Enum("{col_name}", {vals_go})'
+    elif kind == "decimal":
         p, s = _parse_decimal_params(t)
         line = f'\t\ttable.Decimal("{col_name}", {p}, {s})'
-    elif "BOOL" in t:
+    elif kind == "float":
+        line = f'\t\ttable.Double("{col_name}")' if ("DOUBLE" in t or "FLOAT8" in t) else f'\t\ttable.Float("{col_name}")'
+    elif kind == "bool":
         line = f'\t\ttable.Boolean("{col_name}")'
+    elif kind == "uint":
+        line = f'\t\ttable.BigInteger("{col_name}").Unsigned()' if ("BIGINT" in t or "INT8" in t) else f'\t\ttable.Integer("{col_name}").Unsigned()'
+    elif kind == "int":
+        base_tok = t.split("(")[0].strip()
+        line = f'\t\ttable.BigInteger("{col_name}")' if base_tok in ("BIGSERIAL", "BIGINT", "INT8") else f'\t\ttable.Integer("{col_name}")'
+    elif kind == "time":
+        base_tok = t.split("(")[0].strip()
+        if base_tok == "DATE":
+            line = f'\t\ttable.Date("{col_name}")'
+        elif base_tok == "TIMETZ":
+            line = f'\t\ttable.TimeTZ("{col_name}")'
+        elif base_tok == "TIME":
+            line = f'\t\ttable.Time("{col_name}")'
+        elif base_tok == "DATETIME":
+            line = f'\t\ttable.DateTime("{col_name}")'
+        else:
+            line = f'\t\ttable.Timestamp("{col_name}")'
     elif "TEXT" in t:
         line = f'\t\ttable.Text("{col_name}")'
-    elif "TIMESTAMP" in t or "DATETIME" in t:
-        line = f'\t\ttable.Timestamp("{col_name}")'
-    elif "JSON" in t:
-        line = f'\t\ttable.JSON("{col_name}")'
     else:
         line = f'\t\ttable.String("{col_name}")'
         str_len = _parse_varchar_length(t)
         if str_len is not None:
             line += f".Length({str_len})"
+
     if nullable:
         line += ".Nullable()"
-    if col_name in unique_cols:
+    if is_single_pk:
+        line += ".Primary()"
+    elif col_name in unique_cols:
         line += ".Unique()"
-    dflt = col_meta.get("default")
-    if dflt is not None and str(dflt).strip() != "":
-        d_raw = str(dflt).strip().strip("'\"")
-        if t in ("INTEGER", "INT", "INT4", "BIGINT") and re.fullmatch(r"-?\d+", d_raw):
-            line += f".Default({d_raw})"
-        elif "BOOL" in t and d_raw.lower() in ("true", "false", "0", "1"):
-            line += f".Default({'true' if d_raw.lower() in ('true', '1') else 'false'})"
-        else:
-            line += f'.Default("{d_raw}")'
-    return line
+
+    stored_as = str(col_meta.get("stored_as") or col_meta.get("generated_as") or "").strip()
+    virtual_as = str(col_meta.get("virtual_as") or "").strip()
+    if stored_as:
+        line += f".StoredAs({_go_escape(stored_as)})"
+    elif virtual_as:
+        line += f".VirtualAs({_go_escape(virtual_as)})"
+
+    d_kind, d_val = _classify_default(col_meta.get("default"), t)
+    if d_kind == "use_current":
+        line += ".UseCurrent()"
+    elif d_kind == "raw_sql":
+        uses_db = True
+        line += f".Default(db.Raw({_go_escape(d_val)}))"
+    elif d_kind in ("int", "float", "bool"):
+        line += f".Default({d_val})"
+    elif d_kind == "string":
+        line += f".Default({_go_escape(d_val)})"
+
+    return line, uses_db
 
 
-def _render_rust_schema_column(col_name: str, col_meta: dict[str, Any], is_pk: bool, fk_map: dict[str, dict[str, Any]], unique_cols: set[str]) -> str:
-    t = str(col_meta.get("type") or "VARCHAR").upper()
-    nullable = not bool(col_meta.get("notnull", True)) and not is_pk
-    if col_name == "id" and is_pk:
+def _render_rust_schema_column(
+    col_name: str,
+    col_meta: dict[str, Any],
+    pk_cols: list[str],
+    inline_fk_map: dict[str, dict[str, Any]],
+    unique_cols: set[str],
+) -> str:
+    t = str(col_meta.get("type") or "VARCHAR").upper().strip()
+    is_single_pk = len(pk_cols) == 1 and pk_cols[0] == col_name
+    nullable = not bool(col_meta.get("notnull", True)) and (col_name not in pk_cols)
+    kind = _col_kind_flags(col_name, col_meta)
+
+    if col_name == "id" and is_single_pk and kind in ("int", "uint"):
         return "            table.id();"
-    if col_name in fk_map:
-        fk = fk_map[col_name]
-        ref_tbl = fk.get("table") or "users"
+    if col_name in inline_fk_map:
+        fk = inline_fk_map[col_name]
+        ref_tbl = fk["table"]
         line = f'            table.foreign_id("{col_name}")'
         if nullable:
             line += ".nullable()"
         line += f'.references("{ref_tbl}")'
-        on_del = str(fk.get("on_delete") or "").upper()
-        if on_del == "CASCADE":
+        on_del = fk.get("on_delete", "")
+        if on_del == "cascade":
             line += ".cascade_on_delete()"
-        elif on_del == "SET NULL":
+        elif on_del == "set null":
             line += ".null_on_delete()"
         return line + ";"
-    if t in ("BIGSERIAL", "BIGINT", "INT8"):
-        line = f'            table.big_integer("{col_name}")'
-    elif t in ("INTEGER", "INT", "INT4", "SMALLINT", "TINYINT"):
-        line = f'            table.integer("{col_name}")'
-    elif "DECIMAL" in t or "NUMERIC" in t:
+
+    if kind == "uuid":
+        line = f'            table.uuid("{col_name}")'
+    elif kind == "ulid":
+        line = f'            table.ulid("{col_name}")'
+    elif kind in ("json", "jsonb"):
+        line = f'            table.json("{col_name}")'
+    elif kind == "decimal":
         p, s = _parse_decimal_params(t)
         line = f'            table.decimal("{col_name}", {p}, {s})'
-    elif "BOOL" in t:
+    elif kind == "bool":
         line = f'            table.boolean("{col_name}")'
+    elif kind in ("int", "uint"):
+        base_tok = t.split("(")[0].strip()
+        line = f'            table.big_integer("{col_name}")' if base_tok in ("BIGSERIAL", "BIGINT", "INT8") else f'            table.integer("{col_name}")'
+    elif kind == "time":
+        line = f'            table.timestamp("{col_name}")'
     elif "TEXT" in t:
         line = f'            table.text("{col_name}")'
-    elif "TIMESTAMP" in t or "DATETIME" in t:
-        line = f'            table.timestamp("{col_name}")'
-    elif "JSON" in t:
-        line = f'            table.json("{col_name}")'
     else:
         line = f'            table.string("{col_name}")'
         str_len = _parse_varchar_length(t)
         if str_len is not None:
             line += f".length({str_len})"
+
     if nullable:
         line += ".nullable()"
-    if col_name in unique_cols:
+    if is_single_pk:
+        line += ".primary()"
+    elif col_name in unique_cols:
         line += ".unique()"
-    dflt = col_meta.get("default")
-    if dflt is not None and str(dflt).strip() != "":
-        d_raw = str(dflt).strip().strip("'\"")
-        if t in ("INTEGER", "INT", "INT4", "BIGINT") and re.fullmatch(r"-?\d+", d_raw):
-            line += f".default({d_raw})"
-        elif "BOOL" in t and d_raw.lower() in ("true", "false", "0", "1"):
-            line += f".default({'true' if d_raw.lower() in ('true', '1') else 'false'})"
-        else:
-            line += f'.default("{d_raw}")'
+
+    d_kind, d_val = _classify_default(col_meta.get("default"), t)
+    if d_kind in ("int", "float", "bool"):
+        line += f".default({d_val})"
+    elif d_kind == "string":
+        line += f".default({_go_escape(d_val)})"
+    elif d_kind in ("raw_sql", "use_current"):
+        line += f' /* sql_default: {d_val} */'
     return line + ";"
+
+
+def _sql_literal(v: str) -> str:
+    return v.replace('"', '\\"')
+
+
+def _build_index_raw_sql(tbl: str, idx_m: dict[str, Any]) -> str:
+    """Build explicit SQL DDL for partial/expression/include/sort-order/deferrable indexes."""
+    idx_name = idx_m["name"] or f"idx_{tbl}_{'_'.join(idx_m['columns'] or ['expr'])}"
+    if idx_m["deferrable"]:
+        cols_s = ", ".join(f'"{c}"' for c in idx_m["columns"])
+        return f'ALTER TABLE "{tbl}" ADD CONSTRAINT "{idx_name}" UNIQUE ({cols_s}) DEFERRABLE INITIALLY DEFERRED'
+    uniq_kw = "UNIQUE " if idx_m["unique"] else ""
+    using_kw = f"USING {idx_m['algorithm']} " if idx_m["algorithm"] else ""
+    targets: list[str] = []
+    if idx_m["expressions"]:
+        targets.extend(idx_m["expressions"])
+    else:
+        orders = idx_m.get("orders") or []
+        for i, c in enumerate(idx_m["columns"]):
+            ord_s = f" {orders[i]}" if i < len(orders) and orders[i] in ("ASC", "DESC") else ""
+            targets.append(f'"{c}"{ord_s}')
+    inc_s = f' INCLUDE ({", ".join(f"{c}" for c in idx_m["include"])})' if idx_m["include"] else ""
+    where_s = f" WHERE {idx_m['where']}" if idx_m["where"] else ""
+    return f'CREATE {uniq_kw}INDEX IF NOT EXISTS "{idx_name}" ON "{tbl}" {using_kw}({", ".join(targets)}){inc_s}{where_s}'
 
 
 def _collect_rules_for_table(inventory: dict[str, Any], singular_name: str, tbl: str) -> dict[str, list[str]]:
@@ -255,12 +579,266 @@ def _detect_api_resources(inventory: dict[str, Any], app_tables: dict[str, Any])
     return matched
 
 
+def _select_migration_tables(eff_tables: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """M55: Return (app_tables, extended_framework_tables) preserving custom extensions on framework tables."""
+    app_tables: dict[str, dict[str, Any]] = {}
+    ext_framework: dict[str, dict[str, Any]] = {}
+    for tbl, meta in eff_tables.items():
+        if not isinstance(meta, dict):
+            continue
+        if tbl not in FRAMEWORK_MANAGED_TABLES:
+            app_tables[tbl] = meta
+            continue
+        cols = meta.get("columns") or {}
+        base_cols = FRAMEWORK_DEFAULT_COLUMNS.get(tbl, set())
+        custom_cols = {cn: cm for cn, cm in cols.items() if cn not in base_cols}
+        custom_indexes = [
+            ix
+            for ix in _extract_indexes(meta)
+            if any(c not in base_cols for c in ix["columns"])
+        ]
+        custom_fks = [
+            fk for fk in _normalize_foreign_keys(meta) if any(c not in base_cols for c in fk["columns"])
+        ]
+        if custom_cols or custom_indexes or custom_fks:
+            ext_framework[tbl] = {
+                "full_meta": meta,
+                "columns": custom_cols,
+                "indexes": custom_indexes,
+                "foreign_keys": custom_fks,
+                "checks": list(meta.get("checks") or []),
+            }
+    return app_tables, ext_framework
+
+
+def _build_route_mappings(
+    inventory: dict[str, Any],
+    res_tables: list[str],
+    approved_removals: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """M54: Produce explicit status mapping for every source route instead of silent omission."""
+    removals = approved_removals or set()
+    mappings: list[dict[str, Any]] = []
+    res_set = set(res_tables)
+    for rt in inventory.get("routes") or []:
+        if not isinstance(rt, dict):
+            continue
+        method = str(rt.get("method") or "GET").upper()
+        uri = str(rt.get("uri") or "").strip("/")
+        key = f"{method} /{uri}"
+        ctrl = str(rt.get("controller") or rt.get("action") or "")
+        matched_tbl = next((t for t in res_set if t == uri.split("/")[-1] or f"/{t}" in f"/{uri}"), None)
+        if key in removals or f"/{uri}" in removals:
+            status = "intentionally_removed_with_approval"
+            handler = None
+            reason = "Developer-approved removal"
+        elif matched_tbl and method in ("GET", "POST"):
+            status = "implemented"
+            handler = f"{matched_tbl}.{'Index' if method == 'GET' else 'Store'}"
+            reason = "Generated resource Index/Store handler from FormRequest & schema"
+        elif matched_tbl and method in ("PUT", "PATCH", "DELETE"):
+            status = "unverified"
+            handler = None
+            reason = f"Custom mutation endpoint {method} /{uri} requires custom handler implementation"
+        else:
+            status = "unsupported" if ("@" in ctrl or "::" in ctrl) else "unverified"
+            handler = None
+            reason = f"Custom source route {method} /{uri} ({ctrl or 'closure'}) not covered by CRUD scaffold"
+        mappings.append(
+            {
+                "route": key,
+                "method": method,
+                "uri": f"/{uri}",
+                "source_controller": ctrl,
+                "target_handler": handler,
+                "status": status,
+                "reason": reason,
+            }
+        )
+    return mappings
+
+
+def _merge_extended_go_model(
+    existing_text: str,
+    m_name: str,
+    ext_cols: dict[str, Any],
+    pk_set: set[str],
+) -> str | None:
+    """Safely splice custom extension columns into an existing framework Go model (e.g. models/user.go)."""
+    struct_re = re.compile(rf"(type\s+{re.escape(m_name)}\s+struct\s*\{{)(.*?)(\n\}})", re.DOTALL)
+    m = struct_re.search(existing_text)
+    if not m:
+        return None
+    body = m.group(2)
+    extra_lines: list[str] = []
+    extra_imps: set[str] = set()
+    for cn, cm in ext_cols.items():
+        if f'`json:"{cn}"' in body or re.search(rf"\b{re.escape(_pascal_case(cn))}\b", body):
+            continue
+        go_t, f_imps = _col_go_type(cn, cm, cn in pk_set)
+        extra_imps.update(f_imps)
+        f_pascal = _pascal_case(cn)
+        dflt_tag = ' db:",default"' if cm.get("default") is not None else ""
+        extra_lines.append(f'\t{f_pascal} {go_t} `json:"{cn}"{dflt_tag}`')
+    if not extra_lines:
+        return existing_text
+    updated = existing_text[: m.end(2)] + "\n" + "\n".join(extra_lines) + existing_text[m.end(2) :]
+    for imp in sorted(extra_imps):
+        if f'"{imp}"' not in updated:
+            imp_blk = re.search(r"(import\s*\()", updated)
+            if imp_blk:
+                updated = updated[: imp_blk.end(1)] + f'\n\t"{imp}"' + updated[imp_blk.end(1) :]
+    return updated
+
+
+def _safe_write_generated_file(
+    t_root: Path,
+    rel: str,
+    content: str,
+    *,
+    stage_dir: Path,
+    backup_dir: Path,
+    prior_manifest: dict[str, str],
+    new_manifest: dict[str, str],
+    allow_overwrite: bool,
+    conflicts: list[dict[str, Any]],
+    diffs: dict[str, str],
+    generated_files: list[str],
+    skipped_files: list[str],
+) -> bool:
+    """M54: Stage into toolkit-owned directory, diff against existing files, and never overwrite unapproved edits."""
+    staged = stage_dir / rel
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    staged.write_text(content, encoding="utf-8")
+    desired_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+    dest = t_root / rel
+    if dest.is_file():
+        existing_bytes = dest.read_bytes()
+        existing_sha = hashlib.sha256(existing_bytes).hexdigest()
+        existing_text = existing_bytes.decode("utf-8", errors="replace")
+        is_toolkit_owned_unmodified = prior_manifest.get(rel) == existing_sha
+        if existing_sha == desired_sha:
+            new_manifest[rel] = existing_sha
+            generated_files.append(rel)
+            return True
+        if not is_toolkit_owned_unmodified and not allow_overwrite:
+            diff_txt = "".join(
+                difflib.unified_diff(
+                    existing_text.splitlines(keepends=True),
+                    content.splitlines(keepends=True),
+                    fromfile=f"a/{rel} (existing)",
+                    tofile=f"b/{rel} (generated)",
+                )
+            )
+            diffs[rel] = diff_txt
+            conflicts.append(
+                {
+                    "path": rel,
+                    "reason": "existing_or_developer_modified",
+                    "staged_path": staged.relative_to(t_root).as_posix() if staged.is_relative_to(t_root) else str(staged),
+                    "existing_sha256": existing_sha,
+                    "desired_sha256": desired_sha,
+                }
+            )
+            skipped_files.append(rel)
+            return False
+        if not is_toolkit_owned_unmodified and allow_overwrite:
+            bk = backup_dir / rel
+            bk.parent.mkdir(parents=True, exist_ok=True)
+            bk.write_bytes(existing_bytes)
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(content, encoding="utf-8")
+    new_manifest[rel] = desired_sha
+    generated_files.append(rel)
+    return True
+
+
+def _resolve_go_handler_field_spec(
+    cn: str,
+    cm: dict[str, Any],
+    raw_rs: list[str],
+    unique_cols: set[str],
+    model_name: str,
+    field_is_ptr: dict[str, bool],
+) -> tuple[str, list[str], str, bool]:
+    """M53: Distinguish DB nullability vs Laravel validation rules accurately."""
+    has_nullable = "nullable" in raw_rs
+    has_sometimes = "sometimes" in raw_rs
+    is_db_nullable = not bool(cm.get("notnull", True))
+    is_opt = has_nullable or has_sometimes or is_db_nullable
+    go_t, imps = _col_go_type(cn, cm, False, force_nullable=is_opt)
+    is_num = "go.laravel.com/numeric" in imps
+
+    f_rules: list[str] = []
+    if "required" in raw_rs:
+        f_rules.append("rule.Required")
+    if "filled" in raw_rs:
+        f_rules.append("rule.Filled")
+    if "present" in raw_rs:
+        f_rules.append("rule.Present")
+    if "prohibited" in raw_rs:
+        f_rules.append("rule.Prohibited")
+    if "missing" in raw_rs:
+        f_rules.append("rule.Missing")
+
+    for r in raw_rs:
+        if r.startswith("required_if:"):
+            parts = r.split(":", 1)[1].split(",", 1)
+            if len(parts) == 2:
+                other_col, target_val = parts[0].strip(), parts[1].strip()
+                other_p = _pascal_case(other_col)
+                cond = (
+                    f"(f.{other_p} != nil && *f.{other_p} == {_go_escape(target_val)})"
+                    if field_is_ptr.get(other_col, False)
+                    else f"f.{other_p} == {_go_escape(target_val)}"
+                )
+                f_rules.append(f"rule.When({cond}, rule.Required)")
+        elif r.startswith("required_with:"):
+            other_col = r.split(":", 1)[1].split(",", 1)[0].strip()
+            other_p = _pascal_case(other_col)
+            cond = f"f.{other_p} != nil" if field_is_ptr.get(other_col, False) else f'f.{other_p} != ""'
+            f_rules.append(f"rule.When({cond}, rule.Required)")
+        elif r.startswith("min:"):
+            min_raw = r.split(":", 1)[1]
+            min_m = re.match(r"-?\d+", min_raw)
+            if min_m:
+                f_rules.append(f"rule.Min({min_m.group(0)})")
+        elif r.startswith("max:"):
+            max_raw = r.split(":", 1)[1]
+            max_m = re.match(r"-?\d+", max_raw)
+            if max_m:
+                f_rules.append(f"rule.Max({max_m.group(0)})")
+        elif r == "email":
+            f_rules.append("rule.Email")
+        elif r == "uuid":
+            f_rules.append("rule.UUID")
+        elif r == "integer":
+            f_rules.append("rule.Integer")
+        elif r == "numeric":
+            f_rules.append("rule.Numeric")
+        elif r == "boolean":
+            f_rules.append("rule.Boolean")
+        elif r == "json":
+            f_rules.append("rule.JSON")
+
+    if cn in unique_cols or any(r.startswith("unique:") for r in raw_rs):
+        f_rules.append(f"model.Unique[models.{model_name}]()")
+
+    # M53: NEVER force rule.Min(1) on integer columns and NEVER force rule.Required when omitted!
+    return go_t, f_rules, ("is_required" if "required" in raw_rs else "optional"), is_num
+
+
 def generate_from_audit(
     audit_dir: Path | str,
     target_dir: Path | str,
     kind: str,
+    *,
+    allow_overwrite: bool = False,
+    approved_route_removals: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Generate native Go (`go.laravel.com`) or Rust (`laravel-rust`) migrations, models, handlers, routes, and feature tests from audit JSON."""
+    """Generate native Go (`go.laravel.com`) or Rust (`laravel-rust`) migrations, models, handlers, routes, and tests safely."""
     if kind not in ("go", "rust"):
         raise ValueError(f"Unsupported target kind: {kind}")
 
@@ -271,13 +849,51 @@ def generate_from_audit(
 
     eff_raw: dict[str, Any] = database.get("effective_schema") or {}
     eff_tables: dict[str, Any] = eff_raw.get("tables") if isinstance(eff_raw.get("tables"), dict) else eff_raw
-    app_tables = {
-        tbl: meta
-        for tbl, meta in eff_tables.items()
-        if tbl not in FRAMEWORK_MANAGED_TABLES
-    }
+    app_tables, ext_framework_tables = _select_migration_tables(eff_tables)
+    ordered_tables = _topological_table_order(app_tables)
+    ordered_app_tables = {t: app_tables[t] for t in ordered_tables}
     mig_files = list(database.get("migrations") or [])
+
+    stage_dir = (a_root.parent / "generated" / kind) if a_root.parent.name == ".laravel-migrate" else (t_root.parent / ".laravel-migrate-generated" / kind)
+    manifest_path = stage_dir / "manifest.json"
+    prior_manifest: dict[str, str] = {}
+    if manifest_path.is_file():
+        try:
+            loaded_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_m, dict) and isinstance(loaded_m.get("files"), dict):
+                prior_manifest = {str(k): str(v) for k, v in loaded_m["files"].items()}
+        except (OSError, json.JSONDecodeError):
+            prior_manifest = {}
+    new_manifest: dict[str, str] = dict(prior_manifest)
+    backup_dir = stage_dir / "backups" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
     generated_files: list[str] = []
+    skipped_files: list[str] = []
+    conflicts: list[dict[str, Any]] = []
+    diffs: dict[str, str] = {}
+
+    def _write(rel: str, content: str) -> bool:
+        return _safe_write_generated_file(
+            t_root,
+            rel,
+            content,
+            stage_dir=stage_dir,
+            backup_dir=backup_dir,
+            prior_manifest=prior_manifest,
+            new_manifest=new_manifest,
+            allow_overwrite=allow_overwrite,
+            conflicts=conflicts,
+            diffs=diffs,
+            generated_files=generated_files,
+            skipped_files=skipped_files,
+        )
+
+    res_tables = _detect_api_resources(inventory, ordered_app_tables)
+    route_mappings = _build_route_mappings(
+        inventory,
+        res_tables,
+        set(approved_route_removals or []),
+    )
 
     if kind == "go":
         mod_name = _read_go_module_name(t_root)
@@ -289,24 +905,196 @@ def generate_from_audit(
             for m in re.finditer(r'\{\s*Name:\s*"([^"]+)",\s*Run:\s*([A-Za-z0-9_]+)\s*\}', existing_migs.read_text(encoding="utf-8")):
                 reg_entries.append((m.group(1), m.group(2)))
 
-        # Emit one forward-only Go migration per app table cleanly preserving timeline prefixes where available
-        for idx, (tbl, meta) in enumerate(app_tables.items(), start=1):
+        created_so_far: set[str] = {t for t in FRAMEWORK_MANAGED_TABLES if t in eff_tables}
+        deferred_fks: list[tuple[str, dict[str, Any]]] = []
+        gen_mig_entries: list[tuple[str, str]] = []
+        used_mig_stems: set[str] = set()
+
+        # Emit topological create-table migrations; defer cyclic, composite, or forward FKs to post-create Alter
+        for idx, tbl in enumerate(ordered_tables, start=1):
             ts_stem = f"2026_12_05_{idx:06d}_create_{tbl}_table"
             for mf in mig_files:
                 stem = Path(mf).stem
-                if f"create_{tbl}_table" in stem or f"_{tbl}" in stem:
+                if stem not in used_mig_stems and (f"create_{tbl}_table" in stem or stem.endswith(f"_{tbl}") or f"_{tbl}_" in stem):
                     ts_stem = stem
                     break
+            used_mig_stems.add(ts_stem)
+            meta = ordered_app_tables[tbl]
             fn_name = f"create{_pascal_case(tbl)}Table"
-            pk_set = set(meta.get("primary_key") or [])
-            fk_map: dict[str, dict[str, Any]] = {}
-            for fk in meta.get("foreign_keys") or []:
-                for fc in fk.get("columns") or ([fk["from"]] if fk.get("from") else []):
-                    fk_map[str(fc)] = fk
-            unique_cols = _extract_unique_cols(meta)
+            pk_cols = [str(c) for c in (meta.get("primary_key") or [])]
             cols = meta.get("columns") or {}
+            if not pk_cols and "id" in cols:
+                pk_cols = ["id"]
+
+            inline_fk_map: dict[str, dict[str, Any]] = {}
+            for fk in _normalize_foreign_keys(meta):
+                can_inline = (
+                    len(fk["columns"]) == 1
+                    and len(fk["references"]) == 1
+                    and fk["table"] in created_so_far
+                    and fk["table"] != tbl
+                    and not fk["deferrable"]
+                    and fk["validated"]
+                )
+                if can_inline and fk["columns"][0] not in inline_fk_map:
+                    inline_fk_map[fk["columns"][0]] = fk
+                else:
+                    deferred_fks.append((tbl, fk))
+
+            unique_cols = _extract_unique_cols(meta)
             has_timestamps = "created_at" in cols and "updated_at" in cols
+            col_lines: list[str] = []
+            uses_db = False
+            for col_name, col_meta in cols.items():
+                if has_timestamps and col_name in ("created_at", "updated_at"):
+                    continue
+                c_line, c_db = _render_go_schema_column(col_name, col_meta, pk_cols, inline_fk_map, unique_cols)
+                uses_db = uses_db or c_db
+                col_lines.append(c_line)
+            if has_timestamps:
+                col_lines.append("\t\ttable.Timestamps()")
+
+            if len(pk_cols) > 1:
+                pk_args = ", ".join(_go_escape(c) for c in pk_cols)
+                col_lines.append(f"\t\ttable.Primary({pk_args})")
+
+            raw_index_sqls: list[str] = []
+            for ix in _extract_indexes(meta):
+                if ix["unique"] and len(ix["columns"]) == 1 and ix["columns"][0] in unique_cols:
+                    continue
+                if ix["where"] or ix["expressions"] or ix["include"] or ix["orders"] or ix["deferrable"]:
+                    raw_index_sqls.append(_build_index_raw_sql(tbl, ix))
+                    uses_db = True
+                elif ix["unique"]:
+                    ix_args = ", ".join(_go_escape(c) for c in ix["columns"])
+                    line = f"\t\ttable.Unique({ix_args})"
+                    if ix["name"]:
+                        line += f".Name({_go_escape(ix['name'])})"
+                    col_lines.append(line)
+                elif ix["kind"] == "fulltext":
+                    ix_args = ", ".join(_go_escape(c) for c in ix["columns"])
+                    col_lines.append(f"\t\ttable.FullText({ix_args})")
+                elif ix["kind"] == "spatial":
+                    ix_args = ", ".join(_go_escape(c) for c in ix["columns"])
+                    col_lines.append(f"\t\ttable.SpatialIndex({ix_args})")
+                else:
+                    ix_args = ", ".join(_go_escape(c) for c in ix["columns"])
+                    line = f"\t\ttable.Index({ix_args})"
+                    if ix["algorithm"]:
+                        line += f".Algorithm({_go_escape(ix['algorithm'])})"
+                    if ix["name"]:
+                        line += f".Name({_go_escape(ix['name'])})"
+                    col_lines.append(line)
+
+            for chk in meta.get("checks") or []:
+                if isinstance(chk, dict) and chk.get("name") and chk.get("condition"):
+                    col_lines.append(f"\t\ttable.Check({_go_escape(str(chk['name']))}, {_go_escape(str(chk['condition']))})")
+
+            imp_lines = ['\t"context"', ""]
+            if uses_db:
+                imp_lines.append('\t"go.laravel.com/db"')
+            imp_lines.append('\t"go.laravel.com/schema"')
             lines: list[str] = [
+                "package migrations",
+                "",
+                "import (",
+                *imp_lines,
+                ")",
+                "",
+                f"func {fn_name}(ctx context.Context) error {{",
+                f'\tif err := schema.Create(ctx, "{tbl}", func(table *schema.Blueprint) {{',
+                *col_lines,
+                "\t}); err != nil {",
+                "\t\treturn err",
+                "\t}",
+            ]
+            for sql_stmt in raw_index_sqls:
+                lines.extend([f"\tif _, err := db.Exec(ctx, {_go_escape(sql_stmt)}); err != nil {{", "\t\treturn err", "\t}"])
+            lines.extend(["\treturn nil", "}"])
+
+            _write(f"database/migrations/{ts_stem}.go", "\n".join(lines) + "\n")
+            created_so_far.add(tbl)
+            gen_mig_entries.append((ts_stem, fn_name))
+            if all(existing_name != ts_stem for existing_name, _ in reg_entries):
+                reg_entries.append((ts_stem, fn_name))
+
+        # M55: Emit framework table extensions (custom columns/indexes/FKs on users, etc.)
+        for fw_idx, (tbl, ext) in enumerate(ext_framework_tables.items(), start=1):
+            ts_stem = f"2026_12_05_90{fw_idx:04d}_extend_{tbl}_table"
+            fn_name = f"extend{_pascal_case(tbl)}Table"
+            uses_db = False
+            col_lines = []
+            for cn, cm in ext["columns"].items():
+                c_line, c_db = _render_go_schema_column(cn, cm, [], {}, set())
+                uses_db = uses_db or c_db
+                col_lines.append(c_line)
+            for ix in ext["indexes"]:
+                if ix["where"] or ix["expressions"] or ix["include"] or ix["orders"] or ix["deferrable"]:
+                    uses_db = True
+                elif ix["unique"]:
+                    col_lines.append(f"\t\ttable.Unique({', '.join(_go_escape(c) for c in ix['columns'])})")
+                else:
+                    col_lines.append(f"\t\ttable.Index({', '.join(_go_escape(c) for c in ix['columns'])})")
+            for fk in ext["foreign_keys"]:
+                deferred_fks.append((tbl, fk))
+            imp_lines = ['\t"context"', ""]
+            if uses_db:
+                imp_lines.append('\t"go.laravel.com/db"')
+            imp_lines.append('\t"go.laravel.com/schema"')
+            lines = [
+                "package migrations",
+                "",
+                "import (",
+                *imp_lines,
+                ")",
+                "",
+                f"func {fn_name}(ctx context.Context) error {{",
+                f'\tif err := schema.Alter(ctx, "{tbl}", func(table *schema.Blueprint) {{',
+                *col_lines,
+                "\t}); err != nil {",
+                "\t\treturn err",
+                "\t}",
+                "\treturn nil",
+                "}",
+            ]
+            _write(f"database/migrations/{ts_stem}.go", "\n".join(lines) + "\n")
+            gen_mig_entries.append((ts_stem, fn_name))
+            if all(existing_name != ts_stem for existing_name, _ in reg_entries):
+                reg_entries.append((ts_stem, fn_name))
+
+        # M55: Deferred foreign keys migration (composite, cyclic, forward, or deferrable FKs)
+        if deferred_fks:
+            ts_stem = "9999_12_31_000001_add_deferred_foreign_keys"
+            fn_name = "addDeferredForeignKeys"
+            by_tbl: dict[str, list[dict[str, Any]]] = {}
+            for tbl, fk in deferred_fks:
+                by_tbl.setdefault(tbl, []).append(fk)
+            fk_blocks: list[str] = []
+            for tbl, fks in by_tbl.items():
+                fk_blocks.append(f'\tif err := schema.Alter(ctx, "{tbl}", func(table *schema.Blueprint) {{')
+                for fk in fks:
+                    cols_s = ", ".join(_go_escape(c) for c in fk["columns"])
+                    refs_s = ", ".join(_go_escape(c) for c in fk["references"])
+                    chain = f'\t\ttable.Foreign({cols_s}).References({_go_escape(fk["table"])}, {refs_s})'
+                    if fk.get("name"):
+                        chain += f".Name({_go_escape(fk['name'])})"
+                    if fk.get("on_delete") == "cascade":
+                        chain += ".CascadeOnDelete()"
+                    elif fk.get("on_delete") == "set null":
+                        chain += ".NullOnDelete()"
+                    elif fk.get("on_delete") == "restrict":
+                        chain += ".RestrictOnDelete()"
+                    if fk.get("on_update") == "cascade":
+                        chain += ".CascadeOnUpdate()"
+                    elif fk.get("on_update") == "set null":
+                        chain += ".NullOnUpdate()"
+                    elif fk.get("on_update") == "restrict":
+                        chain += ".RestrictOnUpdate()"
+                    if fk.get("deferrable"):
+                        chain += ".Deferrable()"
+                    fk_blocks.append(chain)
+                fk_blocks.extend(["\t}); err != nil {", "\t\treturn err", "\t}"])
+            lines = [
                 "package migrations",
                 "",
                 "import (",
@@ -316,83 +1104,106 @@ def generate_from_audit(
                 ")",
                 "",
                 f"func {fn_name}(ctx context.Context) error {{",
-                f'\treturn schema.Create(ctx, "{tbl}", func(table *schema.Blueprint) {{',
+                *fk_blocks,
+                "\treturn nil",
+                "}",
             ]
-            for col_name, col_meta in cols.items():
-                if has_timestamps and col_name in ("created_at", "updated_at"):
-                    continue
-                lines.append(_render_go_schema_column(col_name, col_meta, col_name in pk_set, fk_map, unique_cols))
-            if has_timestamps:
-                lines.append("\t\ttable.Timestamps()")
-            lines.extend(["\t})", "}"])
-            out_mig = mig_dir / f"{ts_stem}.go"
-            out_mig.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            generated_files.append(out_mig.relative_to(t_root).as_posix())
+            _write(f"database/migrations/{ts_stem}.go", "\n".join(lines) + "\n")
+            gen_mig_entries.append((ts_stem, fn_name))
             if all(existing_name != ts_stem for existing_name, _ in reg_entries):
                 reg_entries.append((ts_stem, fn_name))
 
-        reg_lines = [
+        # Non-destructive registration via init() so existing migrations.go is never blindly overwritten
+        gen_mig_reg_lines = [
             "package migrations",
             "",
             'import "go.laravel.com/db"',
             "",
-            "var All = []db.Migration{",
-            *[f'\t{{Name: "{n}", Run: {f}}},' for n, f in reg_entries],
+            "func init() {",
+            "\texisting := make(map[string]bool, len(All))",
+            "\tfor _, m := range All {",
+            "\t\texisting[m.Name] = true",
+            "\t}",
+            "\tfor _, gm := range []db.Migration{",
+            *[f'\t\t{{Name: "{n}", Run: {f}}},' for n, f in gen_mig_entries],
+            "\t} {",
+            "\t\tif !existing[gm.Name] {",
+            "\t\t\tAll = append(All, gm)",
+            "\t\t}",
+            "\t}",
             "}",
         ]
-        existing_migs.write_text("\n".join(reg_lines) + "\n", encoding="utf-8")
-        generated_files.append(existing_migs.relative_to(t_root).as_posix())
+        _write("database/migrations/laravel_migrate_generated.go", "\n".join(gen_mig_reg_lines) + "\n")
+        if not existing_migs.is_file():
+            reg_lines = [
+                "package migrations",
+                "",
+                'import "go.laravel.com/db"',
+                "",
+                "var All = []db.Migration{}",
+            ]
+            _write("database/migrations/migrations.go", "\n".join(reg_lines) + "\n")
 
-        # Emit Go models for every app table
+        # Emit Go models for app tables + extended framework tables
+        model_sources: dict[str, dict[str, Any]] = dict(ordered_app_tables)
+        for tbl, ext in ext_framework_tables.items():
+            model_sources[tbl] = ext["full_meta"]
         models_dir = t_root / "models"
         models_dir.mkdir(parents=True, exist_ok=True)
-        for tbl, meta in app_tables.items():
+        for tbl, meta in model_sources.items():
             sing = _singular(tbl)
             m_name = _pascal_case(sing)
             pk_set = set(meta.get("primary_key") or [])
+            rel_m = f"models/{sing}.go"
+            existing_m_file = t_root / rel_m
+            if tbl in ext_framework_tables and existing_m_file.is_file():
+                merged = _merge_extended_go_model(
+                    existing_m_file.read_text(encoding="utf-8"),
+                    m_name,
+                    ext_framework_tables[tbl]["columns"],
+                    pk_set,
+                )
+                if merged is not None:
+                    _write(rel_m, merged)
+                    continue
             cols = meta.get("columns") or {}
-            uses_time = any(
-                "TIMESTAMP" in str(cm.get("type") or "").upper()
-                or "DATETIME" in str(cm.get("type") or "").upper()
-                or cn in ("created_at", "updated_at", "deleted_at")
-                for cn, cm in cols.items()
-            )
-            uses_numeric = any(
-                "DECIMAL" in str(cm.get("type") or "").upper() or "NUMERIC" in str(cm.get("type") or "").upper()
-                for cm in cols.values()
-            )
-            m_lines = ["package models", ""]
-            imps: list[str] = []
-            if uses_time:
-                imps.append('\t"time"')
-            if uses_numeric:
-                if imps:
-                    imps.append("")
-                imps.append('\t"go.laravel.com/numeric"')
-            if imps:
-                m_lines.extend(["import (", *imps, ")", ""])
-            m_lines.append(f"type {m_name} struct {{")
+            imp_set: set[str] = set()
+            field_lines: list[str] = []
             for cn, cm in cols.items():
-                go_t, _ = _col_go_type(cn, cm, cn in pk_set)
+                go_t, f_imps = _col_go_type(cn, cm, cn in pk_set)
+                imp_set.update(f_imps)
                 f_pascal = _pascal_case(cn)
                 dflt_tag = ' db:",default"' if cm.get("default") is not None else ""
-                m_lines.append(f'\t{f_pascal} {go_t} `json:"{cn}"{dflt_tag}`')
+                field_lines.append(f'\t{f_pascal} {go_t} `json:"{cn}"{dflt_tag}`')
+            m_lines = ["package models", ""]
+            stdlib_imps = sorted(i for i in imp_set if "." not in i)
+            pkg_imps = sorted(i for i in imp_set if "." in i)
+            if stdlib_imps or pkg_imps:
+                m_lines.append("import (")
+                for si in stdlib_imps:
+                    m_lines.append(f'\t"{si}"')
+                if stdlib_imps and pkg_imps:
+                    m_lines.append("")
+                for pi in pkg_imps:
+                    m_lines.append(f'\t"{pi}"')
+                m_lines.extend([")", ""])
+            m_lines.append(f"type {m_name} struct {{")
+            m_lines.extend(field_lines)
             m_lines.append("}")
-            out_m = models_dir / f"{sing}.go"
-            out_m.write_text("\n".join(m_lines) + "\n", encoding="utf-8")
-            generated_files.append(out_m.relative_to(t_root).as_posix())
+            _write(f"models/{sing}.go", "\n".join(m_lines) + "\n")
 
         # Emit native Go API handlers, validation structs, transaction writes, routes & tests
-        res_tables = _detect_api_resources(inventory, app_tables)
         route_imports: list[str] = []
         route_regs: list[str] = []
         for tbl in res_tables:
-            meta = app_tables[tbl]
+            meta = ordered_app_tables[tbl]
             sing = _singular(tbl)
             m_name = _pascal_case(sing)
             pkg = re.sub(r"[^a-z0-9]+", "", tbl.lower()) or "items"
             cols = meta.get("columns") or {}
-            pk_set = set(meta.get("primary_key") or [])
+            pk_cols = [str(c) for c in (meta.get("primary_key") or [])]
+            pk_set = set(pk_cols)
+            order_col = pk_cols[0] if pk_cols else (next(iter(cols)) if cols else "id")
             unique_cols = _extract_unique_cols(meta)
             col_rules = _collect_rules_for_table(inventory, sing, tbl)
 
@@ -401,17 +1212,62 @@ def generate_from_audit(
                 for cn, cm in cols.items()
                 if cn not in pk_set and cn not in ("created_at", "updated_at", "deleted_at")
             ]
-            has_numeric = any("DECIMAL" in str(cm.get("type") or "").upper() or "NUMERIC" in str(cm.get("type") or "").upper() for _, cm in writable_cols)
-            h_dir = t_root / "handlers" / pkg
-            h_dir.mkdir(parents=True, exist_ok=True)
+            field_is_ptr: dict[str, bool] = {}
+            for cn, cm in writable_cols:
+                raw_rs = col_rules.get(cn, [])
+                field_is_ptr[cn] = ("nullable" in raw_rs) or ("sometimes" in raw_rs) or (not bool(cm.get("notnull", True)))
+
+            form_fields: list[str] = []
+            rule_lines: list[str] = []
+            assign_lines: list[str] = []
+            ptr_unwrap_lines: list[str] = []
+            sample_valid_map: list[str] = []
+            req_fields: list[str] = []
+            handler_type_imps: set[str] = set()
+
+            for cn, cm in writable_cols:
+                raw_rs = col_rules.get(cn, [])
+                go_t, f_rules, req_kind, _ = _resolve_go_handler_field_spec(
+                    cn, cm, raw_rs, unique_cols, m_name, field_is_ptr
+                )
+                _, f_imps = _col_go_type(cn, cm, False, force_nullable=field_is_ptr[cn])
+                handler_type_imps.update(f_imps)
+                fp = _pascal_case(cn)
+                form_fields.append(f'\t{fp} {go_t} `json:"{cn}"`')
+                if f_rules:
+                    rule_lines.append(f"\t\trule.Field(&f.{fp}, {', '.join(f_rules)}),")
+                else:
+                    rule_lines.append(f"\t\trule.Field(&f.{fp}),")
+
+                # Handle FormRequest nullable/sometimes pointer -> non-pointer model column safely
+                model_go_t, _ = _col_go_type(cn, cm, False, force_nullable=False)
+                if go_t.startswith("*") and not model_go_t.startswith("*"):
+                    ptr_unwrap_lines.append(f"\t\tif form.{fp} != nil {{ item.{fp} = *form.{fp} }}")
+                else:
+                    assign_lines.append(f"{fp}: form.{fp}")
+
+                if req_kind == "is_required":
+                    req_fields.append(cn)
+                base_go_t = go_t.lstrip("*")
+                if req_kind == "is_required" or not go_t.startswith("*"):
+                    if base_go_t == "numeric.Decimal":
+                        sample_valid_map.append(f'"{cn}": "19.90"')
+                    elif base_go_t in ("int64", "uint64", "float64"):
+                        sample_valid_map.append(f'"{cn}": 2')
+                    elif base_go_t == "bool":
+                        sample_valid_map.append(f'"{cn}": true')
+                    else:
+                        sample_valid_map.append(f'"{cn}": "GEN-101"')
+
             h_imps = [
                 '\t"context"',
+                *[f'\t"{i}"' for i in sorted(i for i in handler_type_imps if "." not in i)],
                 "",
                 '\t"go.laravel.com/db"',
                 '\t"go.laravel.com/model"',
             ]
-            if has_numeric:
-                h_imps.append('\t"go.laravel.com/numeric"')
+            for pi in sorted(i for i in handler_type_imps if "." in i):
+                h_imps.append(f'\t"{pi}"')
             if writable_cols:
                 h_imps.extend(['\t"go.laravel.com/validation"', '\t"go.laravel.com/validation/rule"'])
             h_imps.extend([
@@ -419,41 +1275,6 @@ def generate_from_audit(
                 "",
                 f'\t"{mod_name}/models"',
             ])
-
-            form_fields: list[str] = []
-            rule_lines: list[str] = []
-            assign_lines: list[str] = []
-            sample_valid_map: list[str] = []
-            sample_invalid_field = writable_cols[0][0] if writable_cols else "name"
-            for cn, cm in writable_cols:
-                go_t, is_num = _col_go_type(cn, cm, False)
-                fp = _pascal_case(cn)
-                form_fields.append(f'\t{fp} {go_t} `json:"{cn}"`')
-                f_rules: list[str] = []
-                raw_rs = col_rules.get(cn, [])
-                if bool(cm.get("notnull", True)) or "required" in raw_rs:
-                    f_rules.append("rule.Required")
-                if any(r.startswith("min:") for r in raw_rs):
-                    min_raw = next(r.split(":", 1)[1] for r in raw_rs if r.startswith("min:"))
-                    min_m = re.match(r"-?\d+", min_raw)
-                    if min_m:
-                        f_rules.append(f"rule.Min({min_m.group(0)})")
-                elif "INT" in str(cm.get("type") or "").upper():
-                    f_rules.append("rule.Min(1)")
-                if cn in unique_cols or any(r.startswith("unique:") for r in raw_rs):
-                    f_rules.append(f"model.Unique[models.{m_name}]()")
-                if not f_rules:
-                    f_rules.append("rule.Required")
-                rule_lines.append(f"\t\trule.Field(&f.{fp}, {', '.join(f_rules)}),")
-                assign_lines.append(f"{fp}: form.{fp}")
-                if is_num:
-                    sample_valid_map.append(f'"{cn}": "19.90"')
-                elif go_t in ("int64", "int"):
-                    sample_valid_map.append(f'"{cn}": 2')
-                elif go_t == "bool":
-                    sample_valid_map.append(f'"{cn}": true')
-                else:
-                    sample_valid_map.append(f'"{cn}": "GEN-101"')
 
             h_lines = [
                 f"package {pkg}",
@@ -481,7 +1302,7 @@ def generate_from_audit(
             h_lines.extend(
                 [
                     "func Index(r *web.Request) *web.Response {",
-                    f'\titems, err := model.Query[models.{m_name}]().OrderBy("id").Get(r)',
+                    f'\titems, err := model.Query[models.{m_name}]().OrderBy({_go_escape(order_col)}).Get(r)',
                     "\tif err != nil {",
                     "\t\treturn web.Fail(err)",
                     "\t}",
@@ -508,6 +1329,7 @@ def generate_from_audit(
                 [
                     f"\tcreated, err := db.TransactionValue(r, func(ctx context.Context) (models.{m_name}, error) {{",
                     f"\t\titem := models.{m_name}{{{', '.join(assign_lines)}}}",
+                    *ptr_unwrap_lines,
                     "\t\tif err := model.Create(ctx, &item); err != nil {",
                     f"\t\t\treturn models.{m_name}{{}}, err",
                     "\t\t}",
@@ -520,16 +1342,11 @@ def generate_from_audit(
                     "}",
                 ]
             )
-            out_h = h_dir / f"{pkg}.go"
-            out_h.write_text("\n".join(h_lines) + "\n", encoding="utf-8")
-            generated_files.append(out_h.relative_to(t_root).as_posix())
+            _write(f"handlers/{pkg}/{pkg}.go", "\n".join(h_lines) + "\n")
             route_imports.append(f'\t"{mod_name}/handlers/{pkg}"')
             route_regs.append(f'\tapi.Get("/{tbl}", {pkg}.Index)')
             route_regs.append(f'\tapi.Post("/{tbl}", {pkg}.Store)')
 
-            # Native feature test (Go)
-            feat_test_dir = t_root / "tests" / "feature"
-            feat_test_dir.mkdir(parents=True, exist_ok=True)
             t_lines = [
                 "package feature_test",
                 "",
@@ -544,16 +1361,33 @@ def generate_from_audit(
                 "",
                 f'\tclient.GetJSON("/api/{tbl}").AssertOK()',
                 f'\tclient.PostJSON("/api/{tbl}", map[string]any{{{", ".join(sample_valid_map)}}}).AssertCreated()',
-                f'\tclient.PostJSON("/api/{tbl}", map[string]any{{"{sample_invalid_field}": ""}}).AssertStatus(422)',
-                "}",
             ]
-            out_t = feat_test_dir / f"{pkg}_test.go"
-            out_t.write_text("\n".join(t_lines) + "\n", encoding="utf-8")
-            generated_files.append(out_t.relative_to(t_root).as_posix())
+            if req_fields:
+                t_lines.append(f'\tclient.PostJSON("/api/{tbl}", map[string]any{{"{req_fields[0]}": ""}}).AssertStatus(422)')
+            t_lines.append("}")
+            _write(f"tests/feature/{pkg}_test.go", "\n".join(t_lines) + "\n")
 
         if route_regs:
-            api_go = t_root / "routes" / "api.go"
-            api_go.parent.mkdir(parents=True, exist_ok=True)
+            gen_api_lines = [
+                "package routes",
+                "",
+                "import (",
+                '\t"go.laravel.com/routing"',
+                '\t"go.laravel.com/web"',
+                "",
+                *route_imports,
+                ")",
+                "",
+                "// RegisterGeneratedAPI mounts toolkit-generated API routes without overwriting routes/api.go.",
+                "func RegisterGeneratedAPI(route *routing.Router) {",
+                "\tapi := route.Middleware(web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {",
+                '\t\treturn next(r).WithHeader("Cache-Control", "no-cache, private").WithHeader("Access-Control-Allow-Origin", "*")',
+                "\t}))",
+                *route_regs,
+                "}",
+            ]
+            _write("routes/laravel_migrate_generated.go", "\n".join(gen_api_lines) + "\n")
+
             api_lines = [
                 "package routes",
                 "",
@@ -562,52 +1396,61 @@ def generate_from_audit(
                 '\t"go.laravel.com/config"',
                 '\t"go.laravel.com/routing"',
                 '\t"go.laravel.com/web"',
-                "",
-                *route_imports,
                 ")",
                 "",
                 "func API(route *routing.Router, cfg *config.Config) {",
                 '\troute.Get("/version", version)',
-                "\tapi := route.Middleware(web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {",
-                '\t\treturn next(r).WithHeader("Cache-Control", "no-cache, private").WithHeader("Access-Control-Allow-Origin", "*")',
-                "\t}))",
-                *route_regs,
+                "\tRegisterGeneratedAPI(route)",
                 "}",
                 "",
                 "func version(*web.Request) *web.Response {",
                 '\treturn web.JSON(map[string]string{"laravel": laravel.Version})',
                 "}",
             ]
-            api_go.write_text("\n".join(api_lines) + "\n", encoding="utf-8")
-            generated_files.append(api_go.relative_to(t_root).as_posix())
+            _write("routes/api.go", "\n".join(api_lines) + "\n")
 
         gofmt = shutil.which("gofmt")
         if gofmt and generated_files:
-            subprocess.run(
-                [gofmt, "-w", *[str(t_root / rel) for rel in generated_files if rel.endswith(".go")]],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+            go_paths = [str(t_root / rel) for rel in generated_files if rel.endswith(".go") and (t_root / rel).is_file()]
+            if go_paths:
+                subprocess.run([gofmt, "-w", *go_paths], check=False, capture_output=True, text=True)
+                for rel in generated_files:
+                    if rel.endswith(".go") and (t_root / rel).is_file():
+                        new_manifest[rel] = hashlib.sha256((t_root / rel).read_bytes()).hexdigest()
 
     else:
         # Rust native generator (`laravel-rust`)
-        mig_dir = t_root / "database" / "migrations"
-        mig_dir.mkdir(parents=True, exist_ok=True)
-        for idx, (tbl, meta) in enumerate(app_tables.items(), start=1):
+        created_so_far_rs: set[str] = {t for t in FRAMEWORK_MANAGED_TABLES if t in eff_tables}
+        deferred_fks_rs: list[tuple[str, dict[str, Any]]] = []
+        used_mig_stems_rs: set[str] = set()
+        for idx, tbl in enumerate(ordered_tables, start=1):
+            meta = ordered_app_tables[tbl]
             ts_stem = f"2026_12_05_{idx:06d}_create_{tbl}_table"
             for mf in mig_files:
                 stem = Path(mf).stem
-                if f"create_{tbl}_table" in stem or f"_{tbl}" in stem:
+                if stem not in used_mig_stems_rs and (f"create_{tbl}_table" in stem or stem.endswith(f"_{tbl}") or f"_{tbl}_" in stem):
                     ts_stem = stem
                     break
-            pk_set = set(meta.get("primary_key") or [])
-            fk_map: dict[str, dict[str, Any]] = {}
-            for fk in meta.get("foreign_keys") or []:
-                for fc in fk.get("columns") or ([fk["from"]] if fk.get("from") else []):
-                    fk_map[str(fc)] = fk
-            unique_cols = _extract_unique_cols(meta)
+            used_mig_stems_rs.add(ts_stem)
+            pk_cols = [str(c) for c in (meta.get("primary_key") or [])]
             cols = meta.get("columns") or {}
+            if not pk_cols and "id" in cols:
+                pk_cols = ["id"]
+
+            inline_fk_map_rs: dict[str, dict[str, Any]] = {}
+            for fk in _normalize_foreign_keys(meta):
+                if (
+                    len(fk["columns"]) == 1
+                    and len(fk["references"]) == 1
+                    and fk["table"] in created_so_far_rs
+                    and fk["table"] != tbl
+                    and not fk["deferrable"]
+                ):
+                    inline_fk_map_rs.setdefault(fk["columns"][0], fk)
+                else:
+                    deferred_fks_rs.append((tbl, fk))
+
+            unique_cols = _extract_unique_cols(meta)
             has_timestamps = "created_at" in cols and "updated_at" in cols
             r_lines = [
                 "use laravel::db::AnyTransaction;",
@@ -619,70 +1462,66 @@ def generate_from_audit(
             for col_name, col_meta in cols.items():
                 if has_timestamps and col_name in ("created_at", "updated_at"):
                     continue
-                r_lines.append(_render_rust_schema_column(col_name, col_meta, col_name in pk_set, fk_map, unique_cols))
+                r_lines.append(_render_rust_schema_column(col_name, col_meta, pk_cols, inline_fk_map_rs, unique_cols))
             if has_timestamps:
                 r_lines.append("            table.timestamps();")
-            r_lines.extend(["        })", "        .await", "}"])
-            out_mig = mig_dir / f"{ts_stem}.rs"
-            out_mig.write_text("\n".join(r_lines) + "\n", encoding="utf-8")
-            generated_files.append(out_mig.relative_to(t_root).as_posix())
+            if len(pk_cols) > 1:
+                r_lines.append(f"            table.primary(&[{', '.join(_go_escape(c) for c in pk_cols)}]);")
+            for ix in _extract_indexes(meta):
+                if ix["unique"] and len(ix["columns"]) == 1 and ix["columns"][0] in unique_cols:
+                    continue
+                if ix["unique"] and not ix["where"] and not ix["expressions"]:
+                    r_lines.append(f"            table.unique(&[{', '.join(_go_escape(c) for c in ix['columns'])}]);")
+                elif not ix["where"] and not ix["expressions"]:
+                    r_lines.append(f"            table.index(&[{', '.join(_go_escape(c) for c in ix['columns'])}]);")
+            r_lines.extend(["        })", "        .await?;", "    Ok(())", "}"])
+            _write(f"database/migrations/{ts_stem}.rs", "\n".join(r_lines) + "\n")
+            created_so_far_rs.add(tbl)
 
-        # Emit Rust models under src/models/ and update src/models/mod.rs
-        models_dir = t_root / "src" / "models"
-        models_dir.mkdir(parents=True, exist_ok=True)
-        mod_rs = models_dir / "mod.rs"
+        # Rust models
+        model_sources_rs: dict[str, dict[str, Any]] = dict(ordered_app_tables)
+        for tbl, ext in ext_framework_tables.items():
+            model_sources_rs[tbl] = ext["full_meta"]
+        mod_rs = t_root / "src" / "models" / "mod.rs"
         mod_exports = mod_rs.read_text(encoding="utf-8") if mod_rs.is_file() else ""
-        for tbl, meta in app_tables.items():
+        for tbl, meta in model_sources_rs.items():
             sing = _singular(tbl)
             m_name = _pascal_case(sing)
             pk_set = set(meta.get("primary_key") or [])
             cols = meta.get("columns") or {}
-            uses_ts = any(
-                "TIMESTAMP" in str(cm.get("type") or "").upper()
-                or "DATETIME" in str(cm.get("type") or "").upper()
-                or cn in ("created_at", "updated_at", "deleted_at")
-                for cn, cm in cols.items()
-            )
-            uses_dec = any(
-                "DECIMAL" in str(cm.get("type") or "").upper() or "NUMERIC" in str(cm.get("type") or "").upper()
-                for cm in cols.values()
-            )
-            rm_lines = ["use laravel::model::model;"]
-            if uses_dec:
-                rm_lines.append("use laravel::numeric::Decimal;")
-            if uses_ts:
-                rm_lines.append("use laravel::time::Timestamp;")
-            rm_lines.extend(["", "#[model]", f"pub struct {m_name} {{"])
+            imp_crates: set[str] = set()
+            r_fields: list[str] = []
             for cn, cm in cols.items():
-                rust_t, _ = _col_rust_type(cn, cm, cn in pk_set)
+                rust_t, f_imps = _col_rust_type(cn, cm, cn in pk_set)
+                imp_crates.update(f_imps)
                 if cm.get("default") is not None:
-                    rm_lines.append("    #[default]")
-                rm_lines.append(f"    pub {cn}: {rust_t},")
-            rm_lines.append("}")
-            out_rm = models_dir / f"{sing}.rs"
-            out_rm.write_text("\n".join(rm_lines) + "\n", encoding="utf-8")
-            generated_files.append(out_rm.relative_to(t_root).as_posix())
+                    r_fields.append("    #[default]")
+                r_fields.append(f"    pub {cn}: {rust_t},")
+            rm_lines = ["use laravel::model::model;"]
+            if "decimal" in imp_crates:
+                rm_lines.append("use laravel::numeric::Decimal;")
+            if "timestamp" in imp_crates:
+                rm_lines.append("use laravel::time::Timestamp;")
+            rm_lines.extend(["", "#[model]", f"pub struct {m_name} {{", *r_fields, "}"])
+            _write(f"src/models/{sing}.rs", "\n".join(rm_lines) + "\n")
             if f"pub mod {sing};" not in mod_exports:
                 mod_exports += f"\npub mod {sing};\npub use {sing}::{m_name};\n"
-        mod_rs.write_text(mod_exports.lstrip("\n"), encoding="utf-8")
-        generated_files.append(mod_rs.relative_to(t_root).as_posix())
+        _write("src/models/mod.rs", mod_exports.lstrip("\n"))
 
-        # Emit Rust API handlers, Valid<T>, transactions, routes & integration tests
-        res_tables = _detect_api_resources(inventory, app_tables)
-        handlers_dir = t_root / "src" / "http" / "handlers"
-        handlers_dir.mkdir(parents=True, exist_ok=True)
-        h_mod_rs = handlers_dir / "mod.rs"
+        # Rust handlers & routes
+        h_mod_rs = t_root / "src" / "http" / "handlers" / "mod.rs"
         h_mod_txt = h_mod_rs.read_text(encoding="utf-8") if h_mod_rs.is_file() else ""
         r_route_imports: list[str] = []
         r_route_regs: list[str] = []
-
         for tbl in res_tables:
-            meta = app_tables[tbl]
+            meta = ordered_app_tables[tbl]
             sing = _singular(tbl)
             m_name = _pascal_case(sing)
             mod_slug = re.sub(r"[^a-z0-9_]+", "_", tbl.lower()) or "items"
             cols = meta.get("columns") or {}
-            pk_set = set(meta.get("primary_key") or [])
+            pk_cols = [str(c) for c in (meta.get("primary_key") or [])]
+            pk_set = set(pk_cols)
+            order_col = pk_cols[0] if pk_cols else (next(iter(cols)) if cols else "id")
             unique_cols = _extract_unique_cols(meta)
             col_rules = _collect_rules_for_table(inventory, sing, tbl)
             writable_cols = [
@@ -693,34 +1532,51 @@ def generate_from_audit(
             has_dec = any("DECIMAL" in str(cm.get("type") or "").upper() or "NUMERIC" in str(cm.get("type") or "").upper() for _, cm in writable_cols)
             input_fields: list[str] = []
             sample_json_fields: list[str] = []
-            first_field = writable_cols[0][0] if writable_cols else "name"
+            req_rs_fields: list[str] = []
             for cn, cm in writable_cols:
-                rt, is_dec = _col_rust_type(cn, cm, False)
-                v_attrs: list[str] = []
                 raw_rs = col_rules.get(cn, [])
-                if bool(cm.get("notnull", True)) or "required" in raw_rs:
+                opt = ("nullable" in raw_rs) or ("sometimes" in raw_rs) or (not bool(cm.get("notnull", True)))
+                rt, is_dec = _col_rust_type(cn, cm, False, force_nullable=opt)
+                v_attrs: list[str] = []
+                ckind = _col_kind_flags(cn, cm)
+                is_numeric_col = ckind in ("int", "uint", "float", "decimal") or "integer" in raw_rs or "numeric" in raw_rs
+                if "required" in raw_rs:
                     v_attrs.append("required")
-                if any(r.startswith("min:") for r in raw_rs):
-                    min_raw = next(r.split(":", 1)[1] for r in raw_rs if r.startswith("min:"))
-                    min_m = re.match(r"-?\d+", min_raw)
-                    if min_m:
-                        v_attrs.append(f"min_value({min_m.group(0)})")
-                elif "INT" in str(cm.get("type") or "").upper():
-                    v_attrs.append("min_value(1)")
+                    req_rs_fields.append(cn)
+                if "filled" in raw_rs:
+                    v_attrs.append("filled")
+                if "present" in raw_rs:
+                    v_attrs.append("present")
+                if "prohibited" in raw_rs:
+                    v_attrs.append("prohibited")
+                for r in raw_rs:
+                    if r.startswith("min:"):
+                        min_m = re.match(r"-?\d+", r.split(":", 1)[1])
+                        if min_m:
+                            v_attrs.append(f"{'min_value' if is_numeric_col else 'min_length'}({min_m.group(0)})")
+                    elif r.startswith("max:"):
+                        max_m = re.match(r"-?\d+", r.split(":", 1)[1])
+                        if max_m:
+                            v_attrs.append(f"{'max_value' if is_numeric_col else 'max_length'}({max_m.group(0)})")
+                    elif r == "email":
+                        v_attrs.append("email")
+                    elif r == "uuid":
+                        v_attrs.append("uuid")
                 if cn in unique_cols or any(r.startswith("unique:") for r in raw_rs):
                     v_attrs.append(f"unique({m_name}::{cn})")
-                if not v_attrs:
-                    v_attrs.append("required")
-                input_fields.append(f"    #[validate({', '.join(v_attrs)})]")
+                if v_attrs:
+                    input_fields.append(f"    #[validate({', '.join(v_attrs)})]")
                 input_fields.append(f"    pub {cn}: {rt},")
-                if is_dec:
-                    sample_json_fields.append(f'"{cn}": "19.90"')
-                elif rt == "i64":
-                    sample_json_fields.append(f'"{cn}": 2')
-                elif rt == "bool":
-                    sample_json_fields.append(f'"{cn}": true')
-                else:
-                    sample_json_fields.append(f'"{cn}": "GEN-101"')
+                if not opt or "required" in raw_rs:
+                    base_rt = rt[7:-1] if rt.startswith("Option<") else rt
+                    if is_dec:
+                        sample_json_fields.append(f'"{cn}": "19.90"')
+                    elif base_rt in ("i64", "u64", "f64"):
+                        sample_json_fields.append(f'"{cn}": 2')
+                    elif base_rt == "bool":
+                        sample_json_fields.append(f'"{cn}": true')
+                    else:
+                        sample_json_fields.append(f'"{cn}": "GEN-101"')
 
             rh_lines = [
                 "use laravel::db;",
@@ -747,7 +1603,7 @@ def generate_from_audit(
                 ])
             rh_lines.extend([
                 "pub async fn index() -> laravel::Result<Response> {",
-                f'    let items: Vec<{m_name}> = {m_name}::query().order_by("id").get().await?;',
+                f'    let items: Vec<{m_name}> = {m_name}::query().order_by("{order_col}").get().await?;',
                 f'    Ok(Json(json!({{ "{tbl}": items }})).into_response())',
                 "}",
                 "",
@@ -764,9 +1620,7 @@ def generate_from_audit(
                 "    Ok(Created(item))",
                 "}",
             ])
-            out_rh = handlers_dir / f"{mod_slug}.rs"
-            out_rh.write_text("\n".join(rh_lines) + "\n", encoding="utf-8")
-            generated_files.append(out_rh.relative_to(t_root).as_posix())
+            _write(f"src/http/handlers/{mod_slug}.rs", "\n".join(rh_lines) + "\n")
             if f"pub mod {mod_slug};" not in h_mod_txt:
                 h_mod_txt += f"\npub mod {mod_slug};\n"
 
@@ -774,9 +1628,6 @@ def generate_from_audit(
             r_route_regs.append(f'        route.get("/{tbl}", {mod_slug}::index);')
             r_route_regs.append(f'        route.post("/{tbl}", {mod_slug}::store);')
 
-            # Native Rust feature test
-            rust_test_dir = t_root / "tests"
-            rust_test_dir.mkdir(parents=True, exist_ok=True)
             rt_lines = [
                 "use laravel::testing::prelude::*;",
                 "",
@@ -784,19 +1635,15 @@ def generate_from_audit(
                 f"async fn {mod_slug}_workflow_parity(app: Application) {{",
                 f'    app.get("/api/{tbl}").await.assert_ok();',
                 f'    app.post("/api/{tbl}").json(json!({{ {", ".join(sample_json_fields)} }})).await.assert_created();',
-                f'    app.post("/api/{tbl}").json(json!({{ "{first_field}": "" }})).await.assert_unprocessable();',
-                "}",
             ]
-            out_rt = rust_test_dir / f"{mod_slug}.rs"
-            out_rt.write_text("\n".join(rt_lines) + "\n", encoding="utf-8")
-            generated_files.append(out_rt.relative_to(t_root).as_posix())
+            if req_rs_fields:
+                rt_lines.append(f'    app.post("/api/{tbl}").json(json!({{ "{req_rs_fields[0]}": "" }})).await.assert_unprocessable();')
+            rt_lines.append("}")
+            _write(f"tests/{mod_slug}.rs", "\n".join(rt_lines) + "\n")
 
-        h_mod_rs.write_text(h_mod_txt.lstrip("\n"), encoding="utf-8")
-        generated_files.append(h_mod_rs.relative_to(t_root).as_posix())
+        _write("src/http/handlers/mod.rs", h_mod_txt.lstrip("\n"))
 
         if r_route_regs:
-            api_rs = t_root / "src" / "routes" / "api.rs"
-            api_rs.parent.mkdir(parents=True, exist_ok=True)
             api_lines = [
                 "use laravel::http::{Next, Request, Response, middleware};",
                 "use laravel::prelude::*;",
@@ -820,23 +1667,32 @@ def generate_from_audit(
                 "    route.fallback(async || laravel::abort(404));",
                 "}",
             ]
-            api_rs.write_text("\n".join(api_lines) + "\n", encoding="utf-8")
-            generated_files.append(api_rs.relative_to(t_root).as_posix())
+            _write("src/routes/api.rs", "\n".join(api_lines) + "\n")
 
         rustfmt = shutil.which("rustfmt")
         if rustfmt and generated_files:
-            subprocess.run(
-                [rustfmt, *[str(t_root / rel) for rel in generated_files if rel.endswith(".rs")]],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+            rs_paths = [str(t_root / rel) for rel in generated_files if rel.endswith(".rs") and (t_root / rel).is_file()]
+            if rs_paths:
+                subprocess.run([rustfmt, *rs_paths], check=False, capture_output=True, text=True)
+                for rel in generated_files:
+                    if rel.endswith(".rs") and (t_root / rel).is_file():
+                        new_manifest[rel] = hashlib.sha256((t_root / rel).read_bytes()).hexdigest()
+
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps({"schema_version": 1, "kind": kind, "files": new_manifest}, indent=2) + "\n", encoding="utf-8")
+    (stage_dir / "route-mapping.json").write_text(json.dumps({"routes": route_mappings}, indent=2) + "\n", encoding="utf-8")
 
     return {
         "kind": kind,
         "target_dir": str(t_root),
+        "staged_dir": str(stage_dir),
         "generated_files": sorted(generated_files),
-        "tables_migrated": sorted(app_tables.keys()),
+        "skipped_files": sorted(skipped_files),
+        "conflicts": conflicts,
+        "diffs": diffs,
+        "tables_migrated": sorted(list(ordered_app_tables.keys()) + list(ext_framework_tables.keys())),
+        "extended_framework_tables": sorted(ext_framework_tables.keys()),
+        "route_mappings": route_mappings,
     }
 
 
@@ -860,6 +1716,8 @@ def generate_sanctum_middleware(target_dir: Path | str, kind: str) -> dict[str, 
                     '\t"crypto/sha256"',
                     '\t"crypto/subtle"',
                     '\t"encoding/hex"',
+                    '\t"encoding/json"',
+                    '\t"slices"',
                     '\t"strconv"',
                     '\t"strings"',
                     "",
@@ -868,12 +1726,18 @@ def generate_sanctum_middleware(target_dir: Path | str, kind: str) -> dict[str, 
                     ")",
                     "",
                     "type sanctumTokenRow struct {",
-                    '\tTokenableID int64  `db:"tokenable_id"`',
-                    '\tToken       string `db:"token"`',
+                    '\tTokenableType string  `db:"tokenable_type"`',
+                    '\tTokenableID   int64   `db:"tokenable_id"`',
+                    '\tToken         string  `db:"token"`',
+                    '\tAbilities     *string `db:"abilities"`',
                     "}",
                     "",
-                    "// RequireSanctumBearer authenticates Laravel Sanctum `{id}|{plainText}` tokens against personal_access_tokens.",
-                    "func RequireSanctumBearer() web.Middleware {",
+                    "type sanctumUserCount struct {",
+                    '\tCnt int64 `db:"cnt"`',
+                    "}",
+                    "",
+                    "// RequireSanctumBearer authenticates Laravel Sanctum `{id}|{plainText}` tokens against personal_access_tokens and enforces optional abilities.",
+                    "func RequireSanctumBearer(requiredAbilities ...string) web.Middleware {",
                     "\treturn web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {",
                     '\t\tauthHdr := r.Header.Get("Authorization")',
                     '\t\tif !strings.HasPrefix(authHdr, "Bearer ") {',
@@ -890,7 +1754,7 @@ def generate_sanctum_middleware(target_dir: Path | str, kind: str) -> dict[str, 
                     "\t\t}",
                     "\t\trow, err := db.SelectOne[sanctumTokenRow](",
                     "\t\t\tr,",
-                    '\t\t\t"SELECT tokenable_id, token FROM personal_access_tokens WHERE id = ? AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)",',
+                    '\t\t\t"SELECT tokenable_type, tokenable_id, token, abilities FROM personal_access_tokens WHERE id = ? AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)",',
                     "\t\t\ttokenID,",
                     "\t\t)",
                     "\t\tif err != nil {",
@@ -900,6 +1764,25 @@ def generate_sanctum_middleware(target_dir: Path | str, kind: str) -> dict[str, 
                     "\t\tdigest := hex.EncodeToString(sum[:])",
                     "\t\tif subtle.ConstantTimeCompare([]byte(digest), []byte(strings.ToLower(row.Token))) != 1 {",
                     '\t\t\treturn web.JSON(map[string]string{"message": "Unauthenticated."}).WithStatus(401)',
+                    "\t\t}",
+                    '\t\tif strings.HasSuffix(row.TokenableType, "\\\\User") {',
+                    '\t\t\tuserCnt, uerr := db.SelectOne[sanctumUserCount](r, "SELECT COUNT(*) AS cnt FROM users WHERE id = ?", row.TokenableID)',
+                    "\t\t\tif uerr == nil && userCnt.Cnt == 0 {",
+                    '\t\t\t\treturn web.JSON(map[string]string{"message": "Unauthenticated."}).WithStatus(401)',
+                    "\t\t\t}",
+                    "\t\t}",
+                    "\t\tif len(requiredAbilities) > 0 {",
+                    "\t\t\tvar abilities []string",
+                    "\t\t\tif row.Abilities != nil && strings.TrimSpace(*row.Abilities) != \"\" {",
+                    "\t\t\t\t_ = json.Unmarshal([]byte(*row.Abilities), &abilities)",
+                    "\t\t\t}",
+                    '\t\t\tif !slices.Contains(abilities, "*") {',
+                    "\t\t\t\tfor _, reqAb := range requiredAbilities {",
+                    "\t\t\t\t\tif !slices.Contains(abilities, reqAb) {",
+                    '\t\t\t\t\t\treturn web.JSON(map[string]string{"message": "Invalid ability provided."}).WithStatus(403)',
+                    "\t\t\t\t\t}",
+                    "\t\t\t\t}",
+                    "\t\t\t}",
                     "\t\t}",
                     '\t\t_, _ = db.Exec(r, "UPDATE personal_access_tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?", tokenID)',
                     "\t\treturn next(r)",
@@ -1016,9 +1899,15 @@ def main(argv: list[str] | None = None) -> int:
     p_gen.add_argument("--audit-dir", required=True)
     p_gen.add_argument("--target", required=True)
     p_gen.add_argument("--kind", required=True, choices=["go", "rust"])
+    p_gen.add_argument("--allow-overwrite", action="store_true", help="Backup and overwrite existing target files when approved.")
 
     args = parser.parse_args(argv)
-    res = generate_from_audit(Path(args.audit_dir), Path(args.target), args.kind)
+    res = generate_from_audit(
+        Path(args.audit_dir),
+        Path(args.target),
+        args.kind,
+        allow_overwrite=args.allow_overwrite,
+    )
     print(json.dumps(res, indent=2))
     return 0
 
