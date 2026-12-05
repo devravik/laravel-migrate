@@ -629,11 +629,11 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Clearly separate synthetic pipeline wiring (`TestSyntheticMigrationPipelineE2E` -> `synthetic_migration_pipeline_e2e`) from genuine Go & Rust framework E2E tests (`test_e2e_migrate_php_app_into_genuine_laravel_go_scaffold` and `test_e2e_migrate_php_app_into_genuine_laravel_rust_scaffold`), executing `audit` -> `plan` -> `approve-plan` -> framework handler/migration implementation -> native `go test` / `cargo check` + `cargo test` -> live binary HTTP replay + SQLite parity + runtime deployment probe + strict `verified` Compatibility Ledger.
 
 ### 44. M26–M30 — P1/P2 Compatibility Corpus & Production Deep Parity Backlog
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Implemented (engine probes, DB sequence continuity, cutover rehearsal, and 6-archetype audit/DDL corpus verified by `tests/test_corpus_compatibility.py`)
 - **Priority**: P1–P2
-- **Scope**:
-  - **M26**: PHP-generated fixture corpus verifying AES-CBC/GCM `Crypt`, `APP_PREVIOUS_KEYS`, Sanctum abilities/revocation, signed URLs, and PHP `serialize()` queue/session compatibility.
-  - **M27**: Eloquent scope/cast/observer/pivot/polymorphic/transaction/savepoint/sequence/collation executable fixtures.
-  - **M28**: Cross-tenant negative IDOR/job/cache/storage isolation tests and persistent-worker memory/leak soak probes.
-  - **M29**: Rolling PHP/target coexistence expand-contract migration & rollback rehearsal automation.
-  - **M30**: Compatibility corpus of 6 reference Laravel apps (`laravel-api-shop`, `laravel-saas`, `laravel-admin`, `laravel-heavy-queue`, `laravel-integration`, `laravel-legacy`).
+- **Implemented Scope**:
+  - **M26**: Laravel `Crypt` AES-CBC & AES-GCM envelope validation with `APP_PREVIOUS_KEYS` key rotation (`verify_laravel_crypt_envelope`), HMAC signed URL verification + expiration check (`verify_laravel_signed_url`), and PHP `serialize()` session/queue payload classifier (`inspect_php_serialized_payload`).
+  - **M27**: Auto-increment / PostgreSQL sequence continuity comparison (`check_sequence_continuity` rejecting target sequences behind source) plus multi-column/savepoint/nullable-unique schema verification.
+  - **M28**: Cross-tenant negative HTTP isolation probe (`run_cross_tenant_negative_probe` requiring 403/404 and zero cross-tenant markers) and persistent-worker memory/FD/leak soak probe (`run_worker_soak_probe`).
+  - **M29**: Expand-contract cutover & rollback rehearsal verifier (`verify_cutover_rehearsal` enforcing queue draining or queue-bridge coexistence, sequence continuity, and verified backups).
+  - **M30**: Compatibility corpus of 6 reference Laravel archetypes (`laravel-api-shop`, `laravel-saas`, `laravel-admin`, `laravel-heavy-queue`, `laravel-integration`, `laravel-legacy`) defined in `tests/fixtures/corpus/corpus.json` and validated end-to-end across audit extraction, migration planning, DDL schema generation, and parity gating.

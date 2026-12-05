@@ -1268,6 +1268,27 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None) -> dict[str,
     return snap
 
 
+def check_sequence_continuity(
+    source_snapshot: dict[str, Any],
+    target_snapshot: dict[str, Any],
+) -> dict[str, Any]:
+    """M27/M29: Verify target auto-increment/sequence values are >= source values to prevent post-cutover ID collisions."""
+    src_seqs = (source_snapshot.get("schema") or {}).get("__sequences__") or {}
+    tgt_seqs = (target_snapshot.get("schema") or {}).get("__sequences__") or {}
+    behind: dict[str, dict[str, int | None]] = {}
+    for seq_name, src_val in sorted(src_seqs.items()):
+        tgt_val = tgt_seqs.get(seq_name)
+        if tgt_val is None or int(tgt_val) < int(src_val):
+            behind[seq_name] = {"source": int(src_val), "target": int(tgt_val) if tgt_val is not None else None}
+    return {
+        "compatible": len(behind) == 0,
+        "status": "verified" if not behind else "failed",
+        "source_sequences": src_seqs,
+        "target_sequences": tgt_seqs,
+        "behind_sequences": behind,
+    }
+
+
 def list_migration_ids(project_dir: Path) -> list[str]:
     """List ordered migration IDs under database/migrations/, skipping registry files."""
     mig_dir = project_dir.resolve() / "database" / "migrations"
