@@ -31,32 +31,93 @@ REQUIRED_DEPLOYMENT_FILES = (
 SECRET_KEY_RE = re.compile(r"(KEY|SECRET|PASSWORD|PASS|TOKEN|CREDENTIAL|PRIVATE)", re.IGNORECASE)
 
 
-def _render_dockerfile(kind: str, app_name: str) -> str:
+def _detect_toolchain_and_assets(target_dir: Path, kind: str) -> dict[str, Any]:
+    """Inspect target go.mod / Cargo.toml / rust-toolchain.toml / runtime dirs instead of guessing versions."""
+    go_version = "1.25"
+    rust_version = "1.85"
+    if kind == "go":
+        go_mod = target_dir / "go.mod"
+        if go_mod.is_file():
+            m = re.search(r"^\s*go\s+(\d+\.\d+)(?:\.\d+)?", go_mod.read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
+            if m:
+                go_version = m.group(1)
+    else:
+        for rt_file in (target_dir / "rust-toolchain.toml", target_dir / "rust-toolchain"):
+            if rt_file.is_file():
+                m = re.search(r'channel\s*=\s*["\'](\d+\.\d+(?:\.\d+)?)["\']', rt_file.read_text(encoding="utf-8", errors="replace"))
+                if m:
+                    rust_version = m.group(1)
+                    break
+        cargo = target_dir / "Cargo.toml"
+        if rust_version == "1.85" and cargo.is_file():
+            m = re.search(r'rust-version\s*=\s*["\'](\d+\.\d+(?:\.\d+)?)["\']', cargo.read_text(encoding="utf-8", errors="replace"))
+            if m:
+                rust_version = m.group(1)
+
+    has_package_json = (target_dir / "package.json").is_file()
+    runtime_dirs = [d for d in ("resources", "database", "config", "public") if (target_dir / d).is_dir()]
+    return {
+        "go_version": go_version,
+        "rust_version": rust_version,
+        "has_package_json": has_package_json,
+        "runtime_dirs": runtime_dirs,
+    }
+
+
+def _render_dockerfile(
+    kind: str,
+    app_name: str,
+    toolchain: dict[str, Any] | None = None,
+    has_vite: bool = False,
+) -> str:
+    tc = toolchain or {"go_version": "1.25", "rust_version": "1.85", "has_package_json": False, "runtime_dirs": []}
+    asset_stage = ""
+    copy_vite = ""
+    if has_vite and tc.get("has_package_json"):
+        asset_stage = (
+            "FROM node:22-bookworm-slim AS frontend\n"
+            "WORKDIR /app\n"
+            "COPY package.json package-lock.json* ./\n"
+            "RUN npm ci\n"
+            "COPY . .\n"
+            "RUN npm run build\n\n"
+        )
+        copy_vite = "COPY --from=frontend /app/public/build ./public/build\n"
+
     if kind == "go":
         return (
-            "FROM golang:1.26-bookworm AS builder\n"
+            asset_stage
+            + f"FROM golang:{tc['go_version']}-bookworm AS builder\n"
             "WORKDIR /app\n"
-            "COPY go.mod go.sum ./\n"
+            "COPY go.mod go.sum* ./\n"
             "RUN go mod download\n"
             "COPY . .\n"
             f"RUN CGO_ENABLED=0 go build -o /out/{app_name} .\n\n"
             "FROM gcr.io/distroless/base-debian12\n"
             "WORKDIR /app\n"
             f"COPY --from=builder /out/{app_name} /usr/local/bin/{app_name}\n"
-            "EXPOSE 8080\n"
+            + copy_vite
+            + "EXPOSE 8080\n"
             f'ENTRYPOINT ["/usr/local/bin/{app_name}"]\n'
         )
+
+    copy_dirs = "".join(f"COPY {d} ./{d}\n" for d in tc.get("runtime_dirs") or ())
+    copy_runtime_dirs = "".join(f"COPY --from=builder /app/{d} ./{d}\n" for d in tc.get("runtime_dirs") or ())
     return (
-        "FROM rust:1.85-bookworm AS builder\n"
+        asset_stage
+        + f"FROM rust:{tc['rust_version']}-bookworm AS builder\n"
         "WORKDIR /app\n"
-        "COPY Cargo.toml Cargo.lock ./\n"
+        "COPY Cargo.toml Cargo.lock* ./\n"
         "COPY src ./src\n"
-        "RUN cargo build --release\n\n"
+        + copy_dirs
+        + "RUN cargo build --release\n\n"
         "FROM debian:bookworm-slim\n"
         "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*\n"
         "WORKDIR /app\n"
         f"COPY --from=builder /app/target/release/{app_name} /usr/local/bin/{app_name}\n"
-        "EXPOSE 8080\n"
+        + copy_runtime_dirs
+        + copy_vite
+        + "EXPOSE 8080\n"
         f'ENTRYPOINT ["/usr/local/bin/{app_name}"]\n'
     )
 
@@ -83,13 +144,14 @@ def _render_compose(app_name: str, db_driver: str) -> str:
             "      MYSQL_ROOT_PASSWORD: change_me_root\n"
         )
     return (
+        "# Copy deployment/production.env.example to .env and populate real secrets before starting.\n"
         "services:\n"
         "  app:\n"
         "    build:\n"
         "      context: ..\n"
         "      dockerfile: deployment/Dockerfile\n"
         "    env_file:\n"
-        "      - production.env.example\n"
+        "      - .env\n"
         "    ports:\n"
         '      - "8080:8080"\n'
         "    stop_grace_period: 30s\n"
@@ -97,6 +159,8 @@ def _render_compose(app_name: str, db_driver: str) -> str:
         "    build:\n"
         "      context: ..\n"
         "      dockerfile: deployment/Dockerfile\n"
+        "    env_file:\n"
+        "      - .env\n"
         '    command: ["queue:work"]\n'
         "    stop_grace_period: 60s\n"
         "  redis:\n"
@@ -267,9 +331,12 @@ def generate_deployment_artifacts(
         else "# Schedule runner entrypoint\n"
     )
 
+    toolchain = _detect_toolchain_and_assets(target_dir.resolve(), kind)
+    has_vite = bool(((inv or {}).get("frontend_stack") or {}).get("uses_vite"))
+
     dep_dir = target_dir.resolve() / "deployment"
     files_to_write: dict[str, str] = {
-        "Dockerfile": _render_dockerfile(kind, app_name),
+        "Dockerfile": _render_dockerfile(kind, app_name, toolchain=toolchain, has_vite=has_vite),
         "docker-compose.yml": _render_compose(app_name, db_driver),
         "production.env.example": _render_env_example(
             env_keys,
@@ -359,6 +426,8 @@ def _scan_observability(root: Path, dep_dir: Path) -> dict[str, Any]:
 
     has_health_route = False
     has_structured_logging = False
+    has_queue_work = False
+    has_schedule_run = False
     for path in root.rglob("*"):
         if not path.is_file() or path.suffix not in (".go", ".rs"):
             continue
@@ -369,11 +438,17 @@ def _scan_observability(root: Path, dep_dir: Path) -> dict[str, Any]:
             has_health_route = True
         if any(tok in text for tok in ("log/slog", "slog.", "tracing::", "env_logger", "prometheus", "/metrics")):
             has_structured_logging = True
+        if "queue:work" in text:
+            has_queue_work = True
+        if "schedule:run" in text:
+            has_schedule_run = True
 
     return {
         "health_check_script_configured": health_script_ok,
         "target_health_route_detected": has_health_route,
         "structured_logging_or_metrics_detected": has_structured_logging,
+        "queue_work_subcommand_detected": has_queue_work,
+        "schedule_run_subcommand_detected": has_schedule_run,
     }
 
 
@@ -399,13 +474,24 @@ def verify_deployment(
                 if SECRET_KEY_RE.search(key_name) and v.strip():
                     leaked_secrets.append(key_name)
 
+    compose_uses_example_env = False
+    compose_file = dep_dir / "docker-compose.yml"
+    if compose_file.is_file():
+        compose_text = compose_file.read_text(encoding="utf-8", errors="replace")
+        compose_uses_example_env = bool(
+            re.search(r"^\s*-?\s*(?:env_file:\s*)?production\.env\.example\b", compose_text, re.MULTILINE)
+        )
+
     missing_required_env_keys: list[str] = []
+    expected_subcommands: dict[str, bool] = {}
     if audit_inventory_json and audit_inventory_json.is_file() and env_ex.is_file():
         inv = json.loads(audit_inventory_json.read_text(encoding="utf-8"))
         enc = ((inv.get("data_compatibility") or {}).get("encryption")) or {}
         if enc.get("encrypted_model_fields") or enc.get("crypt_call_files"):
             if "APP_KEY" not in present_env_keys:
                 missing_required_env_keys.append("APP_KEY")
+        expected_subcommands["queues_expected"] = bool(inv.get("job_details"))
+        expected_subcommands["schedules_expected"] = bool(inv.get("schedules"))
 
     observability = _scan_observability(root, dep_dir)
     ready = (
@@ -413,6 +499,7 @@ def verify_deployment(
         and php_check["independent"]
         and not leaked_secrets
         and not missing_required_env_keys
+        and not compose_uses_example_env
         and observability["health_check_script_configured"]
     )
     return {
@@ -423,6 +510,8 @@ def verify_deployment(
         "php_findings": php_check["findings"],
         "secret_values_in_env_example": leaked_secrets,
         "missing_required_env_keys": missing_required_env_keys,
+        "compose_uses_example_env": compose_uses_example_env,
+        "expected_subcommands": expected_subcommands,
         "observability": observability,
     }
 

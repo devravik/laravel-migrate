@@ -408,7 +408,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Adversarial bash/symlink bypass attempts targeting PHP source or unapproved target directories are reliably blocked by `safety-guard.py`.
 
 ### 27. M9 — Target-Aware Deployment & Framework Evidence (`generator.py`, `state_manager.py`, `skills/migrate/SKILL.md`)
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — derived Go/Rust toolchain versions (`go.mod`, `Cargo.toml`/`rust-toolchain.toml`), Vite frontend & runtime asset stages in `Dockerfile`, switched Compose runtime `env_file` to `.env`, scanned target subcommands (`queue:work`, `schedule:run`), and added `record-framework-evidence` in `state_manager.py`.
 - **Priority**: High
 - **Target Files**:
   - `engine/deployment-generator/generator.py`

@@ -31,6 +31,10 @@ Implement planned features incrementally into the target Laravel Go or Laravel R
 2. **Load native target guidance**:
    - Read `<target_path>/AGENTS.md` and the full `SKILL.md` for every mapped skill in `<target_path>/.agents/skills/`.
    - Re-read version-matched framework docs inside `<target_path>` whenever an API is uncertain.
+   - Persist per-feature instruction evidence before/after writing each slice:
+     ```bash
+     python3 <plugin-root>/engine/checkpoint-manager/state_manager.py record-framework-evidence --workspace . --feature <feature_id> --framework <laravel-go|laravel-rust> --framework-version <ver> --instruction AGENTS.md --instruction "<skill>/SKILL.md" --reviewed
+     ```
 3. **Implement a complete vertical slice** following `targets/<go|rust>/architecture-rules.md` and `references/pragmatic-solid.md`:
    - When implementing `database_migrations` (priority 1), read the target's `database-and-models` skill and replicate all historical PHP migrations from `.laravel-migrate/audit/database.json` (`migration_history`) into target `database/migrations/` in exact chronological order, preserving migration IDs/timestamps (`YYYY_MM_DD_NNNNNN_name`) so fresh `laravel migrate` builds the identical schema and existing production databases seamlessly accept new migrations.
    - Routes, resource handlers, request validation, authorization policies, domain operations/services, models, migrations/schema bindings, jobs/events, and frontend pages.

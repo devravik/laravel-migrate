@@ -289,7 +289,12 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             inv_path = mig / "audit" / "inventory.json"
             inv_data = json.loads(inv_path.read_text(encoding="utf-8"))
             inv_data["job_details"] = [{"file": "app/Jobs/SendMail.php", "queued": True, "queue": "emails"}]
+            inv_data["frontend_stack"] = {"uses_vite": True}
             inv_path.write_text(json.dumps(inv_data), encoding="utf-8")
+
+            (rust_app / "Cargo.toml").write_text('[package]\nname = "enterprise"\nrust-version = "1.87"\n', encoding="utf-8")
+            (rust_app / "package.json").write_text('{"name":"enterprise"}\n', encoding="utf-8")
+            (rust_app / "resources").mkdir(exist_ok=True)
 
             deploy_mod.generate_deployment_artifacts(
                 rust_app,
@@ -312,19 +317,46 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertIn("Verify queues (`emails`) are idle during cutover.", cutover_text)
             self.assertIn("compare-applied-migrations", cutover_text)
             ci_text = (rust_app / "deployment" / "ci" / "ci.yml").read_text(encoding="utf-8")
+            dockerfile_text = (rust_app / "deployment" / "Dockerfile").read_text(encoding="utf-8")
+            compose_text = (rust_app / "deployment" / "docker-compose.yml").read_text(encoding="utf-8")
             self.assertIn("cargo clippy", ci_text)
             self.assertIn("cargo test", ci_text)
+            self.assertIn("FROM rust:1.87-bookworm", dockerfile_text)
+            self.assertIn("AS frontend", dockerfile_text)
+            self.assertIn("COPY --from=builder /app/resources ./resources", dockerfile_text)
+            self.assertNotIn("- production.env.example", compose_text)
+            self.assertIn("- .env", compose_text)
 
             (rust_app / "src").mkdir()
             (rust_app / "src" / "main.rs").write_text(
-                'fn routes() { let h = "/up"; tracing::info!("started"); }\n',
+                'fn routes() { let h = "/up"; let c = ["queue:work", "schedule:run"]; tracing::info!("started"); }\n',
                 encoding="utf-8",
             )
             dep_ver = deploy_mod.verify_deployment(rust_app, audit_inventory_json=inv_path)
             self.assertTrue(dep_ver["ready"])
+            self.assertFalse(dep_ver["compose_uses_example_env"])
             self.assertTrue(dep_ver["observability"]["health_check_script_configured"])
             self.assertTrue(dep_ver["observability"]["target_health_route_detected"])
             self.assertTrue(dep_ver["observability"]["structured_logging_or_metrics_detected"])
+            self.assertTrue(dep_ver["observability"]["queue_work_subcommand_detected"])
+            self.assertTrue(dep_ver["observability"]["schedule_run_subcommand_detected"])
+
+            # Verify per-feature framework instruction evidence persistence
+            state_mod.init_workspace(ws, source_path=php_app, rust_target=rust_app, active_target="rust")
+            state_mod.record_framework_evidence(
+                ws,
+                feature_id="webhooks",
+                framework="laravel-rust",
+                framework_version="0.2",
+                loaded_instructions=["AGENTS.md", "queues-and-workflows/SKILL.md"],
+                documentation_references=["docs/queues.md"],
+                implementation_reviewed=True,
+            )
+            st_loaded = state_mod.load_state(ws)
+            self.assertEqual(
+                st_loaded["framework_evidence"]["webhooks"]["loaded_instructions"],
+                ["AGENTS.md", "queues-and-workflows/SKILL.md"],
+            )
 
             # Verify parity_report picks up cutover checks and fails overall status if applied-migrations fails
             ver_dir = mig / "verification"

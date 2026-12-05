@@ -404,6 +404,33 @@ def check_plan_gate(workspace: Path, target: str | None = None) -> dict[str, Any
     return {"allowed": True, "reason": "", "pending_scope_changes": []}
 
 
+def record_framework_evidence(
+    workspace: Path,
+    feature_id: str,
+    framework: str,
+    framework_version: str,
+    loaded_instructions: list[str],
+    documentation_references: list[str] | None = None,
+    implementation_reviewed: bool = True,
+) -> dict[str, Any]:
+    """Persist auditable per-feature Framework Intelligence instruction evidence."""
+    ws = workspace.resolve()
+    state = load_state(ws)
+    evidence = state.setdefault("framework_evidence", {})
+    evidence[feature_id] = {
+        "feature": feature_id,
+        "framework": framework,
+        "framework_version": framework_version,
+        "loaded_instructions": sorted({str(x) for x in loaded_instructions if str(x).strip()}),
+        "documentation_references": sorted({str(x) for x in (documentation_references or []) if str(x).strip()}),
+        "implementation_reviewed": bool(implementation_reviewed),
+        "updated_at": utc_now(),
+    }
+    state["updated_at"] = utc_now()
+    atomic_write_json(ws / ".laravel-migrate" / "state.json", state)
+    return state
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Manage .laravel-migrate persistent state.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -465,6 +492,15 @@ def main(argv: list[str] | None = None) -> int:
     p_gate.add_argument("--workspace", default=".")
     p_gate.add_argument("--target", choices=["go", "rust"])
 
+    p_fwe = sub.add_parser("record-framework-evidence", help="Record per-feature loaded target skill instructions.")
+    p_fwe.add_argument("--workspace", default=".")
+    p_fwe.add_argument("--feature", required=True)
+    p_fwe.add_argument("--framework", required=True, choices=["laravel-go", "laravel-rust"])
+    p_fwe.add_argument("--framework-version", required=True)
+    p_fwe.add_argument("--instruction", action="append", default=[])
+    p_fwe.add_argument("--doc-ref", action="append", default=[])
+    p_fwe.add_argument("--reviewed", action="store_true")
+
     args = parser.parse_args(argv)
     ws = Path(args.workspace)
 
@@ -514,6 +550,16 @@ def main(argv: list[str] | None = None) -> int:
         res = check_plan_gate(ws, target=args.target)
         print(json.dumps(res, indent=2))
         return 0 if res["allowed"] else 1
+    elif args.command == "record-framework-evidence":
+        res = record_framework_evidence(
+            ws,
+            feature_id=args.feature,
+            framework=args.framework,
+            framework_version=args.framework_version,
+            loaded_instructions=args.instruction,
+            documentation_references=args.doc_ref,
+            implementation_reviewed=args.reviewed,
+        )
     else:
         return 1
 
