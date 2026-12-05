@@ -621,6 +621,92 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_applied_migrations_table_reconciliation_sqlite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            src_db = ws / "src.sqlite"
+            tgt_db = ws / "tgt.sqlite"
+            php_dir = ws / "php"
+            go_dir = ws / "go"
+            (php_dir / "database" / "migrations").mkdir(parents=True)
+            (go_dir / "database" / "migrations").mkdir(parents=True)
+            (php_dir / "database" / "migrations" / "2021_01_01_000000_create_users_table.php").write_text("<?php\n", encoding="utf-8")
+            (php_dir / "database" / "migrations" / "2022_05_10_000000_add_role_to_users.php").write_text("<?php\n", encoding="utf-8")
+            (go_dir / "database" / "migrations" / "2021_01_01_000000_create_users_table.go").write_text("package m\n", encoding="utf-8")
+            (go_dir / "database" / "migrations" / "2022_05_10_000000_add_role_to_users.go").write_text("package m\n", encoding="utf-8")
+
+            for db_path, include_second in ((src_db, True), (tgt_db, True)):
+                conn = sqlite3.connect(db_path)
+                conn.execute("CREATE TABLE migrations (id INTEGER PRIMARY KEY, migration TEXT, batch INTEGER)")
+                conn.execute("INSERT INTO migrations (migration, batch) VALUES ('2021_01_01_000000_create_users_table', 1)")
+                if include_second:
+                    conn.execute("INSERT INTO migrations (migration, batch) VALUES ('2022_05_10_000000_add_role_to_users', 1)")
+                conn.commit()
+                conn.close()
+
+            src_snap = ws / "src-snap.json"
+            tgt_snap = ws / "tgt-snap.json"
+            db_mod.snapshot_sqlite(src_db, src_snap)
+            db_mod.snapshot_sqlite(tgt_db, tgt_snap)
+
+            out_ok = ws / "applied-ok.json"
+            rc_ok = db_mod.main(
+                [
+                    "compare-applied-migrations",
+                    "--source",
+                    str(src_snap),
+                    "--target",
+                    str(tgt_snap),
+                    "--source-dir",
+                    str(php_dir),
+                    "--output",
+                    str(out_ok),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            ok_data = json.loads(out_ok.read_text(encoding="utf-8"))
+            self.assertTrue(ok_data["compatible"])
+            self.assertEqual(ok_data["missing_in_target_db"], [])
+
+            # Remove second row in target DB -> must fail both compare-applied-migrations and compare-migrations with snapshots
+            conn = sqlite3.connect(tgt_db)
+            conn.execute("DELETE FROM migrations WHERE migration = '2022_05_10_000000_add_role_to_users'")
+            conn.commit()
+            conn.close()
+            db_mod.snapshot_sqlite(tgt_db, tgt_snap)
+
+            out_bad = ws / "applied-bad.json"
+            rc_bad = db_mod.main(
+                [
+                    "compare-applied-migrations",
+                    "--source",
+                    str(src_snap),
+                    "--target",
+                    str(tgt_snap),
+                    "--output",
+                    str(out_bad),
+                ]
+            )
+            self.assertEqual(rc_bad, 1)
+            bad_data = json.loads(out_bad.read_text(encoding="utf-8"))
+            self.assertFalse(bad_data["compatible"])
+            self.assertEqual(bad_data["missing_in_target_db"], ["2022_05_10_000000_add_role_to_users"])
+
+            rc_mig_bad = db_mod.main(
+                [
+                    "compare-migrations",
+                    "--source-dir",
+                    str(php_dir),
+                    "--target-dir",
+                    str(go_dir),
+                    "--source-snapshot",
+                    str(src_snap),
+                    "--target-snapshot",
+                    str(tgt_snap),
+                ]
+            )
+            self.assertEqual(rc_mig_bad, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

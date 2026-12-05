@@ -545,6 +545,80 @@ def verify_migration_history(
     }
 
 
+def extract_applied_migrations(
+    snapshot: dict[str, Any],
+    table_name: str = "migrations",
+) -> list[dict[str, Any]]:
+    """Extract normalized applied migration rows from a DB snapshot."""
+    data = snapshot.get("data") or {}
+    rows = data.get(table_name)
+    if rows is None:
+        for alt in ("migrations", "schema_migrations"):
+            if alt in data:
+                rows = data[alt]
+                break
+    records: list[dict[str, Any]] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        mig_name = (
+            row.get("migration")
+            or row.get("name")
+            or row.get("version")
+            or row.get("id")
+        )
+        if mig_name is None:
+            continue
+        records.append(
+            {
+                "migration": Path(str(mig_name)).stem,
+                "batch": row.get("batch"),
+                "id": row.get("id"),
+            }
+        )
+    return records
+
+
+def compare_applied_migrations(
+    source_snapshot: dict[str, Any],
+    target_snapshot: dict[str, Any],
+    source_file_ids: list[str] | None = None,
+    table_name: str = "migrations",
+) -> dict[str, Any]:
+    """Compare applied rows in `migrations` table between source PHP DB and target DB."""
+    src_rows = extract_applied_migrations(source_snapshot, table_name=table_name)
+    tgt_rows = extract_applied_migrations(target_snapshot, table_name=table_name)
+    src_ids = [r["migration"] for r in src_rows]
+    tgt_ids = [r["migration"] for r in tgt_rows]
+
+    src_set = set(src_ids)
+    tgt_set = set(tgt_ids)
+    missing_in_target_db = [m for m in src_ids if m not in tgt_set]
+    extra_in_target_db = [m for m in tgt_ids if m not in src_set]
+    order_preserved = [m for m in src_ids if m in tgt_set] == [m for m in tgt_ids if m in src_set]
+
+    unrecorded_source_files: list[str] = []
+    if source_file_ids:
+        unrecorded_source_files = [m for m in source_file_ids if m not in tgt_set]
+
+    compatible = (
+        bool(src_ids)
+        and not missing_in_target_db
+        and order_preserved
+        and not unrecorded_source_files
+    )
+    return {
+        "compatible": compatible,
+        "table": table_name,
+        "source_applied": src_ids,
+        "target_applied": tgt_ids,
+        "missing_in_target_db": missing_in_target_db,
+        "extra_in_target_db": extra_in_target_db,
+        "unrecorded_source_files": unrecorded_source_files,
+        "order_preserved": order_preserved,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Database snapshot and continuity comparator.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -588,7 +662,16 @@ def main(argv: list[str] | None = None) -> int:
     p_mig = sub.add_parser("compare-migrations", help="Compare chronological migration history between PHP and Go/Rust.")
     p_mig.add_argument("--source-dir", required=True)
     p_mig.add_argument("--target-dir", required=True)
+    p_mig.add_argument("--source-snapshot")
+    p_mig.add_argument("--target-snapshot")
     p_mig.add_argument("--output")
+
+    p_app = sub.add_parser("compare-applied-migrations", help="Compare applied `migrations` table rows in source vs target DB snapshots.")
+    p_app.add_argument("--source", required=True)
+    p_app.add_argument("--target", required=True)
+    p_app.add_argument("--source-dir")
+    p_app.add_argument("--table", default="migrations")
+    p_app.add_argument("--output")
 
     args = parser.parse_args(argv)
     if args.command == "snapshot-sqlite":
@@ -632,7 +715,32 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "compare-migrations":
         src_ids = list_migration_ids(Path(args.source_dir))
         tgt_ids = list_migration_ids(Path(args.target_dir))
-        res = verify_migration_history(src_ids, tgt_ids)
+        src_applied = None
+        tgt_applied = None
+        if args.source_snapshot and args.target_snapshot:
+            s_snap = json.loads(Path(args.source_snapshot).read_text(encoding="utf-8"))
+            t_snap = json.loads(Path(args.target_snapshot).read_text(encoding="utf-8"))
+            src_applied = [r["migration"] for r in extract_applied_migrations(s_snap)]
+            tgt_applied = [r["migration"] for r in extract_applied_migrations(t_snap)]
+        res = verify_migration_history(src_ids, tgt_ids, source_applied=src_applied, target_applied=tgt_applied)
+        encoded = json.dumps(res, indent=2) + "\n"
+        if args.output:
+            out_p = Path(args.output)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(encoded, encoding="utf-8")
+        print(encoded.strip())
+        return 0 if res["compatible"] else 1
+
+    if args.command == "compare-applied-migrations":
+        s_snap = json.loads(Path(args.source).read_text(encoding="utf-8"))
+        t_snap = json.loads(Path(args.target).read_text(encoding="utf-8"))
+        src_file_ids = list_migration_ids(Path(args.source_dir)) if args.source_dir else None
+        res = compare_applied_migrations(
+            s_snap,
+            t_snap,
+            source_file_ids=src_file_ids,
+            table_name=args.table,
+        )
         encoded = json.dumps(res, indent=2) + "\n"
         if args.output:
             out_p = Path(args.output)

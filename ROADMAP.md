@@ -271,7 +271,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Unit tests prove `runner.py` catches Go-style `null` vs `[]` slices, decimal formatting loss, missing `422` validation keys, and header mismatches while passing exact Laravel-equivalent JSON/headers.
 
 ### 18. Applied `migrations` Table Reconciliation & Reference Seeder Parity
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — added `extract_applied_migrations`, `compare_applied_migrations`, and `compare-applied-migrations` CLI in `compare_database.py`, `reference_seeders` planning in `planner.py`, and unit tests.
 - **Priority**: High
 - **Target Files**:
   - `engine/database-comparator/compare_database.py`

@@ -342,6 +342,17 @@ def generate_migration_plan(
             )
         )
 
+    seeder_details = list(inventory.get("seeder_details") or [])
+    reference_seeders = [s for s in seeder_details if s.get("kind") == "reference"]
+    if reference_seeders:
+        ref_files = [str(s["file"]) for s in reference_seeders if s.get("file")]
+        t_files = (
+            ["database/seeders/", "tests/feature/"]
+            if target_kind == "go"
+            else ["src/database/seeders/", "tests/"]
+        )
+        subsystem_specs.append(("reference_seeders", ref_files, ["database-and-models"], t_files))
+
     for sub_name, sub_files, skill_hints, sub_targets in subsystem_specs:
         filtered_skills = [s for s in skill_hints if s in discovered_skill_names] or discovered_skill_names
         sub_contracts = [str(c["contract_id"]) for c in contracts if c.get("feature") == sub_name] or [f"{sub_name}.baseline.v1"]
@@ -385,6 +396,7 @@ def generate_migration_plan(
             "tables_to_preserve": database.get("created_tables", []),
             "migration_count": len(migration_ids),
             "ordered_migration_ids": migration_ids,
+            "reference_seeders": [s.get("file") for s in reference_seeders if s.get("file")],
         },
         "subsystems_summary": {
             "commands": len(inventory.get("commands", [])),
