@@ -147,6 +147,17 @@ class TestCrossAgentManifests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"install-agents --agent {agent} failed: {proc.stderr}")
 
+    def test_resolve_engine_script(self) -> None:
+        resolver = REPO_ROOT / "scripts" / "resolve-engine.sh"
+        proc = subprocess.run(
+            ["bash", str(resolver)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(Path(proc.stdout.strip()).resolve(), REPO_ROOT.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

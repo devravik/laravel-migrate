@@ -16,6 +16,7 @@ Create an evidence-backed, framework-native migration plan for `--target=go` or 
 
 - Confirm `.laravel-migrate/state.json` and `.laravel-migrate/audit/inventory.json` exist. If missing, run the `audit` workflow first.
 - Confirm the requested target (`go` or `rust`). Ask the user if omitted.
+- **Standalone (`skills.sh`) resolution**: If `<plugin-root>/engine` is not adjacent to this skill, resolve `LARAVEL_MIGRATE_ROOT` from `$LARAVEL_MIGRATE_ROOT` or `~/.local/share/laravel-migrate` (cloning `https://github.com/devravik/laravel-migration.git` there if missing).
 
 ## Execution Steps
 

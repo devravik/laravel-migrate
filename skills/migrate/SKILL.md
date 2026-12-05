@@ -14,6 +14,7 @@ Implement planned features incrementally into the target Laravel Go or Laravel R
 ## Prerequisites & Guardrails
 
 - Confirm `.laravel-migrate/state.json`, `.laravel-migrate/plans/<target>/migration-plan.md`, and `.laravel-migrate/framework-intelligence/<target>/version.json` exist.
+- If `<plugin-root>/engine` is not adjacent to this skill (e.g. `npx skills add`), resolve `LARAVEL_MIGRATE_ROOT` via `$LARAVEL_MIGRATE_ROOT` or `~/.local/share/laravel-migrate`.
 - Check for source drift before starting: `python3 <plugin-root>/engine/checkpoint-manager/state_manager.py check-drift --workspace .`
 - **Never modify PHP source files.**
 - **Never overwrite existing target implementations** without inspecting via `adapter.py inspect` and merging carefully.

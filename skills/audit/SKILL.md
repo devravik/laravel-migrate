@@ -18,6 +18,10 @@ Inspect the workspace, detect the Laravel PHP source application and any sibling
 - **No production DB writes**: Never execute write queries or migrations against a production database.
 - **No guessing on ambiguity**: If multiple PHP apps or multiple candidate targets exist, present the candidates and ask the user to choose before persisting `state.json`.
 
+## Resolving `<plugin-root>` (Plugin & `skills.sh` Standalone)
+
+If `<plugin-root>/engine` is not adjacent to this skill (for example when installed via `npx skills add devravik/laravel-migration`), resolve `LARAVEL_MIGRATE_ROOT` from `$LARAVEL_MIGRATE_ROOT`, `~/.local/share/laravel-migrate`, or `~/.gemini/config/plugins/laravel-migrate` (cloning `https://github.com/devravik/laravel-migration.git` to `~/.local/share/laravel-migrate` with user confirmation if absent).
+
 ## Execution Steps
 
 1. **Locate workspace & detect projects**

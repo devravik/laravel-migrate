@@ -25,6 +25,7 @@ Laravel Migrate operates directly inside your local development workspace alongs
 | **Gemini CLI** | `gemini-extension.json`, `GEMINI.md`, `skills/`, `commands/` | `gemini extensions install /path/to/laravel-migrate` (or `gemini extensions link`) |
 | **Hermes Agent** | `AGENTS.md`, `.agents/skills` (`~/.hermes/skills/` or `.agents/skills/`) | `./scripts/install-agents.sh --agent hermes` or symlink into `~/.hermes/skills/` |
 | **OpenAI Codex / Cursor / OpenCode** | `AGENTS.md`, `.agents/skills/*/SKILL.md` | `./scripts/install-agents.sh --agent codex` / `--workspace /path/to/project` |
+| **`skills.sh` (`npx skills`)** | `skills/{audit,plan,migrate,verify}/SKILL.md` | `npx skills add devravik/laravel-migration` (plus clone to `~/.local/share/laravel-migrate` for `engine/`) |
 
 ---
 

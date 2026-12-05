@@ -89,6 +89,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Running `/laravel-migrate:verify` commands produces all JSON inputs cleanly and updates `parity-report.{json,md}` and `state.json`.
 
 ### 6. Standalone `skills.sh` (`npx skills add`) Portability
+- **Status**: `[x]` Completed — added `scripts/resolve-engine.sh`, standalone `LARAVEL_MIGRATE_ROOT` fallback instructions in all 4 `SKILL.md` files, and `skills.sh` documentation in `README.md`.
 - **Priority**: Medium
 - **Target Files**:
   - `skills/{audit,plan,migrate,verify}/SKILL.md`
