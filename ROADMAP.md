@@ -394,7 +394,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - `compare_schemas` catches default/index/check/trigger/view mismatches and marks unsupported DB objects explicitly `unverified`; `runner.py` enforces per-field normalization policies (`exact` / `format` / `ignored` with reason); `parity_report.py` emits per-feature evidence tiers.
 
 ### 26. M8 — Safety & Path Hardening (`safety-guard.py`)
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — hardened `safety-guard.py` against shell redirects/`sed -i`/`cp`/`tee`/inline-script writes, symlink escapes, and production DB mutations, with bypass tests in `test_framework_intelligence_and_state.py`.
 - **Priority**: Critical
 - **Target Files**:
   - `hooks/scripts/safety-guard.py`

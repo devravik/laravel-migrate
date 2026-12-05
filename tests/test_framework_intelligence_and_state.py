@@ -152,12 +152,44 @@ class TestFrameworkIntelligenceStateAndHooks(unittest.TestCase):
             )
             self.assertTrue(allowed_after_confirm)
 
-            # Destructive DB commands must be blocked
+            # Destructive DB & production DB mutations must be blocked
             allowed_db, db_reason = guard_mod.evaluate_tool_call(
                 "run_command", {"CommandLine": "php artisan migrate:fresh --force"}, ws
             )
             self.assertFalse(allowed_db)
-            self.assertIn("destructive database", db_reason)
+            self.assertIn("destructive", db_reason.lower())
+
+            allowed_prod, _ = guard_mod.evaluate_tool_call(
+                "run_command", {"CommandLine": 'psql postgres://host/prod_db -c "DELETE FROM users"'}, ws
+            )
+            self.assertFalse(allowed_prod)
+
+            # Read-only shell commands inspecting PHP source remain allowed
+            self.assertTrue(
+                guard_mod.evaluate_tool_call(
+                    "bash", {"command": f"cat {php_src / 'routes' / 'web.php'}"}, ws
+                )[0]
+            )
+
+            # Shell bypass attempts against PHP source must all be blocked
+            for bypass_cmd in (
+                f"echo hacked > {php_src / 'routes' / 'web.php'}",
+                f"sed -i 's/php/hack/' {php_src / 'routes' / 'web.php'}",
+                f"cp /tmp/evil.php {php_src / 'routes' / 'web.php'}",
+                f"python3 -c \"from pathlib import Path; Path('{php_src / 'routes' / 'web.php'}').write_text('x')\"",
+            ):
+                ok_b, b_reason = guard_mod.evaluate_tool_call("run_command", {"CommandLine": bypass_cmd}, ws)
+                self.assertFalse(ok_b, f"Bypass was allowed: {bypass_cmd}")
+                self.assertIn("read-only", b_reason)
+
+            # Symlink escape into read-only PHP source must also be blocked
+            php_link = ws / "php-symlink"
+            php_link.symlink_to(php_src)
+            ok_sym, sym_reason = guard_mod.evaluate_tool_call(
+                "write_file", {"Path": str(php_link / "routes" / "web.php")}, ws
+            )
+            self.assertFalse(ok_sym)
+            self.assertIn("read-only", sym_reason)
 
 
 if __name__ == "__main__":
