@@ -105,6 +105,12 @@ case "${AGENT}" in
     ;;
   hermes)
     link_skills_to_dir "${HOME}/.hermes/skills"
+    run_cmd mkdir -p "${HOME}/.hermes/plugins"
+    if [ "${DRY_RUN}" -eq 1 ]; then
+      echo "[dry-run] ln -sfn ${REPO_ROOT}/hermes ${HOME}/.hermes/plugins/laravel-migrate"
+    else
+      ln -sfn "${REPO_ROOT}/hermes" "${HOME}/.hermes/plugins/laravel-migrate"
+    fi
     ;;
   codex|cursor|opencode|universal)
     if [ -n "${WORKSPACE}" ]; then

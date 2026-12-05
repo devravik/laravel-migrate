@@ -19,9 +19,10 @@ Validate that the migrated target application compiles cleanly, passes native ch
 
 ## Verification Gates
 
-1. **Native Build, Format, Lint, Tests & PHP Independence**
+1. **Native Build, Format, Lint, Tests, Security Scan & PHP Independence**
    ```bash
    python3 <plugin-root>/engine/target-adapters/adapter.py run-gates --target <target_path> --kind <go|rust> --output .laravel-migrate/verification/native-gates.json
+   python3 <plugin-root>/engine/target-adapters/security_scan.py --target <target_path> --kind <go|rust> --output .laravel-migrate/verification/security-scan.json
    python3 <plugin-root>/engine/target-adapters/adapter.py check-php-independence --target <target_path>
    ```
 
