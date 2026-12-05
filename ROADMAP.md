@@ -257,7 +257,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Deep audit accurately extracts config policies, frontend stack classification (Inertia/Livewire/Blade/Vite), seeders, rate limiters, and raw SQL/trigger/view hazards without modifying source PHP files.
 
 ### 17. Strict Laravel JSON Serialization, Pagination & Header Parity (`runner.py`)
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — added `parse_set_cookie_attributes` & `set_cookies` extraction in `contracts.py`, header/cookie/pagination/422-envelope capture in `capture.py`, nil-slice/`decimal`-precision/`422`/pagination/header/cookie assertions in `runner.py`, and unit tests.
 - **Priority**: High
 - **Target Files**:
   - `engine/contract-store/contracts.py`

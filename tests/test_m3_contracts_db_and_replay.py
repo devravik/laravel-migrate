@@ -517,6 +517,110 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             self.assertFalse(bad_order["compatible"])
             self.assertFalse(bad_order["order_preserved"])
 
+    def test_strict_laravel_json_pagination_decimal_and_header_parity(self) -> None:
+        src_port_holder = {}
+
+        class StrictHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/api/invoices":
+                    body = json.dumps(
+                        {
+                            "data": [{"id": 1, "amount": "19.90", "tags": []}],
+                            "links": {"first": "/api/invoices?page=1"},
+                            "meta": {"current_page": 1, "total": 1},
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Access-Control-Allow-Origin", "https://app.example.com")
+                    self.send_header("Set-Cookie", "laravel_session=xyz; HttpOnly; SameSite=Lax")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), StrictHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}"
+            with tempfile.TemporaryDirectory() as tmp:
+                contracts_dir = Path(tmp) / "contracts"
+                cap = capture_mod.capture_http_scenario(
+                    url,
+                    {
+                        "contract_id": "invoices.index.v1",
+                        "feature": "invoices",
+                        "method": "GET",
+                        "uri": "/api/invoices",
+                        "required_headers": ["Access-Control-Allow-Origin"],
+                    },
+                    contracts_dir,
+                )
+                self.assertEqual(cap["status"], 200)
+                contract = json.loads((contracts_dir / "invoices.index.v1.json").read_text(encoding="utf-8"))
+                self.assertEqual(contract["expected_response"]["pagination_keys"], ["data", "links", "meta"])
+                self.assertEqual(
+                    contract["expected_response"]["expected_headers"]["access-control-allow-origin"],
+                    "https://app.example.com",
+                )
+                self.assertTrue(contract["expected_response"]["expected_cookie_attributes"]["laravel_session"]["httponly"])
+
+                # Exact replay passes
+                ok = runner_mod.replay_all(contracts_dir, target_url=url)
+                self.assertEqual(ok["overall_status"], "verified", ok)
+
+                # Simulate Go nil-slice, float precision loss, missing CORS header, and wrong SameSite cookie
+                bad_body = json.dumps(
+                    {
+                        "data": [{"id": 9, "amount": 19.9, "tags": None}],
+                        "links": {"first": "/api/invoices?page=1"},
+                        "meta": {"current_page": 1, "total": 1},
+                    }
+                )
+                bad_eval = runner_mod.evaluate_response(
+                    contract,
+                    200,
+                    {"content-type": "application/json", "cache-control": "no-store"},
+                    bad_body,
+                    actual_set_cookies=["laravel_session=new; SameSite=None"],
+                )
+                self.assertEqual(bad_eval["status"], "failed")
+                joined = "\n".join(bad_eval["mismatches"])
+                self.assertIn("nil slice", joined)
+                self.assertIn("decimal formatting mismatch", joined)
+                self.assertIn("access-control-allow-origin", joined)
+                self.assertIn("cookie 'laravel_session' flag 'httponly' mismatch", joined)
+
+                # 422 envelope requires message + errors
+                eval_422 = runner_mod.evaluate_response(
+                    {
+                        "contract_id": "v422",
+                        "feature": "invoices",
+                        "method": "POST",
+                        "uri": "/api/invoices",
+                        "expected_response": {
+                            "status": 422,
+                            "require_validation_envelope": True,
+                            "validation_error_keys": ["email"],
+                        },
+                    },
+                    422,
+                    {"content-type": "application/json"},
+                    json.dumps({"errors": {"email": ["required"]}}),
+                )
+                self.assertEqual(eval_422["status"], "failed")
+                self.assertIn("{message, errors}", eval_422["mismatches"][0])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -93,6 +93,35 @@ def _render_template(value: Any, variables: dict[str, str]) -> Any:
     return value
 
 
+def _extract_headers_and_cookies(headers_obj: Any) -> tuple[dict[str, str], list[str]]:
+    lowered = {k.lower(): v for k, v in headers_obj.items()}
+    cookies = list(headers_obj.get_all("Set-Cookie") or []) if hasattr(headers_obj, "get_all") else []
+    if not cookies and lowered.get("set-cookie"):
+        cookies = [lowered["set-cookie"]]
+    return lowered, cookies
+
+
+def parse_set_cookie_attributes(set_cookies: list[str]) -> dict[str, dict[str, Any]]:
+    """Extract safe Set-Cookie flags (HttpOnly, Secure, SameSite) per cookie name without storing values."""
+    attrs: dict[str, dict[str, Any]] = {}
+    for raw in set_cookies:
+        parts = [p.strip() for p in raw.split(";") if p.strip()]
+        if not parts or "=" not in parts[0]:
+            continue
+        name = parts[0].split("=", 1)[0].strip()
+        flags = {p.lower(): p for p in parts[1:]}
+        samesite = None
+        for fl_lower, fl_orig in flags.items():
+            if fl_lower.startswith("samesite="):
+                samesite = fl_orig.split("=", 1)[1].strip().lower()
+        attrs[name] = {
+            "httponly": "httponly" in flags,
+            "secure": "secure" in flags,
+            "samesite": samesite,
+        }
+    return attrs
+
+
 def _lookup_dotpath(obj: Any, path: str) -> Any:
     cur = obj
     for part in path.split("."):
@@ -165,15 +194,16 @@ class HttpSessionClient:
                 headers[sig_hdr] = f"{sig_prefix}{digest}"
 
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+        set_cookies: list[str] = []
         try:
             with opener.open(req, timeout=timeout) as resp:
                 status = resp.status
-                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                resp_headers, set_cookies = _extract_headers_and_cookies(resp.headers)
                 raw_body = resp.read()
         except urllib.error.HTTPError as err:
             with err:
                 status = err.code
-                resp_headers = {k.lower(): v for k, v in err.headers.items()}
+                resp_headers, set_cookies = _extract_headers_and_cookies(err.headers)
                 raw_body = err.read()
 
         text_body = raw_body.decode("utf-8", errors="replace")
@@ -209,6 +239,7 @@ class HttpSessionClient:
             "request_headers": headers,
             "status": status,
             "headers": resp_headers,
+            "set_cookies": set_cookies,
             "body": text_body,
             "json": parsed_json,
         }

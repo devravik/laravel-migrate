@@ -17,6 +17,7 @@ sys.path.insert(0, str(ENGINE_DIR / "contract-store"))
 from contracts import (  # noqa: E402
     ActionContract,
     HttpSessionClient,
+    parse_set_cookie_attributes,
     save_contract,
     write_contract_index,
 )
@@ -106,10 +107,35 @@ def _build_expected_response(
     content_type = headers.get("content-type", "")
 
     validation_keys: list[str] = []
+    require_validation_envelope = False
     if status == 422 and isinstance(parsed_json, dict):
         errors = parsed_json.get("errors")
         if isinstance(errors, dict):
             validation_keys = sorted(str(k) for k in errors.keys())
+        require_validation_envelope = "message" in parsed_json and isinstance(errors, dict)
+
+    pagination_keys: list[str] = []
+    if isinstance(parsed_json, dict) and isinstance(parsed_json.get("data"), list):
+        if {"data", "links", "meta"}.issubset(parsed_json.keys()):
+            pagination_keys = ["data", "links", "meta"]
+        elif {"data", "current_page"}.issubset(parsed_json.keys()):
+            pagination_keys = ["current_page", "data"]
+
+    tracked_headers = (
+        "cache-control",
+        "access-control-allow-origin",
+        "access-control-allow-credentials",
+        "x-ratelimit-limit",
+        "retry-after",
+        "x-inertia",
+    )
+    req_headers = sorted({str(h).lower() for h in (scenario.get("required_headers") or [])})
+    expected_headers: dict[str, str] = {}
+    for h in sorted(set(tracked_headers) | set(req_headers)):
+        if h in headers:
+            expected_headers[h] = headers[h]
+
+    cookie_attrs = parse_set_cookie_attributes(exec_res.get("set_cookies") or [])
 
     return {
         "status": status,
@@ -118,6 +144,11 @@ def _build_expected_response(
         "json_schema": infer_json_schema(parsed_json) if parsed_json is not None else None,
         "json_body": parsed_json,
         "validation_error_keys": validation_keys,
+        "require_validation_envelope": require_validation_envelope,
+        "pagination_keys": pagination_keys,
+        "required_headers": req_headers,
+        "expected_headers": expected_headers,
+        "expected_cookie_attributes": cookie_attrs,
         "side_effects": _extract_side_effects(headers, parsed_json),
         "volatile_fields": scenario.get(
             "volatile_fields", ["id", "uuid", "created_at", "updated_at", "timestamp", "token"]

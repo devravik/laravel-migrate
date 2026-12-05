@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import urllib.error
@@ -16,7 +17,9 @@ sys.path.insert(0, str(ENGINE_DIR / "contract-store"))
 sys.path.insert(0, str(ENGINE_DIR / "behaviour-capture"))
 
 from capture import _extract_side_effects, infer_json_schema  # noqa: E402
-from contracts import HttpSessionClient, load_contracts  # noqa: E402
+from contracts import HttpSessionClient, load_contracts, parse_set_cookie_attributes  # noqa: E402
+
+DECIMAL_STR_RE = re.compile(r"^-?\d+\.\d+$")
 
 
 def _strip_volatile(value: Any, volatile_fields: set[str]) -> Any:
@@ -47,7 +50,8 @@ def compare_schema(expected: Any, actual: Any, path: str = "$") -> list[str]:
         return diffs
     if isinstance(expected, list):
         if not isinstance(actual, list):
-            return [f"{path}: expected array, got {actual!r}"]
+            hint = " (check Go nil slice initialization)" if actual == "null" else ""
+            return [f"{path}: expected JSON array '[]', got {actual!r}{hint}"]
         if expected and expected[0] != "any" and actual and actual[0] != "any":
             diffs.extend(compare_schema(expected[0], actual[0], f"{path}[0]"))
         return diffs
@@ -56,16 +60,55 @@ def compare_schema(expected: Any, actual: Any, path: str = "$") -> list[str]:
     return diffs
 
 
+def _diff_laravel_values(expected: Any, actual: Any, path: str = "$") -> list[str]:
+    """Compare non-volatile JSON values with explicit Laravel decimal/slice diagnostics."""
+    diffs: list[str] = []
+    if type(expected) is bool or type(actual) is bool:
+        if expected is not actual:
+            diffs.append(f"{path}: expected {expected!r}, got {actual!r}")
+        return diffs
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        for k in sorted(set(expected) | set(actual)):
+            if k not in actual:
+                diffs.append(f"{path}.{k}: missing key in JSON body")
+            elif k not in expected:
+                diffs.append(f"{path}.{k}: unexpected extra key in JSON body")
+            else:
+                diffs.extend(_diff_laravel_values(expected[k], actual[k], f"{path}.{k}"))
+        return diffs
+    if isinstance(expected, list) and isinstance(actual, list):
+        if len(expected) != len(actual):
+            diffs.append(f"{path}: expected array length {len(expected)}, got {len(actual)}")
+            return diffs
+        for idx, (ev, av) in enumerate(zip(expected, actual)):
+            diffs.extend(_diff_laravel_values(ev, av, f"{path}[{idx}]"))
+        return diffs
+    if isinstance(expected, list) and actual is None:
+        diffs.append(f"{path}: expected array '[]', got null (check Go nil slice initialization)")
+        return diffs
+    if isinstance(expected, str) and DECIMAL_STR_RE.match(expected):
+        if isinstance(actual, (int, float)) or (isinstance(actual, str) and actual != expected):
+            diffs.append(
+                f"{path}: decimal formatting mismatch: expected formatted string {expected!r}, got {actual!r}"
+            )
+            return diffs
+    if expected != actual:
+        diffs.append(f"{path}: JSON body mismatch: expected {expected!r}, got {actual!r}")
+    return diffs
+
+
 def evaluate_response(
     contract: dict[str, Any],
     actual_status: int,
     actual_headers: dict[str, str],
     actual_body: str,
+    actual_set_cookies: list[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a target HTTP response against an ActionContract or workflow step."""
     expected_resp = contract.get("expected_response") or {}
     expected_status = int(expected_resp.get("status", contract.get("expected_status", 200)))
     volatile = set(expected_resp.get("volatile_fields") or [])
+    lowered_headers = {k.lower(): v for k, v in (actual_headers or {}).items()}
     mismatches: list[str] = []
 
     if actual_status != expected_status:
@@ -73,7 +116,7 @@ def evaluate_response(
 
     expected_redirect = expected_resp.get("redirect_location")
     if expected_redirect is not None:
-        actual_loc = actual_headers.get("location")
+        actual_loc = lowered_headers.get("location")
         if actual_loc != expected_redirect:
             mismatches.append(
                 f"redirect mismatch: expected {expected_redirect!r}, got {actual_loc!r}"
@@ -81,15 +124,42 @@ def evaluate_response(
 
     expected_ct = expected_resp.get("content_type_prefix")
     if expected_ct:
-        actual_ct = actual_headers.get("content-type", "").split(";")[0].strip()
+        actual_ct = lowered_headers.get("content-type", "").split(";")[0].strip()
         if actual_ct and actual_ct != expected_ct:
             mismatches.append(f"content-type mismatch: expected {expected_ct}, got {actual_ct}")
+
+    for req_hdr in expected_resp.get("required_headers") or []:
+        if str(req_hdr).lower() not in lowered_headers:
+            mismatches.append(f"missing required header: {req_hdr}")
+
+    for hdr_k, hdr_v in sorted((expected_resp.get("expected_headers") or {}).items()):
+        act_v = lowered_headers.get(str(hdr_k).lower())
+        if act_v != hdr_v:
+            mismatches.append(f"header '{hdr_k}' mismatch: expected {hdr_v!r}, got {act_v!r}")
+
+    exp_cookies = expected_resp.get("expected_cookie_attributes") or {}
+    if exp_cookies:
+        raw_cookies = actual_set_cookies if actual_set_cookies is not None else (
+            [lowered_headers["set-cookie"]] if lowered_headers.get("set-cookie") else []
+        )
+        act_cookies = parse_set_cookie_attributes(raw_cookies)
+        for c_name, exp_flags in sorted(exp_cookies.items()):
+            if c_name not in act_cookies:
+                mismatches.append(f"missing Set-Cookie '{c_name}'")
+                continue
+            for flag_k, exp_flag_v in (exp_flags or {}).items():
+                if act_cookies[c_name].get(flag_k) != exp_flag_v:
+                    mismatches.append(
+                        f"cookie '{c_name}' flag '{flag_k}' mismatch: expected {exp_flag_v!r}, got {act_cookies[c_name].get(flag_k)!r}"
+                    )
 
     parsed_actual: Any = None
     needs_json = (
         expected_resp.get("json_schema") is not None
         or expected_resp.get("json_body") is not None
         or bool(expected_resp.get("validation_error_keys"))
+        or bool(expected_resp.get("require_validation_envelope"))
+        or bool(expected_resp.get("pagination_keys"))
         or bool(expected_resp.get("side_effects"))
     )
     if needs_json:
@@ -107,20 +177,32 @@ def evaluate_response(
         if expected_resp.get("json_body") is not None:
             norm_exp = _strip_volatile(expected_resp["json_body"], volatile)
             norm_act = _strip_volatile(parsed_actual, volatile)
-            if norm_exp != norm_act:
-                mismatches.append("JSON body mismatch on non-volatile fields")
+            mismatches.extend(_diff_laravel_values(norm_exp, norm_act))
 
         exp_val_keys = sorted(expected_resp.get("validation_error_keys") or [])
-        if exp_val_keys and actual_status == 422:
-            errors_obj = parsed_actual.get("errors") if isinstance(parsed_actual, dict) else None
-            act_val_keys = sorted(errors_obj.keys()) if isinstance(errors_obj, dict) else []
-            missing_keys = sorted(set(exp_val_keys) - set(act_val_keys))
-            if missing_keys:
-                mismatches.append(f"missing validation error keys: {missing_keys}")
+        if (exp_val_keys or expected_resp.get("require_validation_envelope")) and actual_status == 422:
+            if not isinstance(parsed_actual, dict) or not isinstance(parsed_actual.get("message"), str) or not isinstance(parsed_actual.get("errors"), dict):
+                mismatches.append("422 response missing Laravel {message, errors} validation envelope")
+            elif exp_val_keys:
+                act_val_keys = sorted(parsed_actual["errors"].keys())
+                missing_keys = sorted(set(exp_val_keys) - set(act_val_keys))
+                if missing_keys:
+                    mismatches.append(f"missing validation error keys: {missing_keys}")
+
+        exp_page_keys = expected_resp.get("pagination_keys") or []
+        if exp_page_keys:
+            if not isinstance(parsed_actual, dict):
+                mismatches.append("expected paginated JSON object")
+            else:
+                missing_p = [k for k in exp_page_keys if k not in parsed_actual]
+                if missing_p:
+                    mismatches.append(f"missing pagination envelope keys: {missing_p}")
+                if not isinstance(parsed_actual.get("data"), list):
+                    mismatches.append("pagination 'data' field must be an array (got non-list)")
 
     expected_effects = sorted(expected_resp.get("side_effects") or [])
     if expected_effects:
-        actual_effects = _extract_side_effects(actual_headers, parsed_actual)
+        actual_effects = _extract_side_effects(lowered_headers, parsed_actual)
         missing_fx = sorted(set(expected_effects) - set(actual_effects))
         if missing_fx:
             mismatches.append(f"missing expected side effects: {missing_fx}")
@@ -168,6 +250,7 @@ def replay_contract_http(
         int(exec_res["status"]),
         exec_res["headers"],
         exec_res["body"],
+        actual_set_cookies=exec_res.get("set_cookies"),
     )
 
 
@@ -207,6 +290,7 @@ def replay_workflow_contract(
             int(exec_res["status"]),
             exec_res["headers"],
             exec_res["body"],
+            actual_set_cookies=exec_res.get("set_cookies"),
         )
         step_results.append(step_eval)
         for msg in step_eval["mismatches"]:
