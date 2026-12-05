@@ -4,14 +4,14 @@
 
 # Laravel Migrate
 
-**Deterministic, agent-driven migration toolkit for porting production Laravel PHP applications to native Laravel Go or Laravel Rust - with zero production data loss.**
+**Local, agent-driven migration toolkit for porting existing Laravel PHP applications to native Laravel Go or Laravel Rust with deterministic analysis, gated planning, and multi-layer verification.**
 
 [![CI](https://github.com/devravik/laravel-migration/actions/workflows/ci.yml/badge.svg)](https://github.com/devravik/laravel-migration/actions/workflows/ci.yml)
 [![skills.sh](https://img.shields.io/badge/skills.sh-npx%20skills%20add-black?logo=npm)](https://skills.sh/)
 [![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Antigravity%20%7C%20Gemini%20%7C%20Hermes%20%7C%20Codex%20%7C%20Cursor-blue)](#install-on-any-coding-agent)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-[**Quick Start**](#quick-start) · [**Why Laravel Migrate**](#why-not-naive-ai-rewrites) · [**Workflow**](#the-4-step-workflow) · [**What It Covers**](#production-hardened-coverage) · [**Supported Agents**](#install-on-any-coding-agent) · [**Safety Gates**](#non-negotiable-safety-guardrails)
+[**Quick Start**](#quick-start) · [**Why Laravel Migrate**](#why-not-naive-ai-rewrites) · [**Workflow**](#the-4-step-workflow) · [**Capabilities**](#implemented-toolkit-capabilities) · [**Supported Agents**](#install-on-any-coding-agent) · [**Safety Gates**](#non-negotiable-safety-guardrails)
 
 </div>
 
@@ -24,7 +24,7 @@ Asking an AI coding assistant to *"rewrite my Laravel app in Go or Rust"* looks 
 | Risk | Naive AI Translation | With **Laravel Migrate** |
 | :--- | :--- | :--- |
 | **Framework APIs** | Guesses outdated Go/Rust syntax from training memory | Bootstraps live **Framework Intelligence** (`AGENTS.md`, `.agents/skills/`, exact version) from your initialized target before coding |
-| **Database Continuity** | Renames tables/columns, drops decimals, breaks next migration | Parses chronological PHP migrations, preserves schema/keys/precision, and reconciles live `migrations` table rows |
+| **Database Continuity** | Renames tables/columns, drops decimals, breaks next migration | Parses chronological PHP migrations, preserves schema/keys/precision/defaults/indexes, flags unsupported DDL (`procedures`/`extensions`) as `unverified`, and reconciles `migrations` table rows |
 | **Hidden Data Formats** | Breaks `App\Models\*` morph types, `Crypt` columns, `$2y$` / Sanctum | Audits polymorphic `*_type` discriminators, `encrypted` casts, signed URLs, `SoftDeletes`, and PHP `serialize()` surfaces |
 | **Subsystems** | Only translates HTTP routes; forgets schedulers & webhooks | Audits & plans Console commands, schedulers, mails, notifications, queues, RBAC gates/policies, HMAC webhooks, broadcasting & S3 |
 | **Third-Party Packages** | Quietly swaps or stubs out Composer packages mid-build | Suggests verified Go/Rust crates/modules + live registry versions (`proxy.golang.org` / `crates.io`) & fallbacks **before** coding |
@@ -67,7 +67,7 @@ gemini extensions install /path/to/laravel-migrate
 
 ### 2. Run in Your Workspace Root
 
-Open your AI coding agent in the parent folder containing your Laravel PHP app (`my-app/`), then follow the four gated commands:
+Open your AI coding agent in the parent workspace folder containing your Laravel PHP app (`my-app/`). *Discovery scans the workspace root and immediate child directories (`my-app/`, `my-app-go/`, `my-app-rust/`), flagging ambiguity rather than guessing.* Then follow the four gated commands:
 
 ```text
 1. /laravel-migrate:audit                     # Read-only PHP source, DB timeline, crypto & package audit
@@ -92,27 +92,30 @@ flowchart LR
 | **Audit** | `audit` | Inventories routes, FormRequests, models, chronological migrations, subsystems, third-party packages + live Go/Rust versions, frontend stack (Inertia/Livewire/Blade/Vite), and data/crypto hazards-without touching PHP files. | `state.json`, `source-fingerprint.json`, `audit/{inventory,packages,package-recommendations,database}.json`, `audit/audit-report.md` |
 | **Plan** | `plan` | Verifies or initializes sibling `*-go` / `*-rust` app, reads its live `AGENTS.md` + `.agents/skills/`, builds a dependency-ordered backlog starting with historical `database_migrations`, and requires explicit developer sign-off (`approve-plan`). | `framework-intelligence/{go,rust}/`, `contracts/`, `plans/{go,rust}/{plan.json,migration-plan.md}` |
 | **Migrate** | `migrate` | Implements vertical slices following target framework skills and Pragmatic SOLID. Lifecycle hooks halt target edits if any unapproved package, feature, or schema deviation is needed (`propose-scope-change`). | Native target code + tests, updated `state.json` checkpoints |
-| **Verify** | `verify` | Runs native build/fmt/lint/tests, static security scan (raw SQL, hardcoded secrets, non-constant-time webhook HMACs), PHP-independence check, differential HTTP/CLI contract replay, schema + row-delta + applied `migrations` table checks, and generates deployment + `cutover-checklist.md`. | `verification/{native-gates,security-scan,differential-results,database-parity,migration-history,applied-migrations,deployment-check}.json`, `reports/parity-report.{json,md}` |
+| **Verify** | `verify` | Runs native build/fmt/lint/tests, static security scan (raw SQL, hardcoded secrets, non-constant-time webhook HMACs, tenant filters), PHP-independence check, differential HTTP/CLI replay (explicit per-field normalization policies + evidence tiers), strict schema + row-delta + applied `migrations` checks, and target-aware deployment verification. | `verification/{native-gates,security-scan,differential-results,database-parity,migration-history,applied-migrations,deployment-check}.json`, `reports/parity-report.{json,md}` |
 
 ---
 
-## Production-Hardened Coverage
+## Implemented Toolkit Capabilities
 
-Everything needed for real production Laravel applications-not toy CRUD demos:
+Structured analysis, planning, safety enforcement, and verification components wired directly to deterministic Python CLI modules (`41+` unit/integration tests):
 
 - **Deep PHP Subsystem Extraction**
   - Routes (including grouped/prefixed/middleware & `Route::resource` / `apiResource`, plus optional `--run-artisan`), FormRequest rules, Policies, Gates (`Gate::define`, `Gate::before`), Spatie RBAC (`HasRoles`), Artisan commands (`$signature`, `$description`), scheduled tasks & closures (`routes/console.php`, `Kernel.php`), Mailables, multi-channel Notifications, Blade views, Observers, Event-Listener bindings, queue details, Broadcast channels, and Flysystem/S3 disks.
-- **Database History, Row-Delta & Live `migrations` Table Continuity**
+- **Database History, Strict Schema Fingerprinting & `migrations` Continuity**
   - Reconstructs exact cumulative DDL history (`create`, `table`, `drop`, `rename`, `morphs`, `softDeletes`, constraints, FKs) into `effective_schema`.
-  - Compares schemas & row-level transitions across **SQLite**, **PostgreSQL**, and **MySQL**, verifies historical migration ordering (`compare-migrations`), and reconciles applied `migrations` table rows (`compare-applied-migrations`) so cutover never re-runs historical DDL.
+  - Compares columns, types, nullability, PKs, column `default` values, `indexes`/uniqueness, `check_constraints`, views, triggers, and row-level transitions across **SQLite**, **PostgreSQL**, and **MySQL**, marking unsupported DDL objects (`procedures`, `extensions`, etc.) explicitly as `unverified` rather than silently `compatible`.
+  - Verifies historical migration ordering (`compare-migrations`) and reconciles applied `migrations` table rows (`compare-applied-migrations`).
 - **Third-Party Package Advisor & Informed Approval Gate**
   - Maps Composer dependencies to Go/Rust replacements, optionally queries **`proxy.golang.org` & `crates.io`** for latest versions (`--check-versions`), and emits concrete fallback strategies (custom native build, ecosystem library, sidecar service, or defer) when no 1:1 equivalent exists.
   - Enforces explicit plan + package sign-off (`approve-plan`) and out-of-plan confirmation (`propose-scope-change --confirm`) directly via lifecycle hooks.
 - **Data-Format, Crypto, Multi-Tenancy & API Serialization Awareness**
   - Audits polymorphic `*_type` FQCN risks vs `Relation::enforceMorphMap`, `encrypted` model casts & `Crypt`, `$2y$` bcrypt / Argon2id / Sanctum / Passport tokens, signed URLs (`URL::temporarySignedRoute`), `SoftDeletes`, PHP `serialize()` queue/session surfaces, Inertia/Livewire/Vite protocols, `RateLimiter::for`, reference seeders, `lang/`, `DB::raw` / trigger / view hazards, Eloquent API Resources (`JsonResource` / `whenLoaded`), model `$hidden`/`$appends`/`$with`, `HasUuids`/`HasUlids`, multi-DB read/write splits, and multi-tenancy scoping (`tenant_scope_missing`).
-- **Strict Laravel Differential Parity, Shadow Replay & Cutover Readiness**
-  - Catches subtle Go/Rust regressions: `null` slices vs `[]`, decimal string scale truncation (`"19.90"` vs `19.9`), `422` `{message, errors}` validation envelopes, pagination envelopes, CORS / `Cache-Control` / rate-limit headers, `Set-Cookie` security flags (`HttpOnly`, `SameSite`, `Secure`), multipart file uploads, binary/CSV `Content-Disposition` downloads, and `/broadcasting/auth` channels.
-  - Supports read-only `shadow-replay` against live PHP vs Go/Rust endpoints, 1:1 PHPUnit/Pest -> Go/Rust test-case coverage tracking, `crates.io` license/yanked inspection, and generates multi-stage `Dockerfile`, `docker-compose.yml`, `production.env.example` (secret-redacted), `systemd` unit, queue-specific `worker.conf`, schedule-annotated `cron`, health checks (`/up`), native target `ci/ci.yml`, `rollback.md`, and `cutover-checklist.md`.
+- **Strict Differential Parity, Explicit Evidence Tiers & Cutover Readiness**
+  - Enforces explicit per-field normalization policies (`exact`, `deterministic`, `format`, `ignored` with documented `reason`) instead of silently skipping `id`, `token`, or timestamps.
+  - Catches subtle Go/Rust regressions: `null` slices vs `[]`, decimal string scale truncation (`"19.90"` vs `19.9`), `422` `{message, errors}` validation envelopes, pagination envelopes, CORS / `Cache-Control` / rate-limit headers, `Set-Cookie` flags (`HttpOnly`, `SameSite`, `Secure`), multipart uploads, binary/CSV downloads, and `/broadcasting/auth`.
+  - Separates `static_discovery` from observed `source_live_capture` / `target_replay` / `workflow_verification` / `database_delta` so static routes never receive `verified` status on compilation alone.
+  - Supports read-only `shadow-replay`, 1:1 PHPUnit/Pest -> Go/Rust test-case coverage tracking, `crates.io` license/yanked inspection, and target-aware `Dockerfile` (reading `go.mod`/`Cargo.toml` toolchain + Vite stages), `docker-compose.yml` (`.env` runtime), `systemd`, workers, cron, health checks (`/up`), native `ci/ci.yml`, `rollback.md`, and `cutover-checklist.md`.
 
 ---
 
@@ -120,11 +123,11 @@ Everything needed for real production Laravel applications-not toy CRUD demos:
 
 Enforced deterministically by [safety-guard.py](hooks/scripts/safety-guard.py) across Claude Code (`hooks/hooks.json`) and Antigravity (`hooks.json`):
 
-1. **Source PHP Directory is Strictly Read-Only** - Any edit/write inside the audited PHP app is blocked automatically.
+1. **Source PHP Directory is Strictly Read-Only** - Both file-edit tools (`write_file`/`edit_file`) and shell write commands (`>`, `tee`, `sed -i`, `cp`, `mv`, `rm`, inline Python/PHP writers, resolved across symlinks) targeting the PHP app are blocked.
 2. **Plan Sign-Off Lock** - Writes inside Go/Rust target directories are blocked until `approve-plan` succeeds (and blocked again if `plan.json` SHA-256 changes after approval).
 3. **Out-of-Plan Scope Lock** - Discovering an unapproved package, feature, or schema change pauses target writes until the developer is informed and confirms (`propose-scope-change --confirm`).
-4. **Production Database Protection** - Destructive DB commands (`migrate:fresh`, `migrate:reset`, `db:wipe`, `DROP DATABASE`, `TRUNCATE`) are blocked; parity checks run only on isolated database clones.
-5. **Honest Status Reporting** - Every gate reports strictly as `verified`, `partially_verified`, `unverified`, `blocked`, or `failed`-never silently skipped.
+4. **Production Database Protection** - Destructive and production-targeted database commands (`migrate:fresh`, `migrate:reset`, `db:wipe`, `DROP DATABASE`, `TRUNCATE`, `APP_ENV=production` mutations) are blocked; parity checks require isolated database clones.
+5. **Honest Evidence & Status Reporting** - Every gate reports strictly as `verified`, `partially_verified`, `unverified`, `blocked`, or `failed`, paired with explicit `evidence_tiers` and per-feature `framework_evidence`.
 
 ---
 

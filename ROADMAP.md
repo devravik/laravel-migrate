@@ -423,7 +423,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Deployment configs derive exact versions & asset stages from real target files and verify worker/scheduler subcommands; `state_manager.py` enforces/records loaded skill evidence cleanly.
 
 ### 28. M10 — Honest Documentation & Workspace Scope Positioning (`README.md`)
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — replaced over-broad marketing language in `README.md` with accurate toolkit positioning, documented workspace discovery depth (`audit/SKILL.md` & `README.md`), explicit verification evidence tiers, and updated safety guard details.
 - **Priority**: Medium-High
 - **Target Files**:
   - `README.md`

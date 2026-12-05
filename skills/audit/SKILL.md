@@ -28,7 +28,7 @@ If `<plugin-root>/engine` is not adjacent to this skill (for example when instal
    ```bash
    python3 <plugin-root>/engine/project-discovery/discover.py --workspace .
    ```
-   Confirm PHP source root, verified sibling Go/Rust targets, and available local toolchains.
+   Confirm PHP source root, verified sibling Go/Rust targets (discovery scans workspace root and immediate child directories), and available local toolchains.
 
 2. **Initialize persistent migration workspace & source fingerprint**
    ```bash
