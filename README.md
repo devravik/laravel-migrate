@@ -1,95 +1,205 @@
+<div align="center">
+
+<img src="assets/logo.svg" alt="Laravel Migrate Logo" width="84" />
+
 # Laravel Migrate
 
-**Local, agentic Laravel PHP -> Laravel Go / Laravel Rust migration toolkit.**
+**Deterministic, agent-driven migration toolkit for porting production Laravel PHP applications to native Laravel Go or Laravel Rust — with zero production data loss.**
 
-Laravel Migrate operates directly inside your local development workspace alongside your existing Laravel PHP application. It combines deterministic engineering infrastructure (project detection, source auditing, framework intelligence discovery, persistent state, behavioural contracts, and safety hooks) with framework-native AI agent workflows.
+[![CI](https://github.com/devravik/laravel-migration/actions/workflows/ci.yml/badge.svg)](https://github.com/devravik/laravel-migration/actions/workflows/ci.yml)
+[![skills.sh](https://img.shields.io/badge/skills.sh-npx%20skills%20add-black?logo=npm)](https://skills.sh/)
+[![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Antigravity%20%7C%20Gemini%20%7C%20Hermes%20%7C%20Codex%20%7C%20Cursor-blue)](#install-on-any-coding-agent)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
----
+[**Quick Start**](#quick-start) · [**Why Laravel Migrate**](#why-not-naive-ai-rewrites) · [**Workflow**](#the-4-step-workflow) · [**What It Covers**](#production-hardened-coverage) · [**Supported Agents**](#install-on-any-coding-agent) · [**Safety Gates**](#non-negotiable-safety-guardrails)
 
-## Key Design Principles
-
-- **Local-First & Workspace-Root Execution**: Open your agent in the parent workspace containing `my-laravel-app/`. The toolkit detects the PHP source and inspects or initializes a sibling target (`my-laravel-app-go/` or `my-laravel-app-rust/`).
-- **Framework-Native Authority**: Instead of translating PHP syntax into generic Go/Rust, the toolkit dynamically discovers the installed target's `AGENTS.md`, `.agents/skills/`, exact version, and documentation, building a version-pinned capability profile before any code is written.
-- **Database Continuity by Default**: Preserves existing schema, column names, keys, constraints, precision, and records for safe production cutover.
-- **Deterministic Verification & Safety Guards**: Persists all state in `.laravel-migrate/` across sessions and protects PHP source files and production databases via lifecycle hooks.
-- **Universal Agent Compatibility**: One repository works natively across **Claude Code**, **Antigravity**, **Gemini CLI**, **Hermes Agent**, **OpenAI Codex**, **Cursor**, **OpenCode**, and any `agentskills.io` / `AGENTS.md` agent.
+</div>
 
 ---
 
-## Supported Coding Agents
+## Why Not Naive AI Rewrites?
 
-| Agent / Runtime | Discovery Mechanism | Installation / Usage |
+Asking an AI coding assistant to *"rewrite my Laravel app in Go or Rust"* looks fast for the first hour—and breaks silently in production:
+
+| Risk | Naive AI Translation | With **Laravel Migrate** |
 | :--- | :--- | :--- |
-| **Claude Code** | `.claude-plugin/plugin.json`, `skills/`, `agents/`, `hooks/hooks.json` | `claude plugin install /path/to/laravel-migrate` (or `claude --plugin-dir /path/to/laravel-migrate`) |
+| **Framework APIs** | Guesses outdated Go/Rust syntax from training memory | Bootstraps live **Framework Intelligence** (`AGENTS.md`, `.agents/skills/`, exact version) from your initialized target before coding |
+| **Database Continuity** | Renames tables/columns, drops decimals, breaks next migration | Parses chronological PHP migrations, preserves schema/keys/precision, and reconciles live `migrations` table rows |
+| **Hidden Data Formats** | Breaks `App\Models\*` morph types, `Crypt` columns, `$2y$` / Sanctum | Audits polymorphic `*_type` discriminators, `encrypted` casts, signed URLs, `SoftDeletes`, and PHP `serialize()` surfaces |
+| **Subsystems** | Only translates HTTP routes; forgets schedulers & webhooks | Audits & plans Console commands, schedulers, mails, notifications, queues, RBAC gates/policies, HMAC webhooks, broadcasting & S3 |
+| **Third-Party Packages** | Quietly swaps or stubs out Composer packages mid-build | Suggests verified Go/Rust crates/modules + live registry versions (`proxy.golang.org` / `crates.io`) & fallbacks **before** coding |
+| **Scope Drift** | AI makes unapproved architectural/package changes silently | Hard **approval & scope-change gates** block target writes if `plan.json` drifts or new packages/features lack user confirmation |
+| **Parity Proof** | *"It compiles"* with subtle JSON `null` vs `[]` or float bugs | Replays HTTP, workflow, HMAC & CLI contracts catching `null` vs `[]`, `"19.90"` vs `19.9`, `422` envelopes, headers & cookies |
+
+---
+
+## Quick Start
+
+### 1. Install the Skills & Plugin
+
+```bash
+# Universal install via skills.sh (Claude Code, Cursor, Codex, OpenCode, etc.)
+npx skills add devravik/laravel-migration
+```
+
+<details>
+<summary>Or install natively for Claude Code, Antigravity, Gemini CLI, Hermes, or Codex</summary>
+
+```bash
+# Claude Code
+claude plugin install /path/to/laravel-migrate
+# Or load directly for one session
+claude --plugin-dir /path/to/laravel-migrate
+
+# Antigravity (AGY)
+agy plugin install /path/to/laravel-migrate
+
+# Gemini CLI
+gemini extensions install /path/to/laravel-migrate
+
+# Hermes Agent / OpenAI Codex / Cursor / OpenCode
+./scripts/install-agents.sh --agent hermes   # or codex / cursor / opencode
+```
+
+> **Standalone `skills.sh` note:** Skills automatically locate the deterministic Python engine via `$LARAVEL_MIGRATE_ROOT` or clone it to `~/.local/share/laravel-migrate` when invoked outside a full plugin directory.
+
+</details>
+
+### 2. Run in Your Workspace Root
+
+Open your AI coding agent in the parent folder containing your Laravel PHP app (`my-app/`), then follow the four gated commands:
+
+```text
+1. /laravel-migrate:audit                     # Read-only PHP source, DB timeline, crypto & package audit
+2. /laravel-migrate:plan --target=go          # or --target=rust (inspects target SDK, generates plan & awaits sign-off)
+3. /laravel-migrate:migrate --target=go       # Builds target-native vertical slices cleanly after approval
+4. /laravel-migrate:verify                    # Replays contracts, DB parity, security scan & cutover checks
+```
+
+---
+
+## The 4-Step Workflow
+
+```mermaid
+flowchart LR
+    A["1. Audit (Read-Only)<br/>audit_laravel.py + package_advisor.py"] --> B["2. Plan & Developer Sign-Off<br/>Framework Intel + planner.py + approve-plan"]
+    B --> C["3. Incremental Native Migrate<br/>Go/Rust Skills + safety-guard.py"]
+    C --> D["4. Verify & Cutover Gate<br/>HTTP/CLI Replay + DB & Applied Migrations + Security"]
+```
+
+| Stage | Skill | What Happens | Saved Artifacts (`.laravel-migrate/`) |
+| :--- | :--- | :--- | :--- |
+| **Audit** | `audit` | Inventories routes, FormRequests, models, chronological migrations, subsystems, third-party packages + live Go/Rust versions, frontend stack (Inertia/Livewire/Blade/Vite), and data/crypto hazards—without touching PHP files. | `state.json`, `source-fingerprint.json`, `audit/{inventory,packages,package-recommendations,database}.json`, `audit/audit-report.md` |
+| **Plan** | `plan` | Verifies or initializes sibling `*-go` / `*-rust` app, reads its live `AGENTS.md` + `.agents/skills/`, builds a dependency-ordered backlog starting with historical `database_migrations`, and requires explicit developer sign-off (`approve-plan`). | `framework-intelligence/{go,rust}/`, `contracts/`, `plans/{go,rust}/{plan.json,migration-plan.md}` |
+| **Migrate** | `migrate` | Implements vertical slices following target framework skills and Pragmatic SOLID. Lifecycle hooks halt target edits if any unapproved package, feature, or schema deviation is needed (`propose-scope-change`). | Native target code + tests, updated `state.json` checkpoints |
+| **Verify** | `verify` | Runs native build/fmt/lint/tests, static security scan (raw SQL, hardcoded secrets, non-constant-time webhook HMACs), PHP-independence check, differential HTTP/CLI contract replay, schema + row-delta + applied `migrations` table checks, and generates deployment + `cutover-checklist.md`. | `verification/{native-gates,security-scan,differential-results,database-parity,migration-history,applied-migrations,deployment-check}.json`, `reports/parity-report.{json,md}` |
+
+---
+
+## Production-Hardened Coverage
+
+Everything needed for real production Laravel applications—not toy CRUD demos:
+
+- **Deep PHP Subsystem Extraction**
+  - Routes (including grouped/prefixed/middleware & `Route::resource` / `apiResource`, plus optional `--run-artisan`), FormRequest rules, Policies, Gates (`Gate::define`, `Gate::before`), Spatie RBAC (`HasRoles`), Artisan commands (`$signature`, `$description`), scheduled tasks & closures (`routes/console.php`, `Kernel.php`), Mailables, multi-channel Notifications, Blade views, Observers, Event-Listener bindings, queue details, Broadcast channels, and Flysystem/S3 disks.
+- **Database History, Row-Delta & Live `migrations` Table Continuity**
+  - Reconstructs exact cumulative DDL history (`create`, `table`, `drop`, `rename`, `morphs`, `softDeletes`, constraints, FKs) into `effective_schema`.
+  - Compares schemas & row-level transitions across **SQLite**, **PostgreSQL**, and **MySQL**, verifies historical migration ordering (`compare-migrations`), and reconciles applied `migrations` table rows (`compare-applied-migrations`) so cutover never re-runs historical DDL.
+- **Third-Party Package Advisor & Informed Approval Gate**
+  - Maps Composer dependencies to Go/Rust replacements, optionally queries **`proxy.golang.org` & `crates.io`** for latest versions (`--check-versions`), and emits concrete fallback strategies (custom native build, ecosystem library, sidecar service, or defer) when no 1:1 equivalent exists.
+  - Enforces explicit plan + package sign-off (`approve-plan`) and out-of-plan confirmation (`propose-scope-change --confirm`) directly via lifecycle hooks.
+- **Data-Format, Crypto & Frontend Stack Awareness**
+  - Audits polymorphic `*_type` FQCN risks vs `Relation::enforceMorphMap`, `encrypted` model casts & `Crypt`, `$2y$` bcrypt / Argon2id / Sanctum / Passport tokens, signed URLs (`URL::temporarySignedRoute`), `SoftDeletes`, PHP `serialize()` queue/session surfaces, Inertia/Livewire/Vite protocols, `RateLimiter::for`, reference seeders, `lang/`, and `DB::raw` / trigger / view hazards.
+- **Strict Laravel Differential Parity & Cutover Readiness**
+  - Catches subtle Go/Rust regressions: `null` slices vs `[]`, decimal string scale truncation (`"19.90"` vs `19.9`), `422` `{message, errors}` validation envelopes, pagination envelopes, CORS / `Cache-Control` / rate-limit headers, and `Set-Cookie` security flags (`HttpOnly`, `SameSite`, `Secure`).
+  - Generates multi-stage `Dockerfile`, `docker-compose.yml`, `production.env.example` (secret-redacted), `systemd` unit, queue-specific `worker.conf`, schedule-annotated `cron`, health checks (`/up`), `rollback.md`, and an app-specific `cutover-checklist.md`.
+
+---
+
+## Non-Negotiable Safety Guardrails
+
+Enforced deterministically by [safety-guard.py](hooks/scripts/safety-guard.py) across Claude Code (`hooks/hooks.json`) and Antigravity (`hooks.json`):
+
+1. **Source PHP Directory is Strictly Read-Only** — Any edit/write inside the audited PHP app is blocked automatically.
+2. **Plan Sign-Off Lock** — Writes inside Go/Rust target directories are blocked until `approve-plan` succeeds (and blocked again if `plan.json` SHA-256 changes after approval).
+3. **Out-of-Plan Scope Lock** — Discovering an unapproved package, feature, or schema change pauses target writes until the developer is informed and confirms (`propose-scope-change --confirm`).
+4. **Production Database Protection** — Destructive DB commands (`migrate:fresh`, `migrate:reset`, `db:wipe`, `DROP DATABASE`, `TRUNCATE`) are blocked; parity checks run only on isolated database clones.
+5. **Honest Status Reporting** — Every gate reports strictly as `verified`, `partially_verified`, `unverified`, `blocked`, or `failed`—never silently skipped.
+
+---
+
+## Install on Any Coding Agent
+
+| Runtime | Discovery & Hooks | Setup |
+| :--- | :--- | :--- |
+| **`skills.sh` CLI** | `skills/{audit,plan,migrate,verify}/SKILL.md` | `npx skills add devravik/laravel-migration` |
+| **Claude Code** | `.claude-plugin/plugin.json`, `skills/`, `agents/`, `hooks/hooks.json` | `claude plugin install /path/to/laravel-migrate` |
 | **Antigravity (AGY)** | `plugin.json`, `skills/`, `agents/`, `rules/AGENTS.md`, `hooks.json` | `agy plugin install /path/to/laravel-migrate` |
-| **Gemini CLI** | `gemini-extension.json`, `GEMINI.md`, `skills/`, `commands/` | `gemini extensions install /path/to/laravel-migrate` (or `gemini extensions link`) |
-| **Hermes Agent** | `AGENTS.md`, `.agents/skills` (`~/.hermes/skills/` or `.agents/skills/`) | `./scripts/install-agents.sh --agent hermes` or symlink into `~/.hermes/skills/` |
-| **OpenAI Codex / Cursor / OpenCode** | `AGENTS.md`, `.agents/skills/*/SKILL.md` | `./scripts/install-agents.sh --agent codex` / `--workspace /path/to/project` |
-| **`skills.sh` (`npx skills`)** | `skills/{audit,plan,migrate,verify}/SKILL.md` | `npx skills add devravik/laravel-migration` (plus clone to `~/.local/share/laravel-migrate` for `engine/`) |
+| **Gemini CLI** | `gemini-extension.json`, `GEMINI.md`, `skills/`, `commands/` | `gemini extensions install /path/to/laravel-migrate` |
+| **Hermes Agent** | `hermes/plugin.yaml`, `hermes/__init__.py`, `AGENTS.md`, `.agents/skills` | `./scripts/install-agents.sh --agent hermes` |
+| **Codex / Cursor / OpenCode** | `AGENTS.md`, `.agents/skills/*/SKILL.md` | `./scripts/install-agents.sh --agent codex` |
 
 ---
 
-## Commands & Workflow
+## Repository Architecture
 
-1. **Audit source & detect targets** (`/laravel-migrate:audit`)
-   - Detects Laravel PHP app(s), versions, Composer/NPM packages, routes, models, migrations, jobs, events, tests, database driver, and any sibling Go/Rust targets.
-   - Saves `.laravel-migrate/state.json`, `.laravel-migrate/source-fingerprint.json`, and `.laravel-migrate/audit/`.
-2. **Plan target architecture** (`/laravel-migrate:plan --target=go` or `--target=rust`)
-   - Runs Framework Intelligence discovery on the Go/Rust target (`AGENTS.md`, `.agents/skills/`, version, validation commands).
-   - Produces a feature-by-feature native architecture plan in `.laravel-migrate/plans/{go,rust}/`.
-3. **Migrate incrementally** (`/laravel-migrate:migrate --target=go` or `--target=rust`)
-   - Implements complete vertical features following native target skills and Pragmatic SOLID rules.
-   - Formats, lints, compiles, and tests each feature natively.
-4. **Verify parity** (`/laravel-migrate:verify`)
-   - Runs deterministic build, test, behavioural, database delta, security, and deployment readiness checks.
-
----
-
-## Repository Structure
+<details>
+<summary>Inspect repository layout, 11 specialist agents, deterministic engine modules & test commands</summary>
 
 ```text
 laravel-migrate/
-├── plugin.json                     # Antigravity plugin manifest
-├── .claude-plugin/plugin.json      # Claude Code plugin manifest
-├── gemini-extension.json           # Gemini CLI extension manifest
-├── AGENTS.md                       # Universal agent instructions
-├── GEMINI.md                       # Gemini CLI context bridge
-├── .agents/skills -> ../skills     # Universal skill discovery symlink
-├── rules/AGENTS.md                 # Plugin always-on safety rules
-├── hooks.json                      # Antigravity lifecycle hooks
-├── hooks/hooks.json                # Claude Code lifecycle hooks
-├── hooks/scripts/safety-guard.py   # Shared deterministic safety guard
-├── commands/laravel-migrate/*.toml # Gemini CLI slash commands
+├── plugin.json                              # Antigravity manifest
+├── .claude-plugin/plugin.json               # Claude Code manifest
+├── gemini-extension.json                    # Gemini CLI extension manifest
+├── hermes/{plugin.yaml,__init__.py}         # Hermes native plugin wrapper
+├── AGENTS.md / GEMINI.md / rules/AGENTS.md  # Universal & plugin safety rules
+├── hooks/scripts/safety-guard.py            # Shared deterministic lifecycle guard
 ├── skills/{audit,plan,migrate,verify}/SKILL.md
-├── agents/*.md                     # 11 specialist agent definitions
-├── engine/                         # Deterministic Python core (M1 + M2 + stubs for M3+)
-├── scripts/                        # CLI wrappers & cross-agent installer
-├── targets/{go,rust}/              # Target discovery, rules, and verification guides
-├── references/                     # Equivalence, SOLID, security, and deployment specs
-└── tests/                          # Automated unit & integration tests
+├── agents/                                  # 11 specialist agent roles:
+│   ├── migration-orchestrator.md            ├── laravel-source-analyst.md
+│   ├── laravel-go-specialist.md             ├── laravel-rust-specialist.md
+│   ├── database-analyst.md                  ├── package-compatibility-analyst.md
+│   ├── behaviour-analyst.md                 ├── architecture-reviewer.md
+│   ├── parity-reviewer.md                   ├── deployment-reviewer.md
+│   └── test-engineer.md
+├── engine/
+│   ├── project-discovery/discover.py        # PHP source & official Go/Rust target detector
+│   ├── source-analysis/audit_laravel.py     # Deep static + --run-artisan PHP auditor
+│   ├── source-analysis/package_advisor.py   # Package alternatives & live Go/Rust versions
+│   ├── framework-intelligence/discover.py   # Target AGENTS.md / skills / version extractor
+│   ├── checkpoint-manager/state_manager.py  # State, drift, approve-plan & scope gates
+│   ├── contract-store/contracts.py          # Contract store & stateful HTTP session client
+│   ├── behaviour-capture/capture.py         # Static & live HTTP/workflow/HMAC/CLI capture
+│   ├── database-comparator/compare_database.py # SQLite/Postgres/MySQL schema, delta & migrations
+│   ├── differential-runner/runner.py        # Strict HTTP/JSON/header/CLI parity runner
+│   ├── migration-planner/planner.py         # Dependency-ordered planner & compatibility matrix
+│   ├── target-adapters/{adapter,security_scan}.py # Native quality gates, PHP scan & security scan
+│   ├── deployment-generator/generator.py    # Docker, Compose, systemd, workers, cron & cutover docs
+│   └── reporting/parity_report.py           # Parity report aggregator & state reconciler
+├── scripts/                                 # CLI wrappers, DB snapshotting & install-agents.sh
+├── references/                              # Continuity, Pragmatic SOLID, parity & security specs
+├── ROADMAP.md                               # Completed Phase 1–3 implementation roadmap
+└── tests/                                   # 35 automated unit & integration tests
 ```
 
----
-
-## Milestones
-
-- **M1 (Implemented)**: Multi-agent plugin foundation, workspace & Laravel source detection, official Go/Rust target verification, static Laravel source audit, persistent `.laravel-migrate/` state & source drift detection.
-- **M2 (Implemented)**: Framework Intelligence discovery (`AGENTS.md`, `.agents/skills/`, framework versions, conventions, validation commands).
-- **M3 (Implemented)**: Behaviour capture (`capture.py`), contract store (`contracts.py`), SQLite/schema database snapshot & delta comparator (`compare_database.py`), and differential HTTP replay runner (`runner.py`).
-- **M4–M5 (Implemented)**: Dependency-ordered framework-native planner & package compatibility matrix (`planner.py`), Go/Rust target reconciliation, quality gate runner, and PHP runtime independence verification (`adapter.py`).
-- **M6 (Implemented)**: Multi-stage Docker/Compose/systemd/worker/scheduler/rollback deployment generator & readiness verifier (`generator.py`) and final parity report aggregator (`parity_report.py`).
-
----
-
-## Development & Verification
+### Local Validation Commands
 
 ```bash
-# Run automated test suite
+# Run full automated test suite (35 unit & integration tests)
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
-# Validate Antigravity plugin manifest & skills
-agy plugin validate . --strict
+# Check shell script syntax
+bash -n scripts/*.sh
 
-# Validate Claude Code plugin manifest & skills
+# Validate plugin manifests
 claude plugin validate .
+agy plugin validate .
 ```
+
+</details>
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).
