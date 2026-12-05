@@ -1727,9 +1727,12 @@ def rehearse_full_production_rollback(
     except Exception as exc:
         errors.append(f"switch_routing_fn('php') failed: {exc}")
 
+    missing_callbacks: list[str] = []
+
     # 4. Reprocess any pending target-enqueued queue/outbox jobs in PHP
     if reprocess_queue_fn is None:
-        steps["queue_jobs_reconciled_in_php"] = True
+        missing_callbacks.append("reprocess_queue_fn")
+        errors.append("Missing mandatory reprocess_queue_fn callback; queue reconciliation unverified")
     else:
         try:
             q_res = reprocess_queue_fn()
@@ -1741,7 +1744,8 @@ def rehearse_full_production_rollback(
 
     # 5. Verify session state continuity across PHP & Redis
     if verify_session_fn is None:
-        steps["session_state_preserved"] = True
+        missing_callbacks.append("verify_session_fn")
+        errors.append("Missing mandatory verify_session_fn callback; session continuity unverified")
     else:
         try:
             steps["session_state_preserved"] = bool(verify_session_fn())
@@ -1752,7 +1756,8 @@ def rehearse_full_production_rollback(
 
     # 6. Verify schema rollback / compatibility
     if verify_schema_revert_fn is None:
-        steps["schema_compatibility_verified"] = True
+        missing_callbacks.append("verify_schema_revert_fn")
+        errors.append("Missing mandatory verify_schema_revert_fn callback; schema compatibility unverified")
     else:
         try:
             steps["schema_compatibility_verified"] = bool(verify_schema_revert_fn())
@@ -1798,7 +1803,8 @@ def rehearse_full_production_rollback(
 
     total_cnt = len(steps)
     passed_cnt = sum(1 for v in steps.values() if v)
-    all_ok = (passed_cnt == total_cnt) and len(errors) == 0
+    all_ok = (passed_cnt == total_cnt) and len(errors) == 0 and not missing_callbacks
+    final_status = "verified" if all_ok else ("unverified" if missing_callbacks else "failed")
     ws_target, audit_fp, source_fp, plan_fp = _workspace_artifact_context(workspace, target_dir)
     run_id = f"rb-rehearsal-{hashlib.sha256(f'{php_url}|{target_url}|{t_marker}'.encode()).hexdigest()[:12]}"
     return {
@@ -1819,11 +1825,12 @@ def rehearse_full_production_rollback(
         "assertions_failed": total_cnt - passed_cnt,
         "assertions_skipped": 0,
         "checks_verified": [k for k, v in steps.items() if v],
+        "missing_callbacks": missing_callbacks,
         "rollback_tested": all_ok,
         "steps": steps,
         "target_row_id": target_row_id,
         "php_rollback_row_id": php_row_id,
-        "status": "verified" if all_ok else "failed",
+        "status": final_status,
         "errors": errors,
     }
 

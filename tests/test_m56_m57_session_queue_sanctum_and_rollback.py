@@ -94,6 +94,68 @@ class TestM56M57SessionQueueSanctumAndRollback(unittest.TestCase):
             self.assertFalse(q["command_analysis"]["json_convertible"])
             self.assertTrue(q["requires_php_worker_drain"])
 
+    def test_m62_rehearse_rollback_fails_closed_when_callbacks_missing(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        rows: list[dict[str, Any]] = []
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                body = json.dumps({"orders": rows}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(n).decode("utf-8"))
+                row = {"id": len(rows) + 1, **data}
+                rows.append(row)
+                body = json.dumps(row).encode("utf-8")
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        php_srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        tgt_srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        threading.Thread(target=php_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=tgt_srv.serve_forever, daemon=True).start()
+        try:
+            php_u = f"http://127.0.0.1:{php_srv.server_address[1]}"
+            tgt_u = f"http://127.0.0.1:{tgt_srv.server_address[1]}"
+            base_kw = dict(
+                php_url=php_u,
+                target_url=tgt_u,
+                read_route="/api/orders",
+                write_route="/api/orders",
+                target_write_payload={"sku": "M62-TGT-1"},
+                php_rollback_write_payload={"sku": "M62-PHP-2"},
+                stop_target_fn=lambda: (tgt_srv.shutdown(), True)[1],
+                switch_routing_fn=lambda _: True,
+                php_update_target_row_fn=lambda _id, _m: True,
+            )
+            res_none = deploy_mod.rehearse_full_production_rollback(**base_kw)
+            self.assertEqual(res_none["status"], "unverified", res_none)
+            self.assertFalse(res_none["rollback_tested"])
+            self.assertEqual(res_none["exit_code"], 1)
+            self.assertEqual(
+                set(res_none["missing_callbacks"]),
+                {"reprocess_queue_fn", "verify_session_fn", "verify_schema_revert_fn"},
+            )
+            self.assertFalse(res_none["steps"]["queue_jobs_reconciled_in_php"])
+            self.assertFalse(res_none["steps"]["session_state_preserved"])
+            self.assertFalse(res_none["steps"]["schema_compatibility_verified"])
+        finally:
+            php_srv.shutdown()
+            php_srv.server_close()
+            tgt_srv.server_close()
+
     def test_m56_m57_live_sanctum_abilities_session_queue_and_full_rollback(self) -> None:
         pg_dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
         redis_url = os.environ.get("TEST_REDIS_URL", "").strip()
@@ -405,6 +467,29 @@ class TestM56M57SessionQueueSanctumAndRollback(unittest.TestCase):
                     ).stdout.strip()
                     return res == "1"
 
+                def _verify_schema_compat() -> bool:
+                    mig_st = subprocess.run(
+                        ["php", "artisan", "migrate:status"],
+                        cwd=str(php_app),
+                        env=net_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    cols = subprocess.run(
+                        [
+                            shutil.which("psql"),
+                            app_dsn,
+                            "-At",
+                            "-c",
+                            "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('orders','sessions','personal_access_tokens','outbox_events') ORDER BY table_name;",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    ).stdout.splitlines()
+                    return mig_st.returncode == 0 and cols == ["orders", "outbox_events", "personal_access_tokens", "sessions"]
+
                 rb = deploy_mod.rehearse_full_production_rollback(
                     php_url=php_url,
                     target_url=go_url,
@@ -417,6 +502,7 @@ class TestM56M57SessionQueueSanctumAndRollback(unittest.TestCase):
                     php_update_target_row_fn=_php_update_row,
                     reprocess_queue_fn=_reprocess_outbox,
                     verify_session_fn=_php_verify_session,
+                    verify_schema_revert_fn=_verify_schema_compat,
                     redis_url=redis_url,
                 )
                 self.assertEqual(rb["status"], "verified", rb)

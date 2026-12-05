@@ -144,8 +144,8 @@ def _normalize_foreign_keys(meta: dict[str, Any]) -> list[dict[str, Any]]:
         ref_tbl = str(fk.get("table") or "").strip()
         if not cols or not ref_tbl:
             continue
-        if not ref_cols:
-            ref_cols = ["id"]
+        # M64: Never guess ["id"] when referenced columns are missing or mismatched in arity.
+        incomplete = (not ref_cols) or (len(ref_cols) != len(cols))
         out.append(
             {
                 "name": str(fk.get("name") or "").strip(),
@@ -155,7 +155,9 @@ def _normalize_foreign_keys(meta: dict[str, Any]) -> list[dict[str, Any]]:
                 "on_delete": str(fk.get("on_delete") or "").strip().lower(),
                 "on_update": str(fk.get("on_update") or "").strip().lower(),
                 "deferrable": bool(fk.get("deferrable", False)),
-                "validated": bool(fk.get("validated", True)),
+                "validated": bool(fk.get("validated", True)) and not incomplete,
+                "incomplete": incomplete,
+                "status": "unsupported" if incomplete else "verified",
             }
         )
     return out
@@ -167,6 +169,8 @@ def _topological_table_order(tables: dict[str, dict[str, Any]]) -> list[str]:
     deps: dict[str, set[str]] = {t: set() for t in names}
     for t, meta in tables.items():
         for fk in _normalize_foreign_keys(meta):
+            if fk.get("incomplete"):
+                continue
             ref = fk["table"]
             if ref in tables and ref != t:
                 deps[t].add(ref)
@@ -471,15 +475,16 @@ def _render_rust_schema_column(
     if col_name in inline_fk_map:
         fk = inline_fk_map[col_name]
         ref_tbl = fk["table"]
-        line = f'            table.foreign_id("{col_name}")'
+        if kind == "uuid":
+            line = f'            table.foreign_uuid("{col_name}")'
+        elif kind == "ulid":
+            line = f'            table.foreign_ulid("{col_name}")'
+        else:
+            line = f'            table.foreign_id("{col_name}")'
         if nullable:
             line += ".nullable()"
         line += f'.references("{ref_tbl}")'
-        on_del = fk.get("on_delete", "")
-        if on_del == "cascade":
-            line += ".cascade_on_delete()"
-        elif on_del == "set null":
-            line += ".null_on_delete()"
+        line += _rust_fk_actions(fk)
         return line + ";"
 
     if kind == "uuid":
@@ -513,14 +518,47 @@ def _render_rust_schema_column(
     elif col_name in unique_cols:
         line += ".unique()"
 
+    stored_as = str(col_meta.get("stored_as") or col_meta.get("generated_as") or "").strip()
+    virtual_as = str(col_meta.get("virtual_as") or "").strip()
+    if stored_as:
+        line += f".stored_as(laravel::db::raw!({_go_escape(stored_as)}))"
+    elif virtual_as:
+        line += f".virtual_as(laravel::db::raw!({_go_escape(virtual_as)}))"
+
     d_kind, d_val = _classify_default(col_meta.get("default"), t)
-    if d_kind in ("int", "float", "bool"):
+    if d_kind == "use_current":
+        line += ".use_current()"
+    elif d_kind == "raw_sql":
+        line += f".default(laravel::db::raw!({_go_escape(d_val)}))"
+    elif d_kind in ("int", "float", "bool"):
         line += f".default({d_val})"
     elif d_kind == "string":
         line += f".default({_go_escape(d_val)})"
-    elif d_kind in ("raw_sql", "use_current"):
-        line += f' /* sql_default: {d_val} */'
     return line + ";"
+
+
+def _rust_fk_actions(fk: dict[str, Any]) -> str:
+    """Render ON DELETE and ON UPDATE modifier chains for laravel-rust foreign keys."""
+    out = ""
+    on_del = str(fk.get("on_delete") or "").lower().strip()
+    if on_del == "cascade":
+        out += ".cascade_on_delete()"
+    elif on_del == "set null":
+        out += ".null_on_delete()"
+    elif on_del == "restrict":
+        out += ".restrict_on_delete()"
+    elif on_del == "no action":
+        out += ".no_action_on_delete()"
+    on_upd = str(fk.get("on_update") or "").lower().strip()
+    if on_upd == "cascade":
+        out += ".cascade_on_update()"
+    elif on_upd == "set null":
+        out += ".null_on_update()"
+    elif on_upd == "restrict":
+        out += ".restrict_on_update()"
+    elif on_upd == "no action":
+        out += ".no_action_on_update()"
+    return out
 
 
 def _sql_literal(v: str) -> str:
@@ -555,9 +593,12 @@ def _collect_rules_for_table(inventory: dict[str, Any], singular_name: str, tbl:
         items = [{"file": k, "rules": v} for k, v in rr_raw.items() if isinstance(v, dict)]
     else:
         items = [r for r in rr_raw if isinstance(r, dict)]
+    sing_norm = re.sub(r"[^a-z0-9]+", "", singular_name.lower())
+    tbl_norm = re.sub(r"[^a-z0-9]+", "", tbl.lower())
     for rr in items:
         f_low = str(rr.get("file") or "").lower()
-        if singular_name in f_low or tbl.lower() in f_low:
+        f_norm = re.sub(r"[^a-z0-9]+", "", f_low)
+        if singular_name in f_low or tbl.lower() in f_low or (sing_norm and sing_norm in f_norm) or (tbl_norm and tbl_norm in f_norm):
             for field, r_str in (rr.get("rules") or {}).items():
                 parts = []
                 for p in str(r_str).split("|"):
@@ -755,15 +796,132 @@ def _safe_write_generated_file(
     return True
 
 
+def _go_typed_literal(raw_val: str, go_base: str) -> tuple[str, bool]:
+    """M64: Convert a Laravel rule parameter into a typed Go literal matching go_base."""
+    v = raw_val.strip()
+    if go_base in ("int64", "uint64"):
+        if re.fullmatch(r"-?\d+", v):
+            if go_base == "uint64" and v.startswith("-"):
+                return "", False
+            return f"{go_base}({v})", True
+        return "", False
+    if go_base == "float64":
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", v):
+            return f"float64({v})", True
+        return "", False
+    if go_base == "bool":
+        low = v.lower()
+        if low in ("true", "1"):
+            return "true", True
+        if low in ("false", "0"):
+            return "false", True
+        return "", False
+    if go_base == "numeric.Decimal":
+        return _go_escape(v), True
+    return _go_escape(v), True
+
+
+def _go_field_presence_expr(
+    other_col: str,
+    field_meta: dict[str, tuple[str, bool]],
+    *,
+    negate: bool = False,
+) -> str:
+    """M64: Type-safe Go expression checking whether another field is non-empty/present or empty/absent."""
+    other_p = _pascal_case(other_col)
+    base_t, is_ptr = field_meta.get(other_col, ("string", False))
+    if is_ptr:
+        return f"f.{other_p} == nil" if negate else f"f.{other_p} != nil"
+    if base_t in ("int64", "uint64", "float64"):
+        return f"f.{other_p} == 0" if negate else f"f.{other_p} != 0"
+    if base_t == "bool":
+        return f"!f.{other_p}" if negate else f"f.{other_p}"
+    if base_t in ("numeric.Decimal", "time.Time"):
+        return f"f.{other_p}.IsZero()" if negate else f"!f.{other_p}.IsZero()"
+    if base_t in ("[]byte", "json.RawMessage", "[]int64", "[]string"):
+        return f"len(f.{other_p}) == 0" if negate else f"len(f.{other_p}) > 0"
+    return f'f.{other_p} == ""' if negate else f'f.{other_p} != ""'
+
+
+def _go_field_eq_expr(
+    other_col: str,
+    raw_vals: list[str],
+    field_meta: dict[str, tuple[str, bool]],
+    *,
+    negate: bool = False,
+) -> str:
+    """M64: Type-safe Go comparison expression for required_if / required_unless / exclude_if / prohibited_if."""
+    other_p = _pascal_case(other_col)
+    base_t, is_ptr = field_meta.get(other_col, ("string", False))
+    lhs = f"(*f.{other_p})" if is_ptr else f"f.{other_p}"
+    comps: list[str] = []
+    for rv in raw_vals:
+        lit, ok = _go_typed_literal(rv, base_t)
+        if not ok:
+            continue
+        if base_t == "numeric.Decimal":
+            comps.append(f"{lhs}.String() == {lit}")
+        else:
+            comps.append(f"{lhs} == {lit}")
+    if not comps:
+        return "false" if not negate else "true"
+    joined = " || ".join(comps) if len(comps) > 1 else comps[0]
+    if is_ptr:
+        match_expr = f"(f.{other_p} != nil && ({joined}))" if len(comps) > 1 else f"(f.{other_p} != nil && {joined})"
+    else:
+        match_expr = f"({joined})" if len(comps) > 1 else joined
+    return f"!({match_expr})" if negate else match_expr
+
+
+def _go_unique_rule_expr(
+    col_name: str,
+    table_name: str,
+    model_name: str,
+    unique_rule_str: str | None,
+    field_meta: dict[str, tuple[str, bool]],
+) -> str:
+    """M64: Render rule.Unique(...) supporting tenant Where scopes, ignored IDs, and custom ID columns."""
+    if not unique_rule_str or ":" not in unique_rule_str:
+        return f"model.Unique[models.{model_name}]()"
+    args = [p.strip() for p in unique_rule_str.split(":", 1)[1].split(",")]
+    u_tbl = args[0] or table_name
+    u_col = args[1] if len(args) > 1 and args[1] else col_name
+    ignore_val = args[2] if len(args) > 2 else ""
+    id_col = args[3] if len(args) > 3 else ""
+    extra_wheres = args[4:] if len(args) > 4 else []
+    has_ignore = bool(ignore_val) and ignore_val.upper() != "NULL"
+    has_extra = len(extra_wheres) >= 2
+    if u_tbl == table_name and u_col == col_name and not has_ignore and not has_extra and not id_col:
+        return f"model.Unique[models.{model_name}]()"
+    expr = f"rule.Unique({_go_escape(u_tbl)}, {_go_escape(u_col)})"
+    for i in range(0, len(extra_wheres) - 1, 2):
+        w_col, w_val = extra_wheres[i], extra_wheres[i + 1]
+        if w_col in field_meta:
+            w_p = _pascal_case(w_col)
+            expr += f".Where({_go_escape(w_col)}, f.{w_p})"
+        else:
+            expr += f".Where({_go_escape(w_col)}, {_go_escape(w_val)})"
+    if has_ignore:
+        ign_lit = ignore_val if re.fullmatch(r"-?\d+", ignore_val) else _go_escape(ignore_val)
+        if id_col and id_col != "id":
+            expr += f'.WhereGroup(func(q *db.Query) *db.Query {{ return q.Where({_go_escape(id_col)}, "<>", {ign_lit}) }})'
+        else:
+            expr += f".Ignore({ign_lit})"
+    return expr
+
+
 def _resolve_go_handler_field_spec(
     cn: str,
     cm: dict[str, Any],
     raw_rs: list[str],
     unique_cols: set[str],
     model_name: str,
-    field_is_ptr: dict[str, bool],
+    field_meta: dict[str, tuple[str, bool]],
+    *,
+    table_name: str = "",
+    extra_rules: list[str] | None = None,
 ) -> tuple[str, list[str], str, bool]:
-    """M53: Distinguish DB nullability vs Laravel validation rules accurately."""
+    """M53/M64: Distinguish DB nullability vs Laravel validation and emit type-safe conditional rules."""
     has_nullable = "nullable" in raw_rs
     has_sometimes = "sometimes" in raw_rs
     is_db_nullable = not bool(cm.get("notnull", True))
@@ -783,31 +941,51 @@ def _resolve_go_handler_field_spec(
     if "missing" in raw_rs:
         f_rules.append("rule.Missing")
 
+    unique_rule_str: str | None = None
     for r in raw_rs:
         if r.startswith("required_if:"):
-            parts = r.split(":", 1)[1].split(",", 1)
-            if len(parts) == 2:
-                other_col, target_val = parts[0].strip(), parts[1].strip()
-                other_p = _pascal_case(other_col)
-                cond = (
-                    f"(f.{other_p} != nil && *f.{other_p} == {_go_escape(target_val)})"
-                    if field_is_ptr.get(other_col, False)
-                    else f"f.{other_p} == {_go_escape(target_val)}"
-                )
+            parts = [p.strip() for p in r.split(":", 1)[1].split(",") if p.strip()]
+            if len(parts) >= 2:
+                cond = _go_field_eq_expr(parts[0], parts[1:], field_meta)
+                f_rules.append(f"rule.When({cond}, rule.Required)")
+        elif r.startswith("required_unless:"):
+            parts = [p.strip() for p in r.split(":", 1)[1].split(",") if p.strip()]
+            if len(parts) >= 2:
+                cond = _go_field_eq_expr(parts[0], parts[1:], field_meta, negate=True)
                 f_rules.append(f"rule.When({cond}, rule.Required)")
         elif r.startswith("required_with:"):
-            other_col = r.split(":", 1)[1].split(",", 1)[0].strip()
-            other_p = _pascal_case(other_col)
-            cond = f"f.{other_p} != nil" if field_is_ptr.get(other_col, False) else f'f.{other_p} != ""'
-            f_rules.append(f"rule.When({cond}, rule.Required)")
+            others = [p.strip() for p in r.split(":", 1)[1].split(",") if p.strip()]
+            if others:
+                cond = " || ".join(_go_field_presence_expr(o, field_meta) for o in others)
+                f_rules.append(f"rule.When({cond}, rule.Required)")
+        elif r.startswith("required_without:"):
+            others = [p.strip() for p in r.split(":", 1)[1].split(",") if p.strip()]
+            if others:
+                cond = " || ".join(_go_field_presence_expr(o, field_meta, negate=True) for o in others)
+                f_rules.append(f"rule.When({cond}, rule.Required)")
+        elif r.startswith("required_without_all:"):
+            others = [p.strip() for p in r.split(":", 1)[1].split(",") if p.strip()]
+            if others:
+                cond = " && ".join(_go_field_presence_expr(o, field_meta, negate=True) for o in others)
+                f_rules.append(f"rule.When({cond}, rule.Required)")
+        elif r.startswith(("exclude_if:", "prohibited_if:")):
+            parts = [p.strip() for p in r.split(":", 1)[1].split(",") if p.strip()]
+            if len(parts) >= 2:
+                cond = _go_field_eq_expr(parts[0], parts[1:], field_meta)
+                f_rules.append(f"rule.When({cond}, rule.Prohibited)")
+        elif r.startswith("exclude_unless:"):
+            parts = [p.strip() for p in r.split(":", 1)[1].split(",") if p.strip()]
+            if len(parts) >= 2:
+                cond = _go_field_eq_expr(parts[0], parts[1:], field_meta, negate=True)
+                f_rules.append(f"rule.When({cond}, rule.Prohibited)")
         elif r.startswith("min:"):
             min_raw = r.split(":", 1)[1]
-            min_m = re.match(r"-?\d+", min_raw)
+            min_m = re.match(r"-?\d+(?:\.\d+)?", min_raw)
             if min_m:
                 f_rules.append(f"rule.Min({min_m.group(0)})")
         elif r.startswith("max:"):
             max_raw = r.split(":", 1)[1]
-            max_m = re.match(r"-?\d+", max_raw)
+            max_m = re.match(r"-?\d+(?:\.\d+)?", max_raw)
             if max_m:
                 f_rules.append(f"rule.Max({max_m.group(0)})")
         elif r == "email":
@@ -822,9 +1000,14 @@ def _resolve_go_handler_field_spec(
             f_rules.append("rule.Boolean")
         elif r == "json":
             f_rules.append("rule.JSON")
+        elif r.startswith("unique:"):
+            unique_rule_str = r
 
-    if cn in unique_cols or any(r.startswith("unique:") for r in raw_rs):
-        f_rules.append(f"model.Unique[models.{model_name}]()")
+    if extra_rules:
+        f_rules.extend(extra_rules)
+
+    if cn in unique_cols or unique_rule_str is not None:
+        f_rules.append(_go_unique_rule_expr(cn, table_name or f"{model_name.lower()}s", model_name, unique_rule_str, field_meta))
 
     # M53: NEVER force rule.Min(1) on integer columns and NEVER force rule.Required when omitted!
     return go_t, f_rules, ("is_required" if "required" in raw_rs else "optional"), is_num
@@ -895,6 +1078,8 @@ def generate_from_audit(
         set(approved_route_removals or []),
     )
 
+    incomplete_fks: list[dict[str, Any]] = []
+
     if kind == "go":
         mod_name = _read_go_module_name(t_root)
         mig_dir = t_root / "database" / "migrations"
@@ -927,7 +1112,23 @@ def generate_from_audit(
                 pk_cols = ["id"]
 
             inline_fk_map: dict[str, dict[str, Any]] = {}
+            incomplete_fk_comments: list[str] = []
             for fk in _normalize_foreign_keys(meta):
+                if fk.get("incomplete"):
+                    incomplete_fks.append(
+                        {
+                            "table": tbl,
+                            "columns": fk["columns"],
+                            "references_table": fk["table"],
+                            "references_columns": fk["references"],
+                            "status": "unsupported",
+                            "reason": "incomplete_foreign_key_metadata",
+                        }
+                    )
+                    incomplete_fk_comments.append(
+                        f"\t\t// UNSUPPORTED_INCOMPLETE_FK: columns={fk['columns']} references={fk['table']}({fk['references']})"
+                    )
+                    continue
                 can_inline = (
                     len(fk["columns"]) == 1
                     and len(fk["references"]) == 1
@@ -989,6 +1190,7 @@ def generate_from_audit(
             for chk in meta.get("checks") or []:
                 if isinstance(chk, dict) and chk.get("name") and chk.get("condition"):
                     col_lines.append(f"\t\ttable.Check({_go_escape(str(chk['name']))}, {_go_escape(str(chk['condition']))})")
+            col_lines.extend(incomplete_fk_comments)
 
             imp_lines = ['\t"context"', ""]
             if uses_db:
@@ -1036,6 +1238,21 @@ def generate_from_audit(
                 else:
                     col_lines.append(f"\t\ttable.Index({', '.join(_go_escape(c) for c in ix['columns'])})")
             for fk in ext["foreign_keys"]:
+                if fk.get("incomplete"):
+                    incomplete_fks.append(
+                        {
+                            "table": tbl,
+                            "columns": fk["columns"],
+                            "references_table": fk["table"],
+                            "references_columns": fk["references"],
+                            "status": "unsupported",
+                            "reason": "incomplete_foreign_key_metadata",
+                        }
+                    )
+                    col_lines.append(
+                        f"\t\t// UNSUPPORTED_INCOMPLETE_FK: columns={fk['columns']} references={fk['table']}({fk['references']})"
+                    )
+                    continue
                 deferred_fks.append((tbl, fk))
             imp_lines = ['\t"context"', ""]
             if uses_db:
@@ -1210,12 +1427,27 @@ def generate_from_audit(
             writable_cols = [
                 (cn, cm)
                 for cn, cm in cols.items()
-                if cn not in pk_set and cn not in ("created_at", "updated_at", "deleted_at")
+                if cn not in pk_set
+                and cn not in ("created_at", "updated_at", "deleted_at")
+                and not (cm.get("stored_as") or cm.get("generated_as") or cm.get("virtual_as"))
             ]
             field_is_ptr: dict[str, bool] = {}
+            field_meta: dict[str, tuple[str, bool]] = {}
             for cn, cm in writable_cols:
                 raw_rs = col_rules.get(cn, [])
-                field_is_ptr[cn] = ("nullable" in raw_rs) or ("sometimes" in raw_rs) or (not bool(cm.get("notnull", True)))
+                is_ptr = ("nullable" in raw_rs) or ("sometimes" in raw_rs) or (not bool(cm.get("notnull", True)))
+                field_is_ptr[cn] = is_ptr
+                raw_go_t, _ = _col_go_type(cn, cm, False, force_nullable=False)
+                field_meta[cn] = (raw_go_t.lstrip("*"), is_ptr)
+
+            prohibits_map: dict[str, list[str]] = {}
+            for cn, _ in writable_cols:
+                for r in col_rules.get(cn, []):
+                    if r.startswith("prohibits:"):
+                        targets = [p.strip() for p in r.split(":", 1)[1].split(",") if p.strip()]
+                        cond = _go_field_presence_expr(cn, field_meta)
+                        for tgt in targets:
+                            prohibits_map.setdefault(tgt, []).append(f"rule.When({cond}, rule.Prohibited)")
 
             form_fields: list[str] = []
             rule_lines: list[str] = []
@@ -1228,7 +1460,14 @@ def generate_from_audit(
             for cn, cm in writable_cols:
                 raw_rs = col_rules.get(cn, [])
                 go_t, f_rules, req_kind, _ = _resolve_go_handler_field_spec(
-                    cn, cm, raw_rs, unique_cols, m_name, field_is_ptr
+                    cn,
+                    cm,
+                    raw_rs,
+                    unique_cols,
+                    m_name,
+                    field_meta,
+                    table_name=tbl,
+                    extra_rules=prohibits_map.get(cn),
                 )
                 _, f_imps = _col_go_type(cn, cm, False, force_nullable=field_is_ptr[cn])
                 handler_type_imps.update(f_imps)
@@ -1438,10 +1677,27 @@ def generate_from_audit(
                 pk_cols = ["id"]
 
             inline_fk_map_rs: dict[str, dict[str, Any]] = {}
+            incomplete_fk_comments_rs: list[str] = []
             for fk in _normalize_foreign_keys(meta):
+                if fk.get("incomplete"):
+                    incomplete_fks.append(
+                        {
+                            "table": tbl,
+                            "columns": fk["columns"],
+                            "references_table": fk["table"],
+                            "references_columns": fk["references"],
+                            "status": "unsupported",
+                            "reason": "incomplete_foreign_key_metadata",
+                        }
+                    )
+                    incomplete_fk_comments_rs.append(
+                        f"            // UNSUPPORTED_INCOMPLETE_FK: columns={fk['columns']} references={fk['table']}({fk['references']})"
+                    )
+                    continue
                 if (
                     len(fk["columns"]) == 1
                     and len(fk["references"]) == 1
+                    and fk["references"][0] == "id"
                     and fk["table"] in created_so_far_rs
                     and fk["table"] != tbl
                     and not fk["deferrable"]
@@ -1467,16 +1723,106 @@ def generate_from_audit(
                 r_lines.append("            table.timestamps();")
             if len(pk_cols) > 1:
                 r_lines.append(f"            table.primary(&[{', '.join(_go_escape(c) for c in pk_cols)}]);")
+            raw_index_sqls_rs: list[str] = []
             for ix in _extract_indexes(meta):
                 if ix["unique"] and len(ix["columns"]) == 1 and ix["columns"][0] in unique_cols:
                     continue
-                if ix["unique"] and not ix["where"] and not ix["expressions"]:
-                    r_lines.append(f"            table.unique(&[{', '.join(_go_escape(c) for c in ix['columns'])}]);")
-                elif not ix["where"] and not ix["expressions"]:
-                    r_lines.append(f"            table.index(&[{', '.join(_go_escape(c) for c in ix['columns'])}]);")
-            r_lines.extend(["        })", "        .await?;", "    Ok(())", "}"])
+                if ix["where"] or ix["expressions"] or ix["include"] or ix["orders"] or ix["deferrable"]:
+                    raw_index_sqls_rs.append(_build_index_raw_sql(tbl, ix))
+                elif ix["unique"]:
+                    line = f"            table.unique(&[{', '.join(_go_escape(c) for c in ix['columns'])}])"
+                    if ix["name"]:
+                        line += f".name({_go_escape(ix['name'])})"
+                    r_lines.append(line + ";")
+                else:
+                    line = f"            table.index(&[{', '.join(_go_escape(c) for c in ix['columns'])}])"
+                    if ix["name"]:
+                        line += f".name({_go_escape(ix['name'])})"
+                    r_lines.append(line + ";")
+            for chk in meta.get("checks") or []:
+                if isinstance(chk, dict) and chk.get("name") and chk.get("condition"):
+                    raw_index_sqls_rs.append(
+                        f'ALTER TABLE "{tbl}" ADD CONSTRAINT "{chk["name"]}" CHECK ({chk["condition"]})'
+                    )
+            r_lines.extend(incomplete_fk_comments_rs)
+            r_lines.extend(["        })", "        .await?;"])
+            for sql_stmt in raw_index_sqls_rs:
+                r_lines.append(f"    laravel::db::query!(&mut *tx, {_go_escape(sql_stmt)}).statement().await?;")
+            r_lines.extend(["    Ok(())", "}"])
             _write(f"database/migrations/{ts_stem}.rs", "\n".join(r_lines) + "\n")
             created_so_far_rs.add(tbl)
+
+        for fw_idx, (tbl, ext) in enumerate(ext_framework_tables.items(), start=1):
+            ts_stem = f"2026_12_05_90{fw_idx:04d}_extend_{tbl}_table"
+            ext_lines_rs = [
+                "use laravel::db::AnyTransaction;",
+                "",
+                "pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {",
+                "    tx.schema()",
+                f'        .alter("{tbl}", |table| {{',
+            ]
+            ext_raw_sqls_rs: list[str] = []
+            for cn, cm in ext["columns"].items():
+                ext_lines_rs.append(_render_rust_schema_column(cn, cm, [], {}, set()))
+            for ix in ext["indexes"]:
+                if ix["where"] or ix["expressions"] or ix["include"] or ix["orders"] or ix["deferrable"]:
+                    ext_raw_sqls_rs.append(_build_index_raw_sql(tbl, ix))
+                elif ix["unique"]:
+                    line = f"            table.unique(&[{', '.join(_go_escape(c) for c in ix['columns'])}])"
+                    if ix["name"]:
+                        line += f".name({_go_escape(ix['name'])})"
+                    ext_lines_rs.append(line + ";")
+                else:
+                    line = f"            table.index(&[{', '.join(_go_escape(c) for c in ix['columns'])}])"
+                    if ix["name"]:
+                        line += f".name({_go_escape(ix['name'])})"
+                    ext_lines_rs.append(line + ";")
+            for fk in ext["foreign_keys"]:
+                if fk.get("incomplete"):
+                    incomplete_fks.append(
+                        {
+                            "table": tbl,
+                            "columns": fk["columns"],
+                            "references_table": fk["table"],
+                            "references_columns": fk["references"],
+                            "status": "unsupported",
+                            "reason": "incomplete_foreign_key_metadata",
+                        }
+                    )
+                    ext_lines_rs.append(
+                        f"            // UNSUPPORTED_INCOMPLETE_FK: columns={fk['columns']} references={fk['table']}({fk['references']})"
+                    )
+                    continue
+                deferred_fks_rs.append((tbl, fk))
+            ext_lines_rs.extend(["        })", "        .await?;"])
+            for sql_stmt in ext_raw_sqls_rs:
+                ext_lines_rs.append(f"    laravel::db::query!(&mut *tx, {_go_escape(sql_stmt)}).statement().await?;")
+            ext_lines_rs.extend(["    Ok(())", "}"])
+            _write(f"database/migrations/{ts_stem}.rs", "\n".join(ext_lines_rs) + "\n")
+
+        if deferred_fks_rs:
+            by_tbl_rs: dict[str, list[dict[str, Any]]] = {}
+            for tbl, fk in deferred_fks_rs:
+                by_tbl_rs.setdefault(tbl, []).append(fk)
+            fk_blocks_rs: list[str] = []
+            for tbl, fks in by_tbl_rs.items():
+                fk_blocks_rs.append(f'    tx.schema().alter("{tbl}", |table| {{')
+                for fk in fks:
+                    cols_s = ", ".join(_go_escape(c) for c in fk["columns"])
+                    refs_s = ", ".join(_go_escape(c) for c in fk["references"])
+                    chain = f'        table.foreign(&[{cols_s}]).references({_go_escape(fk["table"])}, &[{refs_s}])'
+                    chain += _rust_fk_actions(fk)
+                    fk_blocks_rs.append(chain + ";")
+                fk_blocks_rs.append("    }).await?;")
+            df_rs = [
+                "use laravel::db::AnyTransaction;",
+                "",
+                "pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {",
+                *fk_blocks_rs,
+                "    Ok(())",
+                "}",
+            ]
+            _write("database/migrations/9999_12_31_000001_add_deferred_foreign_keys.rs", "\n".join(df_rs) + "\n")
 
         # Rust models
         model_sources_rs: dict[str, dict[str, Any]] = dict(ordered_app_tables)
@@ -1487,24 +1833,57 @@ def generate_from_audit(
         for tbl, meta in model_sources_rs.items():
             sing = _singular(tbl)
             m_name = _pascal_case(sing)
-            pk_set = set(meta.get("primary_key") or [])
-            cols = meta.get("columns") or {}
-            imp_crates: set[str] = set()
-            r_fields: list[str] = []
-            for cn, cm in cols.items():
-                rust_t, f_imps = _col_rust_type(cn, cm, cn in pk_set)
-                imp_crates.update(f_imps)
-                if cm.get("default") is not None:
-                    r_fields.append("    #[default]")
-                r_fields.append(f"    pub {cn}: {rust_t},")
-            rm_lines = ["use laravel::model::model;"]
-            if "decimal" in imp_crates:
-                rm_lines.append("use laravel::numeric::Decimal;")
-            if "timestamp" in imp_crates:
-                rm_lines.append("use laravel::time::Timestamp;")
-            rm_lines.extend(["", "#[model]", f"pub struct {m_name} {{", *r_fields, "}"])
-            _write(f"src/models/{sing}.rs", "\n".join(rm_lines) + "\n")
-            if f"pub mod {sing};" not in mod_exports:
+            existing_rs_model = t_root / "src" / "models" / f"{sing}.rs"
+            if tbl in ext_framework_tables and existing_rs_model.is_file():
+                existing_txt = existing_rs_model.read_text(encoding="utf-8")
+                ext_cols = ext_framework_tables[tbl]["columns"]
+                extra_fields: list[str] = []
+                extra_imps: set[str] = set()
+                for cn, cm in ext_cols.items():
+                    if re.search(rf"\bpub\s+{re.escape(cn)}\s*:", existing_txt):
+                        continue
+                    rust_t, f_imps = _col_rust_type(cn, cm, False)
+                    extra_imps.update(f_imps)
+                    if cm.get("default") is not None:
+                        extra_fields.append("    #[default]")
+                    extra_fields.append(f"    pub {cn}: {rust_t},")
+                if extra_fields:
+                    merged_txt = existing_txt
+                    if "decimal" in extra_imps and "laravel::numeric::Decimal" not in merged_txt:
+                        merged_txt = "use laravel::numeric::Decimal;\n" + merged_txt
+                    if "timestamp" in extra_imps and "laravel::time::Timestamp" not in merged_txt:
+                        merged_txt = "use laravel::time::Timestamp;\n" + merged_txt
+                    merged_txt = re.sub(
+                        rf"(pub\s+struct\s+{re.escape(m_name)}\s*\{{.*?)(^\}})",
+                        lambda m: m.group(1).rstrip() + "\n" + "\n".join(extra_fields) + "\n" + m.group(2),
+                        merged_txt,
+                        count=1,
+                        flags=re.DOTALL | re.MULTILINE,
+                    )
+                    _write(f"src/models/{sing}.rs", merged_txt)
+            else:
+                pk_cols_m = [str(c) for c in (meta.get("primary_key") or [])]
+                pk_set = set(pk_cols_m)
+                cols = meta.get("columns") or {}
+                key_col_rs = pk_cols_m[0] if ("id" not in cols and pk_cols_m) else None
+                imp_crates: set[str] = set()
+                r_fields: list[str] = []
+                for cn, cm in cols.items():
+                    rust_t, f_imps = _col_rust_type(cn, cm, cn in pk_set)
+                    imp_crates.update(f_imps)
+                    if cn == key_col_rs:
+                        r_fields.append("    #[key]")
+                    if cm.get("default") is not None:
+                        r_fields.append("    #[default]")
+                    r_fields.append(f"    pub {cn}: {rust_t},")
+                rm_lines = ["use laravel::model::model;"]
+                if "decimal" in imp_crates:
+                    rm_lines.append("use laravel::numeric::Decimal;")
+                if "timestamp" in imp_crates:
+                    rm_lines.append("use laravel::time::Timestamp;")
+                rm_lines.extend(["", "#[model]", f"pub struct {m_name} {{", *r_fields, "}"])
+                _write(f"src/models/{sing}.rs", "\n".join(rm_lines) + "\n")
+            if not re.search(rf"\b(?:pub\s+)?mod\s+{re.escape(sing)}\s*;", mod_exports):
                 mod_exports += f"\npub mod {sing};\npub use {sing}::{m_name};\n"
         _write("src/models/mod.rs", mod_exports.lstrip("\n"))
 
@@ -1527,7 +1906,9 @@ def generate_from_audit(
             writable_cols = [
                 (cn, cm)
                 for cn, cm in cols.items()
-                if cn not in pk_set and cn not in ("created_at", "updated_at", "deleted_at")
+                if cn not in pk_set
+                and cn not in ("created_at", "updated_at", "deleted_at")
+                and not (cm.get("stored_as") or cm.get("generated_as") or cm.get("virtual_as"))
             ]
             has_dec = any("DECIMAL" in str(cm.get("type") or "").upper() or "NUMERIC" in str(cm.get("type") or "").upper() for _, cm in writable_cols)
             input_fields: list[str] = []
@@ -1692,6 +2073,7 @@ def generate_from_audit(
         "diffs": diffs,
         "tables_migrated": sorted(list(ordered_app_tables.keys()) + list(ext_framework_tables.keys())),
         "extended_framework_tables": sorted(ext_framework_tables.keys()),
+        "incomplete_foreign_keys": incomplete_fks,
         "route_mappings": route_mappings,
     }
 

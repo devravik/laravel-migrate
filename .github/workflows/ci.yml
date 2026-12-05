@@ -24,8 +24,28 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Run Python unit & integration tests
-        run: python3 scripts/ci_run_suite.py --job-name "python-engine"
+      - name: Run Python unit & integration tests (zero skips)
+        run: >-
+          python3 scripts/ci_run_suite.py --fail-on-skip --job-name "python-engine"
+          --exclude-tests
+          test_live_php_interop
+          test_live_postgres_and_docker_runtime
+          test_m38_real_laravel_postgres_migration
+          test_m39_sanctum_session_and_queue_e2e
+          test_m41_dual_traffic_coexistence_and_rollback
+          test_m65_live_schema_execution
+          test_m67_rust_schema_parity
+          test_m40_compose_stack_and_non_root.TestM40ComposeStackAndNonRoot.test_live_m40_full_compose_stack_app_db_redis_worker_scheduler_non_root
+          test_m43_mysql_ddl_freeze_and_rw_split.TestM43MySqlDdlFreezeAndRwSplit.test_live_m43_mysql8_ddl_freeze_and_multi_connection_rw_split_parity
+          test_m43_mysql_ddl_freeze_and_rw_split.TestM43MySqlDdlFreezeAndRwSplit.test_live_m66_mysql8_composite_pk_and_cross_engine_sqlite_streaming
+          test_m43_mysql_ddl_freeze_and_rw_split.TestM43MySqlDdlFreezeAndRwSplit.test_live_m65_mysql8_generated_schema_execution_constraints_and_rollback
+          test_m45_m46_m47_db_eloquent_and_tenant_semantics.TestM45M46M47DbEloquentAndTenantSemantics.test_live_m45_m46_m47_postgres_eloquent_transactions_and_pooled_tenant_isolation
+          test_m50_and_m35_orchestration_and_semantics.TestM50AndM35OrchestrationAndSemantics.test_m35_laravel_semantic_regressions_live_composer_and_redis_locks
+          test_m56_m57_session_queue_sanctum_and_rollback.TestM56M57SessionQueueSanctumAndRollback.test_m56_m57_live_sanctum_abilities_session_queue_and_full_rollback
+          test_m59_m60_streaming_and_legacy_corpus.TestM59M63M66LivePostgres
+          test_e2e_real_laravel_migration.TestRealCompiledE2EMigration
+          test_e2e_real_laravel_migration.TestScaffoldedLaravelFrameworkE2E
+          test_e2e_real_laravel_migration.TestRealFrameworkMigrationE2E
 
       - name: Check Bash script syntax
         run: bash -n scripts/*.sh
@@ -67,6 +87,8 @@ jobs:
         run: >-
           python3 scripts/ci_run_suite.py --fail-on-skip --job-name "go-framework"
           tests.test_e2e_real_laravel_migration.TestRealCompiledE2EMigration.test_e2e_php_source_to_compiled_go_binary_and_sqlite_parity
+          tests.test_e2e_real_laravel_migration.TestScaffoldedLaravelFrameworkE2E.test_e2e_scaffolded_laravel_go_project_pipeline
+          tests.test_e2e_real_laravel_migration.TestRealFrameworkMigrationE2E.test_e2e_migrate_php_app_into_genuine_laravel_go_scaffold
           tests.test_m53_m54_m55_schema_validation_and_safe_writes
           tests.test_m42_m48_m49_corpus_frontend_and_ops
 
@@ -81,13 +103,29 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: pdo_sqlite, sqlite3
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run compiled Rust E2E verification
+      - name: Install Laravel CLI for live Rust scaffold compilation
+        run: |
+          curl -fsSL https://laravel.com/install.sh | LARAVEL_CLI_NO_MODIFY_PATH=1 sh
+          echo "$HOME/.laravel/bin" >> "$GITHUB_PATH"
+          "$HOME/.laravel/bin/laravel" --version
+
+      - name: Run compiled Rust E2E & complex schema verification
         run: >-
           python3 scripts/ci_run_suite.py --fail-on-skip --job-name "rust-framework"
           tests.test_e2e_real_laravel_migration.TestRealCompiledE2EMigration.test_e2e_compiled_rust_binary_differential_replay
+          tests.test_e2e_real_laravel_migration.TestScaffoldedLaravelFrameworkE2E.test_e2e_scaffolded_laravel_rust_project_pipeline
+          tests.test_e2e_real_laravel_migration.TestRealFrameworkMigrationE2E.test_e2e_migrate_php_app_into_genuine_laravel_rust_scaffold
+          tests.test_m67_rust_schema_parity
+          tests.test_m53_m54_m55_schema_validation_and_safe_writes
 
   live-postgres-docker-and-php-interop:
     runs-on: ubuntu-latest
@@ -165,6 +203,7 @@ jobs:
           tests.test_m53_m54_m55_schema_validation_and_safe_writes
           tests.test_m56_m57_session_queue_sanctum_and_rollback
           tests.test_m59_m60_streaming_and_legacy_corpus
+          tests.test_m65_live_schema_execution
 
   live-mysql-integration:
     runs-on: ubuntu-latest
@@ -190,10 +229,21 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install MySQL client tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mysql-client
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.25"
+          cache: false
 
-      - name: Run live MySQL 8 DDL-freeze & RW-split suite (zero skips)
+      - name: Install MySQL client & Laravel CLI
+        run: |
+          echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends mysql-client
+          curl -fsSL https://laravel.com/install.sh | LARAVEL_CLI_NO_MODIFY_PATH=1 sh
+          echo "$HOME/.laravel/bin" >> "$GITHUB_PATH"
+          "$HOME/.laravel/bin/laravel" --version
+
+      - name: Run live MySQL 8 DDL-freeze, streaming & schema execution suite (zero skips)
         env:
           TEST_MYSQL_DSN: mysql://root:root@127.0.0.1:3306/laravel_app
         run: >-
