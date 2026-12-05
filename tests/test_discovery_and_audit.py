@@ -803,6 +803,30 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             self.assertEqual(src_hint, "config/database.php")
             self.assertEqual(prov, "static_config_detected")
 
+            # Verify Elvis (?:), getenv(), config(), and explicit rejection of unsupported PHP expressions (`match`, bare constants)
+            elvis_v, elvis_st = audit_mod._evaluate_php_config_driver(
+                "<?php return ['default' => env('DB_CONNECTION') ?: 'mysql'];", ("default",), {}
+            )
+            self.assertEqual((elvis_v, elvis_st), ("mysql", "resolved"))
+            getenv_v, getenv_st = audit_mod._evaluate_php_config_driver(
+                "<?php return ['default' => getenv('DB_CONNECTION') ?: 'pgsql'];", ("default",), {}
+            )
+            self.assertEqual((getenv_v, getenv_st), ("pgsql", "resolved"))
+            cfg_v, cfg_st = audit_mod._evaluate_php_config_driver(
+                "<?php return ['default' => config('database.default', 'mysql')];", ("default",), {}
+            )
+            self.assertEqual((cfg_v, cfg_st), ("mysql", "resolved"))
+            const_v, const_st = audit_mod._evaluate_php_config_driver(
+                "<?php return ['default' => env('DB_CONNECTION', DB_CONNECTION)];", ("default",), {}
+            )
+            self.assertEqual((const_v, const_st), ("", "unsupported_expression"))
+            match_v, match_st = audit_mod._evaluate_php_config_driver(
+                "<?php return ['default' => match (env('APP_ENV')) { 'production' => 'mysql', default => 'sqlite' }];",
+                ("default",),
+                {},
+            )
+            self.assertEqual((match_v, match_st), ("", "unsupported_expression"))
+
 
 if __name__ == "__main__":
     unittest.main()

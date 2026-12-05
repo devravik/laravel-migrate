@@ -29,6 +29,7 @@ capture_mod = _load_module("capture_m4", "engine/behaviour-capture/capture.py")
 planner_mod = _load_module("planner_m4", "engine/migration-planner/planner.py")
 adapter_mod = _load_module("adapter_m4", "engine/target-adapters/adapter.py")
 deploy_mod = _load_module("deploy_m6", "engine/deployment-generator/generator.py")
+db_mod = _load_module("db_m6", "engine/database-comparator/compare_database.py")
 report_mod = _load_module("report_m6", "engine/reporting/parity_report.py")
 
 
@@ -578,30 +579,37 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             (mig / "verification" / "security-scan.json").write_text(json.dumps({"status": "verified", "passed": True}), encoding="utf-8")
             (mig / "verification" / "migration-history.json").write_text(json.dumps({"compatible": True}), encoding="utf-8")
             (mig / "verification" / "applied-migrations.json").write_text(json.dumps({"compatible": True}), encoding="utf-8")
+            (go_app / "deployment").mkdir(parents=True, exist_ok=True)
+            (go_app / "deployment" / "rollback.md").write_text("# rollback\n", encoding="utf-8")
+            (go_app / "deployment" / "cutover-checklist.md").write_text("# checklist\n", encoding="utf-8")
             (mig / "verification" / "cutover-rehearsal.json").write_text(
-                json.dumps(
-                    {
-                        "cutover_ready": True,
-                        "status": "verified",
-                        "has_rollback_runbook": True,
-                        "has_cutover_checklist": True,
-                        "sequence_check_passed": True,
-                        "backup_verified": True,
-                    }
-                ),
+                json.dumps(deploy_mod.verify_cutover_rehearsal(go_app, workspace=ws)),
                 encoding="utf-8",
             )
             (mig / "verification" / "database-parity.json").write_text(
-                json.dumps({"compatible": True, "parity": True, "catalog_inspection": {"status": "fallback", "method": "ddl_fallback"}}),
+                json.dumps(
+                    db_mod.build_database_parity_artifact(
+                        ws,
+                        {"compatible": True, "missing_tables": [], "table_diffs": {}, "catalog_inspection": {"status": "fallback", "method": "ddl_fallback"}},
+                        {"parity": True, "tables_compared": ["orders"]},
+                    )
+                ),
                 encoding="utf-8",
             )
             rep_fallback = report_mod.build_parity_report(ws)
             self.assertEqual(rep_fallback["gates"]["database_parity"], "unverified")
             self.assertNotEqual(rep_fallback["overall_status"], "verified")
 
-            # Now satisfy all 9 gates cleanly with artifact-backed state verification & rollback proof
+            # Now write valid database-parity.json; M37.7 compatibility_ledger must STILL block overall `verified`
+            # because `orders.get.auth` in differential-results.json is still `unverified`!
             (mig / "verification" / "database-parity.json").write_text(
-                json.dumps({"compatible": True, "parity": True, "catalog_inspection": {"status": "complete"}}),
+                json.dumps(
+                    db_mod.build_database_parity_artifact(
+                        ws,
+                        {"compatible": True, "missing_tables": [], "table_diffs": {}, "catalog_inspection": {"status": "complete"}},
+                        {"parity": True, "tables_compared": ["orders"]},
+                    )
+                ),
                 encoding="utf-8",
             )
             state_mod.record_state_verification(
@@ -619,8 +627,28 @@ class TestM4ToM6Pipeline(unittest.TestCase):
                 exit_code=0,
                 approved_by="qa",
             )
+            rep_partial_ledger = report_mod.build_parity_report(ws)
+            self.assertEqual(rep_partial_ledger["gates"]["state_compatibility"], "verified")
+            self.assertEqual(rep_partial_ledger["gates"]["compatibility_ledger"], "partially_verified")
+            self.assertNotEqual(rep_partial_ledger["overall_status"], "verified")
+
+            # Verify all mandatory orders contracts cleanly -> all 10 gates + overall_status become verified!
+            (mig / "verification" / "differential-results.json").write_text(
+                json.dumps(
+                    {
+                        "overall_status": "verified",
+                        "results": [
+                            {"contract_id": "orders.get.happy", "feature": "orders", "method": "GET", "uri": "/api/orders", "status": "verified", "evidence_tier": "target_replay"},
+                            {"contract_id": "orders.get.auth", "feature": "orders", "method": "GET", "uri": "/api/orders", "status": "verified", "evidence_tier": "target_replay"},
+                            {"contract_id": "orders.post.create", "feature": "billing", "method": "POST", "uri": "/api/orders", "status": "verified", "evidence_tier": "target_replay"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
             rep_full = report_mod.build_parity_report(ws)
             self.assertEqual(rep_full["gates"]["state_compatibility"], "verified")
+            self.assertEqual(rep_full["gates"]["compatibility_ledger"], "verified")
             self.assertEqual(rep_full["overall_status"], "verified")
 
             # M37.1 hardening checks:
@@ -712,24 +740,82 @@ class TestM4ToM6Pipeline(unittest.TestCase):
                     evidence_artifact=mig / "verification" / "database-parity.json",
                     rollback_artifact=mig / "verification" / "cutover-rehearsal.json",
                 )
-            # Trusted execute_state_probe emits schema-v1 evidence & rollback artifacts that verify cleanly
+            # Trusted execute_state_probe MUST reject arbitrary print/true commands that run zero real test assertions!
             import sys
-            ev_probe = state_mod.execute_state_probe(
+            fake_cmd_probe = state_mod.execute_state_probe(
                 ws,
                 "state.sessions_and_auth",
                 [sys.executable, "-c", "print('session ok')"],
                 checks_verified=["login_roundtrip", "session_restoration", "logout_or_revocation"],
+            )
+            self.assertEqual(fake_cmd_probe["payload"]["status"], "unverified")
+            self.assertEqual(fake_cmd_probe["payload"]["assertions_total"], 0)
+            with self.assertRaises(ValueError):
+                state_mod.record_state_verification(
+                    ws,
+                    "state.sessions_and_auth",
+                    "bridge",
+                    implementation_status="implemented",
+                    verification_status="verified",
+                    approved=True,
+                    evidence_artifact=Path(fake_cmd_probe["artifact"]),
+                    approved_by="security-lead",
+                )
+            # Destructive commands are blocked in execute_state_probe without explicit approval
+            with self.assertRaises(ValueError):
+                state_mod.execute_state_probe(ws, "state.database_records", ["php", "artisan", "migrate:fresh"])
+
+            # Subset check: declaring only 1 of 3 required session checks must fail!
+            partial_probe = state_mod.execute_state_probe(
+                ws,
+                "state.sessions_and_auth",
+                [
+                    sys.executable,
+                    "-c",
+                    'import json; print("LARAVEL_MIGRATE_PROBE_RESULT=" + json.dumps({"test_framework":"unittest","assertions_total":2,"assertions_passed":2,"assertions_failed":0,"checks_verified":["login_roundtrip"]}))',
+                ],
+                test_suite="session-partial",
+            )
+            with self.assertRaises(ValueError):
+                state_mod._validate_evidence_artifact(ws, Path(partial_probe["artifact"]), expected_boundary_id="state.sessions_and_auth")
+
+            # Unstructured shortcut database-parity.json without schema_version/producer/run_id/fingerprints must FAIL!
+            shortcut_db = mig / "verification" / "shortcut-db.json"
+            shortcut_db.write_text(json.dumps({"compatible": True, "parity": True, "catalog_inspection": {"status": "complete"}}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                state_mod._validate_evidence_artifact(ws, shortcut_db, expected_boundary_id="state.database_records")
+
+            # Real unittest/structured runner probe passes with full required checks
+            ev_probe = state_mod.execute_state_probe(
+                ws,
+                "state.sessions_and_auth",
+                [
+                    sys.executable,
+                    "-c",
+                    'import json; print("LARAVEL_MIGRATE_PROBE_RESULT=" + json.dumps({"test_framework":"unittest","assertions_total":3,"assertions_passed":3,"assertions_failed":0,"checks_verified":["login_roundtrip","session_restoration","logout_or_revocation"],"test_cases":["test_login","test_restore","test_logout"]}))',
+                ],
                 test_suite="session-interop",
-                assertions_total=3,
             )
             rb_probe = state_mod.execute_state_probe(
                 ws,
                 "state.sessions_and_auth",
-                [sys.executable, "-c", "print('session rollback ok')"],
-                checks_verified=["session_restoration"],
+                [
+                    sys.executable,
+                    "-c",
+                    'import json; print("LARAVEL_MIGRATE_PROBE_RESULT=" + json.dumps({"test_framework":"unittest","assertions_total":1,"assertions_passed":1,"assertions_failed":0,"checks_verified":["session_restoration"]}))',
+                ],
                 test_suite="session-rollback",
                 is_rollback=True,
             )
+            # import_state_evidence must reject mismatched source_fingerprint instead of rewriting it!
+            ext_stale = ws / "ci-stale.json"
+            ext_stale.write_text(
+                json.dumps({**ev_probe["payload"], "source_fingerprint": "0" * 64, "ci_provenance": {"workflow_run_id": "100", "commit_sha": "abc123"}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                state_mod.import_state_evidence(ws, ext_stale, "state.sessions_and_auth")
+
             state_mod.record_state_verification(
                 ws,
                 "state.sessions_and_auth",
@@ -746,8 +832,11 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             q_probe = state_mod.execute_state_probe(
                 ws,
                 "state.queues_and_events",
-                [sys.executable, "-c", "print('queue drain ok')"],
-                checks_verified=["php_payload_handling", "retry_or_drain_safety"],
+                [
+                    sys.executable,
+                    "-c",
+                    'import json; print("LARAVEL_MIGRATE_PROBE_RESULT=" + json.dumps({"test_framework":"unittest","assertions_total":2,"assertions_passed":2,"assertions_failed":0,"checks_verified":["php_payload_handling","retry_or_drain_safety"]}))',
+                ],
             )
             with self.assertRaises(ValueError):
                 state_mod.record_state_verification(
@@ -775,6 +864,34 @@ class TestM4ToM6Pipeline(unittest.TestCase):
                 recovery_limitation_acknowledged=True,
                 recovery_limitation_reason="Queue drained to zero pre-cutover; post-cutover PHP rollback requires re-enqueue",
             )
+            # Re-recording DB state against updated audit/inventory.json with stale database-parity.json must fail until re-run!
+            with self.assertRaises(ValueError):
+                state_mod.record_state_verification(
+                    ws,
+                    "state.database_records",
+                    "preserve",
+                    implementation_status="implemented",
+                    verification_status="verified",
+                    rollback_verified=True,
+                    approved=True,
+                    evidence_artifact=mig / "verification" / "database-parity.json",
+                    rollback_artifact=mig / "verification" / "cutover-rehearsal.json",
+                    approved_by="qa",
+                )
+            (mig / "verification" / "cutover-rehearsal.json").write_text(
+                json.dumps(deploy_mod.verify_cutover_rehearsal(go_app, workspace=ws)),
+                encoding="utf-8",
+            )
+            (mig / "verification" / "database-parity.json").write_text(
+                json.dumps(
+                    db_mod.build_database_parity_artifact(
+                        ws,
+                        {"compatible": True, "missing_tables": [], "table_diffs": {}, "catalog_inspection": {"status": "complete"}},
+                        {"parity": True, "tables_compared": ["orders"]},
+                    )
+                ),
+                encoding="utf-8",
+            )
             state_mod.record_state_verification(
                 ws,
                 "state.database_records",
@@ -789,10 +906,37 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             )
             rep_multi_boundary = report_mod.build_parity_report(ws)
             self.assertEqual(rep_multi_boundary["gates"]["state_compatibility"], "verified", rep_multi_boundary["state_compatibility"])
+            self.assertEqual(rep_multi_boundary["gates"]["compatibility_ledger"], "verified")
+
+            # M37.7: Missing/cyclic feature dependencies in plan.json must block compatibility_ledger & overall_status!
+            saved_plan = (mig / "plans" / "go" / "plan.json").read_text(encoding="utf-8")
+            (mig / "plans" / "go" / "plan.json").write_text(
+                json.dumps(
+                    {
+                        "features": [
+                            {"feature": "orders", "depends_on": ["payments"], "target_artifacts": []},
+                            {"feature": "payments", "depends_on": ["orders"], "target_artifacts": []},
+                        ],
+                        "state_boundaries": [{"boundary_id": "state.database_records", "strategy_selected": "preserve"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep_cycle = report_mod.build_parity_report(ws)
+            self.assertTrue(rep_cycle["compatibility_ledger_summary"]["has_dependency_cycles"])
+            self.assertEqual(rep_cycle["gates"]["compatibility_ledger"], "blocked")
+            self.assertNotEqual(rep_cycle["overall_status"], "verified")
+            (mig / "plans" / "go" / "plan.json").write_text(saved_plan, encoding="utf-8")
 
             # 5) Tampered evidence artifact must break state_compatibility gate via SHA-256 mismatch
             (mig / "verification" / "database-parity.json").write_text(
-                json.dumps({"compatible": True, "parity": True, "tampered": True, "catalog_inspection": {"status": "complete"}}),
+                json.dumps(
+                    db_mod.build_database_parity_artifact(
+                        ws,
+                        {"compatible": True, "missing_tables": [], "table_diffs": {}, "catalog_inspection": {"status": "complete"}},
+                        {"parity": True, "tables_compared": ["orders", "tampered"]},
+                    )
+                ),
                 encoding="utf-8",
             )
             rep_tampered = report_mod.build_parity_report(ws)

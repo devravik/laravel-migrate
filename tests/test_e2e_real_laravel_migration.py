@@ -87,6 +87,7 @@ def _verify_audited_database_state(ws: Path, mig: Path, target_dir: Path) -> Non
         pending_php_jobs=0,
         sequence_check_passed=True,
         backup_verified=True,
+        workspace=ws,
     )
     if not rehearsal.get("cutover_ready"):
         raise AssertionError(f"Cutover rehearsal failed: {rehearsal}")
@@ -407,14 +408,7 @@ class TestRealCompiledE2EMigration(unittest.TestCase):
                     self.assertTrue(schema_cmp["compatible"], schema_cmp)
                     self.assertTrue(delta_cmp["parity"], delta_cmp)
                     (mig / "verification" / "database-parity.json").write_text(
-                        json.dumps(
-                            {
-                                "compatible": schema_cmp["compatible"],
-                                "parity": delta_cmp["parity"],
-                                "status": schema_cmp["status"],
-                                "catalog_inspection": schema_cmp.get("catalog_inspection"),
-                            }
-                        ),
+                        json.dumps(db_mod.build_database_parity_artifact(ws, schema_cmp, delta_cmp)),
                         encoding="utf-8",
                     )
 
@@ -782,7 +776,7 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
                 (mig / "verification" / "native-gates.json").write_text(json.dumps({"overall_status": "passed"}), encoding="utf-8")
                 (mig / "verification" / "security-scan.json").write_text(json.dumps(sec_mod.scan_target(go_app, "go")), encoding="utf-8")
                 (mig / "verification" / "database-parity.json").write_text(
-                    json.dumps({"compatible": True, "parity": True, "status": "verified", "catalog_inspection": sch_cmp["catalog_inspection"]}),
+                    json.dumps(db_mod.build_database_parity_artifact(ws, sch_cmp, None)),
                     encoding="utf-8",
                 )
                 (mig / "verification" / "migration-history.json").write_text(json.dumps(hist_cmp), encoding="utf-8")
@@ -927,7 +921,10 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
                 (mig / "verification").mkdir(parents=True, exist_ok=True)
                 (mig / "verification" / "native-gates.json").write_text(json.dumps({"overall_status": "passed"}), encoding="utf-8")
                 (mig / "verification" / "security-scan.json").write_text(json.dumps(sec_mod.scan_target(rust_app, "rust")), encoding="utf-8")
-                (mig / "verification" / "database-parity.json").write_text(json.dumps({"compatible": True, "parity": True, "status": "verified", "catalog_inspection": sch_cmp["catalog_inspection"]}), encoding="utf-8")
+                (mig / "verification" / "database-parity.json").write_text(
+                    json.dumps(db_mod.build_database_parity_artifact(ws, sch_cmp, None)),
+                    encoding="utf-8",
+                )
                 (mig / "verification" / "migration-history.json").write_text(json.dumps(hist_cmp), encoding="utf-8")
                 (mig / "verification" / "applied-migrations.json").write_text(json.dumps(app_cmp), encoding="utf-8")
 

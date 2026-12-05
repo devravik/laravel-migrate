@@ -108,6 +108,50 @@ def build_feature_plan_entry(
     }
 
 
+def validate_feature_dependency_graph(features: list[dict[str, Any]]) -> dict[str, Any]:
+    """Validate depends_on references for missing targets and transitive cycles."""
+    names = {str(f.get("feature") or "") for f in features if f.get("feature")}
+    adj: dict[str, list[str]] = {}
+    missing_refs: list[dict[str, str]] = []
+    for f in features:
+        fn = str(f.get("feature") or "")
+        if not fn:
+            continue
+        deps = [str(d) for d in (f.get("depends_on") or []) if str(d)]
+        adj[fn] = deps
+        for d in deps:
+            if d not in names:
+                missing_refs.append({"feature": fn, "missing_dependency": d})
+
+    cycles: list[list[str]] = []
+    state_map: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+
+    def _dfs_dep(node: str, stack: list[str]) -> None:
+        state_map[node] = 1
+        stack.append(node)
+        for nxt in adj.get(node, []):
+            if nxt not in adj:
+                continue
+            st = state_map.get(nxt, 0)
+            if st == 1:
+                idx = stack.index(nxt)
+                cycles.append([*stack[idx:], nxt])
+            elif st == 0:
+                _dfs_dep(nxt, stack)
+        stack.pop()
+        state_map[node] = 2
+
+    for fn in sorted(adj):
+        if state_map.get(fn, 0) == 0:
+            _dfs_dep(fn, [])
+
+    return {
+        "valid": len(missing_refs) == 0 and len(cycles) == 0,
+        "missing_dependencies": missing_refs,
+        "cycles": cycles,
+    }
+
+
 def generate_migration_plan(
     audit_dir: Path,
     framework_intel_dir: Path,
@@ -498,6 +542,10 @@ def generate_migration_plan(
         entries.append(sc_entry)
         entries_by_feature["state_compatibility"] = sc_entry
 
+    dep_graph = validate_feature_dependency_graph(entries)
+    if not dep_graph["valid"]:
+        raise ValueError(f"Invalid feature dependency graph in plan: {dep_graph}")
+
     plan = {
         "schema_version": 1,
         "source_path": inventory.get("source_path"),
@@ -540,6 +588,7 @@ def generate_migration_plan(
         "source_test_cases_count": len(((inventory.get("tests") or {}).get("cases") or [])),
         "discovered_target_skills": discovered_skill_names,
         "package_compatibility": pkg_assessments,
+        "feature_dependency_graph": dep_graph,
         "features": entries,
     }
 

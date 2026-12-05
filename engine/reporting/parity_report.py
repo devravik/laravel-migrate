@@ -122,8 +122,11 @@ def _aggregate_contract_entries(
     return "unverified", tiers, blockers
 
 
-def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
-    """Build deterministic Migration Compatibility Ledger linking audit, plan, DB, contracts, and evidence."""
+def build_compatibility_ledger(
+    workspace: Path,
+    state_boundaries: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build deterministic Migration Compatibility Ledger enforcing dependency graphs, DB objects, state boundaries, and capabilities."""
     ws = workspace.resolve()
     mig = ws / ".laravel-migrate"
     state = _load_optional(mig / "state.json") or {}
@@ -172,6 +175,7 @@ def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
     )
     missing_tables = set(db_cmp.get("missing_tables") or [])
     table_diffs = db_cmp.get("table_diffs") or {}
+    table_status_by_name: dict[str, str] = {}
     for tbl in src_tables:
         if tbl in missing_tables:
             st = "failed"
@@ -179,7 +183,7 @@ def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
         elif tbl in table_diffs:
             st = "failed"
             blocker = f"schema diff: {sorted(k for k, v in table_diffs[tbl].items() if v)}"
-        elif db_cmp.get("status") == "verified" and db_cmp.get("parity") is True:
+        elif db_cmp.get("status") in ("verified", "passed") and db_cmp.get("parity") is True:
             st = "verified"
             blocker = None
         elif db_cmp:
@@ -188,6 +192,7 @@ def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
         else:
             st = "unverified"
             blocker = "no database-parity.json recorded"
+        table_status_by_name[tbl] = st
         entries.append(
             {
                 "kind": "table",
@@ -231,6 +236,11 @@ def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
             }
         )
 
+    state_status_by_id: dict[str, str] = {
+        str(b.get("boundary_id")): str(b.get("gate_status") or b.get("verification_status") or "unverified")
+        for b in (state_boundaries or [])
+        if isinstance(b, dict) and b.get("boundary_id")
+    }
     state_feats = state.get("features") or {}
     feat_entries: list[dict[str, Any]] = []
     feat_status_by_name: dict[str, str] = {}
@@ -238,8 +248,26 @@ def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
         fname = str(feat.get("feature") or "")
         st_meta = state_feats.get(fname) or {}
         matched = by_feature.get(fname, [])
-        if matched:
+        if fname == "state_compatibility" and state_status_by_id:
+            s_vals = set(state_status_by_id.values())
+            if "failed" in s_vals:
+                feat_st = "failed"
+            elif "blocked" in s_vals:
+                feat_st = "blocked"
+            elif s_vals == {"verified"}:
+                feat_st = "verified"
+            elif "verified" in s_vals or "partially_verified" in s_vals:
+                feat_st = "partially_verified"
+            else:
+                feat_st = "unverified"
+            tiers = ["state_verification"] if feat_st == "verified" else []
+            f_blockers = [] if feat_st == "verified" else ["state compatibility boundaries not all verified"]
+        elif matched:
             feat_st, tiers, f_blockers = _aggregate_contract_entries(matched)
+        elif fname == "database_migrations" and db_cmp and db_cmp.get("parity") is True and db_cmp.get("compatible", True) and db_cmp.get("status") in ("verified", "passed"):
+            feat_st = "verified"
+            tiers = ["database_delta"]
+            f_blockers = []
         else:
             feat_st = str(st_meta.get("status") or "unverified")
             tiers = ["database_delta"] if (fname == "database_migrations" and db_cmp and db_cmp.get("parity") is True) else []
@@ -252,6 +280,9 @@ def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
             "id": fname,
             "source_ref": "plan.json",
             "depends_on": list(feat.get("depends_on") or []),
+            "required_database_objects": list(feat.get("required_database_objects") or []),
+            "required_state_boundaries": list(feat.get("required_state_boundaries") or []),
+            "required_framework_capabilities": list(feat.get("required_framework_capabilities") or []),
             "target_artifacts": feat.get("target_artifacts") or [],
             "contract_ids": [c.get("contract_id") for c in matched if c.get("contract_id")],
             "verification_status": feat_st,
@@ -262,18 +293,100 @@ def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
         feat_entries.append(f_entry)
         feat_status_by_name[fname] = feat_st
 
+    # M37.7: Detect dependency cycles, missing dependencies, required DB objects, required state boundaries, and capabilities
+    adj = {fe["id"]: list(fe.get("depends_on") or []) for fe in feat_entries if fe.get("id")}
+    visit_st: dict[str, int] = {}
+    cycle_nodes: set[str] = set()
+
+    def _find_cycles(node: str, stk: list[str]) -> None:
+        visit_st[node] = 1
+        stk.append(node)
+        for nxt in adj.get(node, []):
+            if nxt not in adj:
+                continue
+            st = visit_st.get(nxt, 0)
+            if st == 1:
+                idx = stk.index(nxt)
+                cycle_nodes.update(stk[idx:])
+            elif st == 0:
+                _find_cycles(nxt, stk)
+        stk.pop()
+        visit_st[node] = 2
+
+    for fn in sorted(adj):
+        if visit_st.get(fn, 0) == 0:
+            _find_cycles(fn, [])
+
+    def _append_blocker(entry: dict[str, Any], msg: str) -> None:
+        cur = entry.get("blocker_reason")
+        if cur and msg in cur:
+            return
+        entry["blocker_reason"] = f"{cur}; {msg}" if cur else msg
+
     for f_entry in feat_entries:
-        unmet_deps = [
-            f"{dep} ({feat_status_by_name[dep]})"
-            for dep in f_entry.get("depends_on") or []
-            if dep in feat_status_by_name and feat_status_by_name[dep] != "verified"
-        ]
-        if unmet_deps and f_entry["verification_status"] == "verified":
-            f_entry["verification_status"] = "partially_verified"
-            existing_b = f_entry["blocker_reason"]
-            dep_msg = f"mandatory dependencies unverified: {', '.join(unmet_deps)}"
-            f_entry["blocker_reason"] = f"{existing_b}; {dep_msg}" if existing_b else dep_msg
+        fn = f_entry["id"]
+        if fn in cycle_nodes:
+            f_entry["verification_status"] = "blocked"
+            _append_blocker(f_entry, "dependency cycle detected in feature graph")
+        for dep_name in f_entry.get("depends_on") or []:
+            if dep_name not in feat_status_by_name:
+                f_entry["verification_status"] = "blocked"
+                _append_blocker(f_entry, f"missing dependency '{dep_name}' in plan.features")
+        for tbl in f_entry.get("required_database_objects") or []:
+            t_st = table_status_by_name.get(tbl)
+            if t_st is None:
+                f_entry["verification_status"] = "blocked"
+                _append_blocker(f_entry, f"missing required database object '{tbl}'")
+            elif t_st != "verified" and f_entry["verification_status"] == "verified":
+                f_entry["verification_status"] = "partially_verified"
+                _append_blocker(f_entry, f"required database object '{tbl}' is {t_st}")
+        for bid in f_entry.get("required_state_boundaries") or []:
+            b_st = state_status_by_id.get(bid)
+            if b_st is None:
+                if state_boundaries is not None:
+                    f_entry["verification_status"] = "blocked"
+                    _append_blocker(f_entry, f"missing required state boundary '{bid}'")
+            elif b_st != "verified" and f_entry["verification_status"] == "verified":
+                f_entry["verification_status"] = "partially_verified"
+                _append_blocker(f_entry, f"required state boundary '{bid}' is {b_st}")
+        for cap in f_entry.get("required_framework_capabilities") or []:
+            if cap == "queue_work" and not obs.get("queue_work_subcommand_detected"):
+                f_entry["verification_status"] = "blocked"
+                _append_blocker(f_entry, "missing required framework capability 'queue_work'")
+            elif cap == "schedule_run" and not obs.get("schedule_run_subcommand_detected"):
+                f_entry["verification_status"] = "blocked"
+                _append_blocker(f_entry, "missing required framework capability 'schedule_run'")
+        feat_status_by_name[fn] = f_entry["verification_status"]
+
+    # Transitive fixed-point propagation along depends_on
+    changed = True
+    while changed:
+        changed = False
+        for f_entry in feat_entries:
+            fn = f_entry["id"]
+            for dep_name in f_entry.get("depends_on") or []:
+                d_st = feat_status_by_name.get(dep_name)
+                if d_st and d_st != "verified" and f_entry["verification_status"] == "verified":
+                    f_entry["verification_status"] = "blocked" if d_st in ("failed", "blocked") else "partially_verified"
+                    _append_blocker(f_entry, f"dependency '{dep_name}' is {d_st}")
+                    feat_status_by_name[fn] = f_entry["verification_status"]
+                    changed = True
+
     entries.extend(feat_entries)
+
+    feat_statuses = {fe["verification_status"] for fe in feat_entries}
+    if not feat_entries:
+        ledger_gate = "verified"
+    elif "failed" in feat_statuses:
+        ledger_gate = "failed"
+    elif "blocked" in feat_statuses:
+        ledger_gate = "blocked"
+    elif feat_statuses == {"verified"}:
+        ledger_gate = "verified"
+    elif "verified" in feat_statuses or "partially_verified" in feat_statuses:
+        ledger_gate = "partially_verified"
+    else:
+        ledger_gate = "unverified"
 
     counts_by_status: dict[str, int] = {}
     counts_by_kind: dict[str, int] = {}
@@ -289,6 +402,8 @@ def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
             "total_entries": len(entries),
             "by_status": counts_by_status,
             "by_kind": counts_by_kind,
+            "ledger_gate_status": ledger_gate,
+            "has_dependency_cycles": bool(cycle_nodes),
             "verified_count": counts_by_status.get("verified", 0),
             "partially_verified_count": counts_by_status.get("partially_verified", 0),
             "unverified_count": counts_by_status.get("unverified", 0),
@@ -605,6 +720,10 @@ def build_parity_report(
                 notes="Reconciled by parity_report.py",
             )
 
+    ledger = build_compatibility_ledger(ws, state_boundaries=merged_boundaries)
+    component_statuses["compatibility_ledger"] = ledger["summary"]["ledger_gate_status"]
+    cutover_checks["compatibility_ledger"] = component_statuses["compatibility_ledger"]
+
     vals = set(component_statuses.values())
     if "failed" in vals:
         overall = "failed"
@@ -618,7 +737,6 @@ def build_parity_report(
         overall = "unverified"
 
     test_cov = _compute_test_translation_coverage(audit_inv, state)
-    ledger = build_compatibility_ledger(ws)
     state_boundaries = merged_boundaries
 
     report = {

@@ -692,20 +692,28 @@ This roadmap tracks pending improvements and hardening items after the initial M
 - **Status**: `[x]` Implemented — Replaced the regex driver extractor in `audit_laravel.py` with a PHP config tokenizer and recursive-descent expression evaluator (`_tokenize_php_config`, `_eval_php_expr`, `_extract_php_config_driver`) resolving nested `env()` calls, `config()` fallbacks, `??`, ternary expressions, comments, and array-depth scoping cleanly, plus explicit `dict[str, Any]` inventory typing. Hardened `compare_database.py` with semantic/unique-index protected column classification, currency/unit mismatch blocks on numeric `tolerance`, structured `approval_record` validation (`column`, `expires_at`, `currency`/`unit`, `max_affected_rows`), and explicit `mapping_manifest` / `transform_fn` verification on `deterministic` mappings. Added `depends_on`, `required_database_objects`, `required_state_boundaries`, and `required_framework_capabilities` in `planner.py` enforced by `build_compatibility_ledger()`, and upgraded native gates in `adapter.py` to `go test -race ./...`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo test --all-targets`.
 - **Priority**: P1
 
-### 57. M38–M50 — Production Verification Backlog
+### 57. M37.6 — P0: Independent Assertion Parsing, Provenance Preservation, Complete Check Subset & Probe Safety
+- **Status**: `[x]` Implemented — Removed caller-trusted `--assertions-total` and DB/cutover shortcut bypasses in `state_manager.py`; `execute_state_probe()` now parses actual test framework output (`unittest`, `pytest`, `go test -json`, `cargo test`, `phpunit`, or structured `LARAVEL_MIGRATE_PROBE_RESULT`), marks commands emitting zero test assertions as `unverified`, enforces bounded timeouts + `os.killpg` process-group termination + 256 KB output caps + scrubbed env + destructive-command blocks, and emits schema-v1 artifacts via `compare_database.py build_database_parity_artifact()` and `generator.py verify_cutover_rehearsal(workspace=...)`. `import_state_evidence()` preserves original producers/fingerprints and rejects stale revisions lacking matching `audit_fingerprint` / `source_fingerprint` / `plan_fingerprint` or CI `workflow_run_id`/`commit_sha`. Enforced `.issubset()` across `BOUNDARY_REQUIRED_CHECKS` so partial check arrays fail.
+- **Priority**: P0
+
+### 58. M37.7 — P0: Complete Dependency Graph & Ledger-Backed Overall Readiness
+- **Status**: `[x]` Implemented — Added `validate_feature_dependency_graph()` in `planner.py` and upgraded `parity_report.py` (`build_compatibility_ledger()` + `build_parity_report()`) to reject missing `depends_on` dependencies, detect DFS cycles, propagate transitive dependency blockers, verify `required_database_objects`, `required_state_boundaries`, and `required_framework_capabilities`, and enforce `compatibility_ledger` as a mandatory **10th gate** blocking `overall_status = "verified"` whenever any mandatory ledger entry remains unverified or blocked.
+- **Priority**: P0
+
+### 59. M38–M50 — Prioritized Production Verification Backlog
 - **Status**: `[ ]` Pending
 - **Priority**: P0–P2
-- **Scope**:
-  - **M38 (P0)**: Full PHP `artisan migrate` on PostgreSQL -> toolkit-generated Go/Rust migration files -> native target framework migration runner -> concurrent write, savepoint, transaction, and rollback E2E across non-trivial multi-app fixtures (SaaS tenant isolation, Ecommerce inventory/payments, Billing/webhooks, Queues/schedules, Analytics SQL, Blade/Inertia/uploads).
+- **Scope (Recommended Order)**:
+  - **M38 (P0)**: End-to-end migration of a real Composer-installed Laravel PHP app (routes, controllers, Eloquent models/relations, FormRequests, migrations, events, queues, auth, feature tests) on PostgreSQL into toolkit-generated Laravel Go & Laravel Rust targets using native migrations, native DB layers, and live behavioral/transaction/concurrency parity.
+  - **M41 (P0)**: Live PHP/target dual-traffic coexistence sharing DB/Redis and rollback verification after target-format writes.
   - **M39 (P1)**: Real Sanctum token persistence & revocation middleware, DB-backed PHP session handoff, and Laravel-dispatched `serialize()` queue drain/bridge E2E.
   - **M40 (P1)**: Full multi-container Compose stack (`compose_up=True`: app + Postgres + Redis + worker + scheduler) runtime lifecycle with non-root container UID enforcement.
-  - **M41 (P0)**: Live PHP/target dual-traffic coexistence sharing DB/Redis and rollback verification after target-format writes.
-  - **M42 (P2)**: Executable Composer-installed 6-archetype compatibility corpus parity runs across Go & Rust targets.
   - **M43 (P1)**: Live MySQL 8+ repeatable-read DDL-freeze parity & multi-connection / read-write split verification.
   - **M44 (P1)**: Interrupted migration crash recovery, resume from `.laravel-migrate/state.json`, and lock/concurrency safety.
   - **M45 (P1)**: Laravel Eloquent behavior compatibility suite (global/local scopes, observers, events, encrypted/decimal/JSON casts, polymorphic/pivot relations, lazy/eager loading, soft deletes).
   - **M46 (P1)**: Database transaction & concurrency semantics suite (nested transactions, savepoints, deadlock retries, isolation levels, `afterCommit`, optimistic/pessimistic locking, outbox).
   - **M47 (P1)**: Multi-tenant worker isolation & job lifecycle gate (preventing tenant context leakage across pooled/reused workers and transaction switches).
+  - **M50 (P1)**: Full dependency-aware feature verification orchestration across live migration workflows.
+  - **M42 (P2)**: Executable 6-archetype real-application benchmark corpus (SaaS, Ecommerce, Billing, Workflow, Analytics SQL, Content/Blade/Inertia/Uploads) measuring feature coverage, mismatches, and rollback parity across Go & Rust.
   - **M48 (P2)**: Frontend, streaming, SSE/WebSocket, localization, Inertia/Livewire, and HTTP/proxy compatibility suite.
   - **M49 (P2)**: Production operations & observability continuity (pool exhaustion, dependency failure degradation, secret rotation, trace correlation, timezone/clock sync).
-  - **M50 (P1)**: Full dependency-graph feature orchestration (refusing feature verification across all workflows when `depends_on` or `required_state_boundaries` remain unverified).

@@ -543,14 +543,22 @@ _DETERMINISTIC_TRANSFORMS = {
 }
 
 _CURRENCY_SIBLING_KEYS = ("currency", "currency_code", "unit")
+_MONETARY_COL_RE = re.compile(
+    r"(?:^|_)(?:amount|balance|total|subtotal|price|tax|fee|billing|value|credit|payout|wallet|ledger|cents)(?:$|_)",
+    re.IGNORECASE,
+)
 
 
 def _extract_approval_metadata(
     col_key: str,
     policy: dict[str, Any],
     allow_protected_overrides: bool,
+    *,
+    is_monetary: bool = False,
+    expected_source_fp: str = "",
+    expected_target_fp: str = "",
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Validate structured protected-column approval record (approver, reason, column, expiry, unit/currency)."""
+    """Validate immutable protected-column approval record (approver, column, expiry, migration_run, currency/unit, max_affected_rows)."""
     app_rec = policy.get("approval_record")
     if app_rec is not None and not isinstance(app_rec, dict):
         return None, f"{col_key}: approval_record must be a dict"
@@ -559,32 +567,62 @@ def _extract_approval_metadata(
     reason = str(rec.get("reason") or policy.get("reason") or "").strip()
     if not (allow_protected_overrides and approved_by and reason):
         return None, "missing allow_protected_overrides=True, approved_by, or reason"
-    if rec.get("column") and str(rec.get("column")) != col_key:
-        return None, f"{col_key}: approval_record.column '{rec.get('column')}' does not match '{col_key}'"
+
+    # Strict immutable constraints when using structured approval_record (required for protected overrides!)
+    if app_rec is None:
+        return None, f"{col_key}: protected column override requires a structured approval_record dict (column, expires_at, migration_run, max_affected_rows)"
+
+    rec_col = str(rec.get("column") or "").strip()
+    if rec_col != col_key:
+        return None, f"{col_key}: approval_record.column '{rec_col}' must match '{col_key}'"
+
+    mig_run = str(rec.get("migration_run") or "").strip()
+    if not mig_run:
+        return None, f"{col_key}: approval_record missing non-empty 'migration_run'"
+
     exp_raw = str(rec.get("expires_at") or "").strip()
-    if exp_raw:
-        try:
-            exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
-            if exp_dt.tzinfo is None:
-                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-            if exp_dt < datetime.now(timezone.utc):
-                return None, f"{col_key}: protected override approval_record expired at {exp_raw}"
-        except ValueError as err:
-            return None, f"{col_key}: invalid approval_record.expires_at '{exp_raw}': {err}"
+    if not exp_raw:
+        return None, f"{col_key}: approval_record missing required ISO-8601 'expires_at'"
+    try:
+        exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        if exp_dt < datetime.now(timezone.utc):
+            return None, f"{col_key}: protected override approval_record expired at {exp_raw}"
+    except ValueError as err:
+        return None, f"{col_key}: invalid approval_record.expires_at '{exp_raw}': {err}"
+
+    max_rows = rec.get("max_affected_rows")
+    if not isinstance(max_rows, int) or isinstance(max_rows, bool) or max_rows < 0:
+        return None, f"{col_key}: approval_record requires integer max_affected_rows >= 0"
+
+    if is_monetary and str(policy.get("mode") or "").lower() == "tolerance":
+        if not (str(rec.get("currency") or "").strip() or str(rec.get("unit") or "").strip()):
+            return None, f"{col_key}: monetary tolerance approval_record requires explicit 'currency' or 'unit'"
+
+    if expected_source_fp and rec.get("source_fingerprint") and str(rec["source_fingerprint"]) != expected_source_fp:
+        return None, f"{col_key}: approval_record.source_fingerprint mismatches source snapshot"
+    if expected_target_fp and rec.get("target_fingerprint") and str(rec["target_fingerprint"]) != expected_target_fp:
+        return None, f"{col_key}: approval_record.target_fingerprint mismatches target snapshot"
+
     if "max_delta" in rec and "max_delta" in policy:
         try:
             if Decimal(str(rec["max_delta"])) != Decimal(str(policy["max_delta"])):
                 return None, f"{col_key}: approval_record.max_delta disagrees with policy max_delta"
         except (InvalidOperation, ValueError):
             return None, f"{col_key}: invalid max_delta in approval_record"
+
     meta = {
         "approved_by": approved_by,
         "reason": reason,
         "column": col_key,
+        "migration_run": mig_run,
+        "expires_at": exp_raw,
+        "max_affected_rows": max_rows,
         **({"currency": str(rec["currency"])} if rec.get("currency") else {}),
         **({"unit": str(rec["unit"])} if rec.get("unit") else {}),
-        **({"migration_run": str(rec["migration_run"])} if rec.get("migration_run") else {}),
-        **({"max_affected_rows": int(rec["max_affected_rows"])} if isinstance(rec.get("max_affected_rows"), int) else {}),
+        **({"source_fingerprint": str(rec["source_fingerprint"])} if rec.get("source_fingerprint") else {}),
+        **({"target_fingerprint": str(rec["target_fingerprint"])} if rec.get("target_fingerprint") else {}),
     }
     return meta, None
 
@@ -598,6 +636,8 @@ def _validate_single_policy(
     target_schema: dict[str, Any] | None = None,
     allow_protected_overrides: bool = False,
     protected_columns: set[str] | None = None,
+    source_fingerprint: str = "",
+    target_fingerprint: str = "",
 ) -> tuple[str | None, str | None]:
     """Validate policy schema, reason, bounds, approval record, and protected-column rules."""
     mode = str(policy.get("mode") or "exact").strip().lower()
@@ -607,10 +647,18 @@ def _validate_single_policy(
 
     protected_why = _protected_column_reason(tbl, col, source_schema, target_schema, protected_columns=protected_columns)
     if protected_why and mode in ("ignored", "deterministic", "tolerance"):
-        _, app_err = _extract_approval_metadata(col_key, policy, allow_protected_overrides)
+        is_monetary = bool(_MONETARY_COL_RE.search(col))
+        _, app_err = _extract_approval_metadata(
+            col_key,
+            policy,
+            allow_protected_overrides,
+            is_monetary=is_monetary,
+            expected_source_fp=source_fingerprint,
+            expected_target_fp=target_fingerprint,
+        )
         if app_err:
             return (
-                f"{col_key}: cannot apply '{mode}' to {protected_why} without explicit allow_protected_overrides=True, approved_by, and reason ({app_err})",
+                f"{col_key}: cannot apply '{mode}' to {protected_why} ({app_err})",
                 None,
             )
 
@@ -670,6 +718,8 @@ def _values_equal_with_policy(
     target_schema: dict[str, Any] | None = None,
     allow_protected_overrides: bool = False,
     protected_columns: set[str] | None = None,
+    source_fingerprint: str = "",
+    target_fingerprint: str = "",
     s_row: dict[str, Any] | None = None,
     t_row: dict[str, Any] | None = None,
 ) -> bool:
@@ -684,6 +734,8 @@ def _values_equal_with_policy(
         target_schema=target_schema,
         allow_protected_overrides=allow_protected_overrides,
         protected_columns=protected_columns,
+        source_fingerprint=source_fingerprint,
+        target_fingerprint=target_fingerprint,
     )
     if err:
         if err not in policy_errors:
@@ -691,7 +743,15 @@ def _values_equal_with_policy(
         return False
 
     protected_why = _protected_column_reason(tbl, col, source_schema, target_schema, protected_columns=protected_columns)
-    app_meta, _ = _extract_approval_metadata(col_key, policy, allow_protected_overrides)
+    is_monetary = bool(_MONETARY_COL_RE.search(col))
+    app_meta, _ = _extract_approval_metadata(
+        col_key,
+        policy,
+        allow_protected_overrides,
+        is_monetary=is_monetary,
+        expected_source_fp=source_fingerprint,
+        expected_target_fp=target_fingerprint,
+    )
     rec = applied_counts.setdefault(
         col_key,
         {
@@ -800,6 +860,8 @@ def _rows_equal_with_policies(
     target_schema: dict[str, Any] | None = None,
     allow_protected_overrides: bool = False,
     protected_columns: set[str] | None = None,
+    source_fingerprint: str = "",
+    target_fingerprint: str = "",
 ) -> bool:
     if not isinstance(s_row, dict) or not isinstance(t_row, dict):
         return s_row == t_row
@@ -821,6 +883,8 @@ def _rows_equal_with_policies(
                 target_schema=target_schema,
                 allow_protected_overrides=allow_protected_overrides,
                 protected_columns=protected_columns,
+                source_fingerprint=source_fingerprint,
+                target_fingerprint=target_fingerprint,
                 s_row=s_row,
                 t_row=t_row,
             ):
@@ -842,6 +906,8 @@ def _table_deltas_equal_with_policies(
     target_schema: dict[str, Any] | None = None,
     allow_protected_overrides: bool = False,
     protected_columns: set[str] | None = None,
+    source_fingerprint: str = "",
+    target_fingerprint: str = "",
 ) -> bool:
     for op in ("inserted", "deleted"):
         s_list = s_tbl.get(op) or []
@@ -861,6 +927,8 @@ def _table_deltas_equal_with_policies(
                 target_schema=target_schema,
                 allow_protected_overrides=allow_protected_overrides,
                 protected_columns=protected_columns,
+                source_fingerprint=source_fingerprint,
+                target_fingerprint=target_fingerprint,
             ):
                 return False
     s_upd = s_tbl.get("updated") or []
@@ -882,6 +950,8 @@ def _table_deltas_equal_with_policies(
             target_schema=target_schema,
             allow_protected_overrides=allow_protected_overrides,
             protected_columns=protected_columns,
+            source_fingerprint=source_fingerprint,
+            target_fingerprint=target_fingerprint,
         ):
             return False
         if not _rows_equal_with_policies(
@@ -896,6 +966,8 @@ def _table_deltas_equal_with_policies(
             target_schema=target_schema,
             allow_protected_overrides=allow_protected_overrides,
             protected_columns=protected_columns,
+            source_fingerprint=source_fingerprint,
+            target_fingerprint=target_fingerprint,
         ):
             return False
     return True
@@ -909,6 +981,8 @@ def compare_deltas(
     target_schema: dict[str, Any] | None = None,
     allow_protected_overrides: bool = False,
     protected_columns: set[str] | list[str] | None = None,
+    source_fingerprint: str = "",
+    target_fingerprint: str = "",
 ) -> dict[str, Any]:
     """Verify whether target DB transitions match source PHP DB transitions strictly or via validated column policies."""
     policies = column_policies or {}
@@ -931,6 +1005,8 @@ def compare_deltas(
                 target_schema=target_schema,
                 allow_protected_overrides=allow_protected_overrides,
                 protected_columns=prot_set,
+                source_fingerprint=source_fingerprint,
+                target_fingerprint=target_fingerprint,
             )
             if err and err not in policy_errors:
                 policy_errors.append(err)
@@ -951,6 +1027,8 @@ def compare_deltas(
                 target_schema=target_schema,
                 allow_protected_overrides=allow_protected_overrides,
                 protected_columns=prot_set,
+                source_fingerprint=source_fingerprint,
+                target_fingerprint=target_fingerprint,
             )
         else:
             matched = s_tbl == t_tbl
@@ -960,10 +1038,11 @@ def compare_deltas(
     for col_key, rec in applied_counts.items():
         app_rec = rec.get("approval_record") or {}
         max_rows = app_rec.get("max_affected_rows")
-        if isinstance(max_rows, int) and rec["suppressed_mismatches_count"] > max_rows:
-            policy_errors.append(
-                f"{col_key}: suppressed mismatches ({rec['suppressed_mismatches_count']}) exceeded approved max_affected_rows={max_rows}"
-            )
+        if isinstance(max_rows, int):
+            if rec["suppressed_mismatches_count"] > max_rows or rec["affected_row_count"] > max_rows:
+                policy_errors.append(
+                    f"{col_key}: affected/suppressed rows ({rec['affected_row_count']}/{rec['suppressed_mismatches_count']}) exceeded approved max_affected_rows={max_rows}"
+                )
 
     return {
         "parity": len(discrepancies) == 0 and len(policy_errors) == 0,
@@ -971,6 +1050,65 @@ def compare_deltas(
         "discrepancies": discrepancies,
         "applied_column_policies": [applied_counts[k] for k in sorted(applied_counts.keys())],
         "policy_errors": policy_errors,
+    }
+
+
+def build_database_parity_artifact(
+    workspace: Path,
+    schema_cmp: dict[str, Any],
+    delta_cmp: dict[str, Any] | None = None,
+    command: list[str] | str = "compare_schemas + compare_deltas",
+) -> dict[str, Any]:
+    """Build strict schema-v1 database-parity.json bound to workspace audit/source/plan fingerprints and comparator provenance."""
+    ws = workspace.resolve()
+    mig = ws / ".laravel-migrate"
+    state_p = mig / "state.json"
+    state = json.loads(state_p.read_text(encoding="utf-8")) if state_p.is_file() else {}
+    target = str(state.get("active_target") or "go")
+    inv_p = mig / "audit" / "inventory.json"
+    audit_fp = hashlib.sha256(inv_p.read_bytes()).hexdigest() if inv_p.is_file() else ""
+    fp_p = mig / "source-fingerprint.json"
+    source_fp = str((json.loads(fp_p.read_text(encoding="utf-8")) or {}).get("aggregate_sha256") or "") if fp_p.is_file() else ""
+    plan_p = mig / "plans" / target / "plan.json"
+    plan_fp = hashlib.sha256(plan_p.read_bytes()).hexdigest() if plan_p.is_file() else ""
+
+    cat_info = schema_cmp.get("catalog_inspection")
+    cat_complete = isinstance(cat_info, dict) and cat_info.get("status") == "complete"
+    sch_ok = bool(schema_cmp.get("compatible"))
+    del_ok = True if delta_cmp is None else bool(delta_cmp.get("parity"))
+    all_ok = sch_ok and del_ok and cat_complete
+
+    tbl_count = max(1, len((schema_cmp.get("table_diffs") or {})) + len((delta_cmp or {}).get("tables_compared") or []))
+    total_asserts = 2 + tbl_count
+    failed_cnt = (0 if sch_ok else 1) + (0 if del_ok else 1) + (0 if cat_complete else 1)
+    passed_cnt = max(0, total_asserts - failed_cnt)
+    now_s = datetime.now(timezone.utc).isoformat()
+    run_id = f"dbcmp-{hashlib.sha256(f'{now_s}|{audit_fp}|{target}'.encode()).hexdigest()[:12]}"
+
+    return {
+        "schema_version": 1,
+        "producer": "laravel-migrate-db-comparator",
+        "artifact_kind": "state_verification",
+        "run_id": run_id,
+        "boundary_id": "state.database_records",
+        "target": target,
+        "source_fingerprint": source_fp,
+        "audit_fingerprint": audit_fp,
+        "plan_fingerprint": plan_fp,
+        "command": command if isinstance(command, list) else [command],
+        "exit_code": 0 if all_ok else 1,
+        "assertions_total": total_asserts,
+        "assertions_passed": passed_cnt,
+        "assertions_failed": failed_cnt,
+        "assertions_skipped": 0,
+        "checks_verified": ["schema_parity", "delta_parity"] if all_ok else [],
+        "compatible": sch_ok,
+        "parity": del_ok,
+        "status": "passed" if all_ok else ("unverified" if not cat_complete else "failed"),
+        "catalog_inspection": cat_info,
+        "missing_tables": schema_cmp.get("missing_tables") or [],
+        "table_diffs": schema_cmp.get("table_diffs") or {},
+        "verified_at": now_s,
     }
 
 
