@@ -15,7 +15,7 @@ from typing import Any
 ENGINE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ENGINE_DIR / "checkpoint-manager"))
 
-from state_manager import _validate_evidence_artifact, check_source_drift, update_feature  # noqa: E402
+from state_manager import ROLLBACK_CONTRACTS, _validate_evidence_artifact, check_source_drift, update_feature  # noqa: E402
 
 
 def _load_optional(path: Path) -> dict[str, Any] | None:
@@ -232,6 +232,8 @@ def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
         )
 
     state_feats = state.get("features") or {}
+    feat_entries: list[dict[str, Any]] = []
+    feat_status_by_name: dict[str, str] = {}
     for feat in plan.get("features") or []:
         fname = str(feat.get("feature") or "")
         st_meta = state_feats.get(fname) or {}
@@ -245,19 +247,33 @@ def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
             if feat_st == "verified" and not tiers:
                 feat_st = "partially_verified"
                 f_blockers = ["no explicit contract or database_delta evidence recorded for feature"]
-        entries.append(
-            {
-                "kind": "feature",
-                "id": fname,
-                "source_ref": "plan.json",
-                "target_artifacts": feat.get("target_artifacts") or [],
-                "contract_ids": [c.get("contract_id") for c in matched if c.get("contract_id")],
-                "verification_status": feat_st,
-                "evidence_tiers": tiers,
-                "framework_evidence": st_meta.get("framework_evidence"),
-                "blocker_reason": "; ".join(f_blockers) if f_blockers else None,
-            }
-        )
+        f_entry = {
+            "kind": "feature",
+            "id": fname,
+            "source_ref": "plan.json",
+            "depends_on": list(feat.get("depends_on") or []),
+            "target_artifacts": feat.get("target_artifacts") or [],
+            "contract_ids": [c.get("contract_id") for c in matched if c.get("contract_id")],
+            "verification_status": feat_st,
+            "evidence_tiers": tiers,
+            "framework_evidence": st_meta.get("framework_evidence"),
+            "blocker_reason": "; ".join(f_blockers) if f_blockers else None,
+        }
+        feat_entries.append(f_entry)
+        feat_status_by_name[fname] = feat_st
+
+    for f_entry in feat_entries:
+        unmet_deps = [
+            f"{dep} ({feat_status_by_name[dep]})"
+            for dep in f_entry.get("depends_on") or []
+            if dep in feat_status_by_name and feat_status_by_name[dep] != "verified"
+        ]
+        if unmet_deps and f_entry["verification_status"] == "verified":
+            f_entry["verification_status"] = "partially_verified"
+            existing_b = f_entry["blocker_reason"]
+            dep_msg = f"mandatory dependencies unverified: {', '.join(unmet_deps)}"
+            f_entry["blocker_reason"] = f"{existing_b}; {dep_msg}" if existing_b else dep_msg
+    entries.extend(feat_entries)
 
     counts_by_status: dict[str, int] = {}
     counts_by_kind: dict[str, int] = {}
@@ -377,16 +393,26 @@ def build_parity_report(
         else ""
     )
     active_target = state.get("active_target")
+    active_target_str = str(active_target) if active_target else None
     planned_strat_by_id: dict[str, str] = {}
-    if active_target:
-        plan_obj = _load_optional(mig / "plans" / str(active_target) / "plan.json") or {}
+    cur_plan_sha = ""
+    if active_target_str:
+        plan_file = mig / "plans" / active_target_str / "plan.json"
+        if plan_file.is_file():
+            cur_plan_sha = hashlib.sha256(plan_file.read_bytes()).hexdigest()
+        plan_obj = _load_optional(plan_file) or {}
         for pb in plan_obj.get("state_boundaries") or []:
             if isinstance(pb, dict) and pb.get("boundary_id"):
                 planned_strat_by_id[str(pb["boundary_id"])] = str(
                     pb.get("strategy_selected") or pb.get("strategy") or ""
                 )
 
-    def _artifact_ok(rec_sub: Any) -> tuple[bool, str | None]:
+    def _artifact_ok(
+        rec_sub: Any,
+        *,
+        expected_boundary_id: str,
+        is_rollback: bool = False,
+    ) -> tuple[bool, str | None]:
         if not isinstance(rec_sub, dict):
             return False, "missing structured evidence artifact reference"
         art = str(rec_sub.get("artifact") or "").strip()
@@ -394,7 +420,16 @@ def build_parity_report(
         if not art or not exp_sha:
             return False, "evidence object missing artifact path or sha256"
         try:
-            _, actual_sha = _validate_evidence_artifact(ws, Path(art))
+            _, actual_sha = _validate_evidence_artifact(
+                ws,
+                Path(art),
+                expected_boundary_id=expected_boundary_id,
+                expected_target=active_target_str,
+                expected_audit_sha=cur_audit_sha,
+                expected_source_fp_sha=cur_fp_sha,
+                expected_plan_sha=cur_plan_sha,
+                is_rollback=is_rollback,
+            )
         except ValueError as err:
             return False, str(err)
         if actual_sha != exp_sha:
@@ -417,23 +452,40 @@ def build_parity_report(
             ver_st = str(rec.get("verification_status") or "unverified")
             strat_sel = str(rec.get("strategy_selected") or b.get("strategy_selected") or b.get("strategy") or "preserve")
             app_ok = bool(rec.get("approved", False))
+            app_by = str(rec.get("approved_by") or "").strip()
             ev_obj = rec.get("evidence")
             rb_obj = rec.get("rollback") if isinstance(rec.get("rollback"), dict) else {}
             rb_ok = bool(rb_obj.get("verified", rec.get("rollback_verified", False)))
 
-            ev_ok, ev_err = _artifact_ok(ev_obj)
-            rb_art_ok, rb_err = _artifact_ok(rb_obj) if rb_ok else (False, "rollback artifact not verified")
+            ev_ok, ev_err = _artifact_ok(ev_obj, expected_boundary_id=bid, is_rollback=False)
+            rb_art_ok, rb_err = (
+                _artifact_ok(rb_obj, expected_boundary_id=bid, is_rollback=True)
+                if rb_ok
+                else (False, "rollback artifact not verified")
+            )
+            contract_tpl = ROLLBACK_CONTRACTS.get(strat_sel, ROLLBACK_CONTRACTS["preserve"])
+            lim_ack = bool(rb_obj.get("limitation_acknowledged", False))
+            lim_reason = str(rb_obj.get("limitation_reason") or "").strip()
+            irreversible_ok = bool(
+                not contract_tpl["requires_rollback_artifact"]
+                and lim_ack
+                and app_ok
+                and app_by
+                and lim_reason
+            )
 
             rec_audit_sha = str(rec.get("audit_sha256") or "")
             rec_fp_sha = str(rec.get("source_fingerprint_sha256") or "")
+            rec_plan_sha = str(rec.get("plan_sha256") or "")
             stale_audit = bool(cur_audit_sha and rec_audit_sha != cur_audit_sha)
             stale_fp = bool(cur_fp_sha and rec_fp_sha and rec_fp_sha != cur_fp_sha)
+            stale_plan = bool(cur_plan_sha and rec_plan_sha and rec_plan_sha != cur_plan_sha)
 
             planned_strat = planned_strat_by_id.get(bid)
             strategy_conflict = bool(
                 planned_strat
                 and strat_sel != planned_strat
-                and not (rec.get("strategy_override_approved") and rec.get("approved_by"))
+                and not (rec.get("strategy_override_approved") and app_by)
             )
 
             blocker: str | None = None
@@ -446,18 +498,24 @@ def build_parity_report(
             elif b.get("approval_required") and not app_ok:
                 b_gate = "blocked"
                 blocker = "developer approval missing for state boundary"
-            elif stale_audit or stale_fp:
+            elif stale_audit or stale_fp or stale_plan:
                 b_gate = "unverified"
-                blocker = "stale state verification record (audit or source changed since verification)"
+                blocker = "stale state verification record (audit, plan, or source changed since verification)"
             elif impl_st != "implemented" or ver_st == "unverified":
                 b_gate = "unverified"
                 blocker = "boundary not implemented or verified"
             elif not ev_ok:
                 b_gate = "failed" if ev_obj else "unverified"
                 blocker = ev_err or "missing verified evidence artifact"
-            elif strat_sel in ("preserve", "bridge", "transform") and (not rb_ok or not rb_art_ok):
+            elif contract_tpl["requires_rollback_artifact"] and (not rb_ok or not rb_art_ok):
                 b_gate = "partially_verified"
-                blocker = rb_err or "rollback verification artifact missing"
+                blocker = rb_err or f"rollback verification artifact missing for strategy '{strat_sel}'"
+            elif (not contract_tpl["requires_rollback_artifact"]) and not ((rb_ok and rb_art_ok) or irreversible_ok):
+                b_gate = "blocked"
+                blocker = (
+                    f"strategy '{strat_sel}' requires either rollback verification artifact or explicit "
+                    "approved recovery_limitation_acknowledged + recovery_limitation_reason + approved_by"
+                )
             elif ver_st == "partially_verified":
                 b_gate = "partially_verified"
                 blocker = "partial verification recorded"
@@ -472,6 +530,11 @@ def build_parity_report(
                     "implementation_status": impl_st,
                     "verification_status": ver_st,
                     "rollback_verified": bool(rb_ok and rb_art_ok),
+                    "rollback_contract_status": (
+                        "verified"
+                        if (rb_ok and rb_art_ok)
+                        else ("irreversible_acknowledged" if irreversible_ok else "missing")
+                    ),
                     "approved": app_ok,
                     "evidence": ev_obj,
                     "rollback": rb_obj,

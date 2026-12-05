@@ -397,7 +397,12 @@ class TestRealCompiledE2EMigration(unittest.TestCase):
                     self.assertEqual(replay_res["overall_status"], "verified", replay_res)
 
                     tgt_after = db_mod.snapshot_sqlite(tgt_db, mig / "verification" / "tgt-after.json")
-                    schema_cmp = db_mod.compare_schemas(src_after["schema"], tgt_after["schema"])
+                    schema_cmp = db_mod.compare_schemas(
+                        src_after["schema"],
+                        tgt_after["schema"],
+                        source_catalog_inspection=src_after["catalog_inspection"],
+                        target_catalog_inspection=tgt_after["catalog_inspection"],
+                    )
                     delta_cmp = db_mod.compare_deltas(db_mod.compute_delta(src_before, src_after), db_mod.compute_delta(tgt_before, tgt_after))
                     self.assertTrue(schema_cmp["compatible"], schema_cmp)
                     self.assertTrue(delta_cmp["parity"], delta_cmp)
@@ -555,9 +560,10 @@ class TestScaffoldedLaravelFrameworkE2E(unittest.TestCase):
             by_cmd = {g["command"]: g for g in gates["gates"]}
             self.assertEqual(by_cmd["gofmt -l ."]["status"], "passed", by_cmd)
             self.assertEqual(by_cmd["go vet ./..."]["status"], "passed", by_cmd)
-            if by_cmd["go test ./..."]["status"] != "passed":
+            go_test_gate = by_cmd.get("go test -race ./...") or by_cmd["go test ./..."]
+            if go_test_gate["status"] != "passed":
                 # Fresh `laravel new --go` scaffold defaults to Postgres localhost:5432 for integration tests
-                test_out = by_cmd["go test ./..."]["stdout"] + by_cmd["go test ./..."]["stderr"]
+                test_out = go_test_gate["stdout"] + go_test_gate["stderr"]
                 self.assertRegex(test_out, r"127\.0\.0\.1:5432|SQLSTATE|postgres", test_out)
 
             sec_res = sec_mod.scan_target(go_app, "go")

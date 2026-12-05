@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -452,49 +453,331 @@ def record_framework_evidence(
     return state
 
 
-def _validate_evidence_artifact(ws: Path, artifact_path: Path) -> tuple[str, str]:
-    """Validate that an evidence JSON artifact exists, is valid JSON, and records a passing run."""
-    cand = artifact_path if artifact_path.is_absolute() else (ws / artifact_path)
+APPROVED_EVIDENCE_PRODUCERS = {
+    "laravel-migrate-runner",
+    "laravel-migrate-db-comparator",
+    "laravel-migrate-deployment",
+    "laravel-migrate-interop",
+    "laravel-migrate-ci-import",
+}
+
+BOUNDARY_REQUIRED_CHECKS: dict[str, tuple[str, ...]] = {
+    "state.database_records": ("schema_parity", "delta_parity"),
+    "state.sessions_and_auth": ("login_roundtrip", "session_restoration", "logout_or_revocation"),
+    "state.queues_and_events": ("php_payload_handling", "retry_or_drain_safety"),
+    "state.crypt_encrypted_fields": ("bidirectional_encrypt_decrypt",),
+    "state.cache_and_redis": ("key_compatibility", "lock_or_ttl_parity"),
+    "state.files_and_object_storage": ("upload_read_parity", "signed_url_or_metadata"),
+    "state.external_integrations": ("signature_or_idempotency",),
+}
+
+ROLLBACK_CONTRACTS: dict[str, dict[str, Any]] = {
+    "preserve": {
+        "rollback_possible": True,
+        "requires_rollback_artifact": True,
+        "recovery_mode": "backward_compatible_read_write",
+    },
+    "transform": {
+        "rollback_possible": True,
+        "requires_rollback_artifact": True,
+        "recovery_mode": "reverse_transform_verified",
+    },
+    "bridge": {
+        "rollback_possible": True,
+        "requires_rollback_artifact": True,
+        "recovery_mode": "dual_format_bridge_verified",
+    },
+    "drain": {
+        "rollback_possible": False,
+        "requires_rollback_artifact": False,
+        "recovery_mode": "drain_before_cutover_and_acknowledge_irreversibility",
+    },
+    "invalidate_with_approval": {
+        "rollback_possible": False,
+        "requires_rollback_artifact": False,
+        "recovery_mode": "explicit_invalidation_limitation_acknowledged",
+    },
+}
+
+
+def _resolve_verification_artifact(ws: Path, artifact_path: Path) -> tuple[Path, str, str]:
+    """Resolve an artifact strictly inside .laravel-migrate/verification, blocking symlinks and path escapes."""
+    ver_dir = (ws / ".laravel-migrate" / "verification").resolve()
+    raw = Path(artifact_path)
+    if not raw.is_absolute():
+        if ".." in raw.parts:
+            raise ValueError(f"Path traversal not permitted in evidence artifact: {artifact_path}")
+        cand = ws / raw
+        raw_ver = ws / ".laravel-migrate" / "verification"
+        try:
+            rel_from_ver = cand.relative_to(raw_ver)
+        except ValueError as err:
+            raise ValueError(
+                f"Evidence artifact must reside inside .laravel-migrate/verification: {artifact_path}"
+            ) from err
+        probe = raw_ver
+        for part in rel_from_ver.parts:
+            probe = probe / part
+            if probe.is_symlink():
+                raise ValueError(f"Symlink escape not permitted in evidence path: {probe}")
+    else:
+        cand = raw
+
+    if cand.is_symlink():
+        raise ValueError(f"Symlink evidence artifact rejected: {artifact_path}")
     resolved = cand.resolve()
+    try:
+        resolved.relative_to(ver_dir)
+    except ValueError as err:
+        raise ValueError(
+            f"Evidence artifact escapes .laravel-migrate/verification directory: {artifact_path}"
+        ) from err
     if not resolved.is_file():
         raise ValueError(f"State evidence artifact does not exist: {artifact_path}")
+
     raw_bytes = resolved.read_bytes()
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    stored_path = resolved.relative_to(ws).as_posix()
+    return resolved, stored_path, sha256
+
+
+def _validate_evidence_artifact(
+    ws: Path,
+    artifact_path: Path,
+    *,
+    expected_boundary_id: str | None = None,
+    expected_target: str | None = None,
+    expected_audit_sha: str | None = None,
+    expected_source_fp_sha: str | None = None,
+    expected_plan_sha: str | None = None,
+    is_rollback: bool = False,
+) -> tuple[str, str]:
+    """Validate artifact path containment, trusted producer schema, boundary binding, fingerprints, and passing metrics."""
+    resolved, stored_path, sha256 = _resolve_verification_artifact(ws, artifact_path)
     try:
-        payload = json.loads(raw_bytes.decode("utf-8"))
+        payload = json.loads(resolved.read_bytes().decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as err:
         raise ValueError(f"State evidence artifact is invalid JSON ({artifact_path}): {err}") from err
     if not isinstance(payload, dict):
         raise ValueError(f"State evidence artifact must be a JSON object: {artifact_path}")
 
-    passing_signals = (
-        payload.get("exit_code") == 0,
-        payload.get("overall_status") in ("verified", "passed"),
-        payload.get("status") in ("verified", "passed"),
-        payload.get("compatible") is True and payload.get("parity") is not False,
-        payload.get("parity") is True and payload.get("compatible") is not False,
-        payload.get("ready") is True,
-        payload.get("cutover_ready") is True,
-        payload.get("passed") is True,
-        payload.get("isolated") is True,
-    )
-    failing_signals = (
-        isinstance(payload.get("exit_code"), int) and payload.get("exit_code") != 0,
-        payload.get("overall_status") in ("failed", "blocked"),
-        payload.get("status") in ("failed", "blocked"),
-        payload.get("compatible") is False,
-        payload.get("parity") is False,
-        payload.get("passed") is False,
-        payload.get("cutover_ready") is False,
-    )
-    if any(failing_signals) or not any(passing_signals):
-        raise ValueError(f"State evidence artifact did not pass verification checks: {artifact_path}")
+    # Dedicated engine outputs for database_records (still forbidden for any other boundary)
+    if expected_boundary_id == "state.database_records" and not is_rollback:
+        cat_info = payload.get("catalog_inspection")
+        if (
+            resolved.name == "database-parity.json"
+            and payload.get("compatible") is True
+            and payload.get("parity") is True
+            and isinstance(cat_info, dict)
+            and cat_info.get("status") == "complete"
+        ):
+            return stored_path, sha256
+    if expected_boundary_id == "state.database_records" and is_rollback:
+        if (
+            payload.get("cutover_ready") is True
+            and payload.get("has_rollback_runbook") is True
+            and payload.get("has_cutover_checklist") is True
+            and payload.get("sequence_check_passed") is True
+            and payload.get("backup_verified") is True
+        ):
+            return stored_path, sha256
 
-    try:
-        stored_path = resolved.relative_to(ws).as_posix()
-    except ValueError:
-        stored_path = str(resolved)
+    # Strict schema v1 evidence contract (rejects generic {"passed": true} fabrications)
+    if payload.get("schema_version") != 1:
+        raise ValueError(
+            f"State evidence artifact '{artifact_path}' must use schema_version=1 or trusted database-parity/cutover-rehearsal schema"
+        )
+    producer = str(payload.get("producer") or "")
+    if producer not in APPROVED_EVIDENCE_PRODUCERS:
+        raise ValueError(
+            f"Evidence artifact producer '{producer}' is not an approved verification runner ({sorted(APPROVED_EVIDENCE_PRODUCERS)})"
+        )
+    if not str(payload.get("run_id") or "").strip():
+        raise ValueError(f"Evidence artifact '{artifact_path}' missing non-empty run_id")
+
+    art_boundary = str(payload.get("boundary_id") or "")
+    if expected_boundary_id and art_boundary != expected_boundary_id:
+        raise ValueError(
+            f"Evidence artifact boundary_id '{art_boundary}' does not match expected boundary '{expected_boundary_id}'"
+        )
+    if expected_target and str(payload.get("target") or "") != expected_target:
+        raise ValueError(
+            f"Evidence artifact target '{payload.get('target')}' does not match active target '{expected_target}'"
+        )
+    if expected_audit_sha:
+        if str(payload.get("audit_fingerprint") or "") != expected_audit_sha:
+            raise ValueError("Evidence artifact audit_fingerprint does not match current audit/inventory.json")
+    if expected_source_fp_sha:
+        if str(payload.get("source_fingerprint") or "") != expected_source_fp_sha:
+            raise ValueError("Evidence artifact source_fingerprint does not match current source-fingerprint.json")
+    if expected_plan_sha:
+        if str(payload.get("plan_fingerprint") or "") != expected_plan_sha:
+            raise ValueError("Evidence artifact plan_fingerprint does not match current plan.json")
+
+    cmd = payload.get("command")
+    if not ((isinstance(cmd, list) and len(cmd) > 0) or (isinstance(cmd, str) and cmd.strip())):
+        raise ValueError(f"Evidence artifact '{artifact_path}' missing non-empty executed command")
+    if payload.get("exit_code") != 0:
+        raise ValueError(f"Evidence artifact '{artifact_path}' exit_code must equal 0 (got {payload.get('exit_code')!r})")
+
+    total = payload.get("assertions_total")
+    passed_cnt = payload.get("assertions_passed")
+    failed_cnt = payload.get("assertions_failed")
+    if (
+        not isinstance(total, int)
+        or isinstance(total, bool)
+        or total <= 0
+        or not isinstance(passed_cnt, int)
+        or isinstance(passed_cnt, bool)
+        or passed_cnt != total
+        or failed_cnt != 0
+        or payload.get("status") != "passed"
+    ):
+        raise ValueError(
+            f"Evidence artifact '{artifact_path}' failed strict assertion checks "
+            f"(status={payload.get('status')!r}, total={total!r}, passed={passed_cnt!r}, failed={failed_cnt!r})"
+        )
+
+    if is_rollback:
+        if payload.get("rollback_tested") is not True:
+            raise ValueError(f"Rollback artifact '{artifact_path}' must record rollback_tested=True")
+    elif expected_boundary_id and expected_boundary_id in BOUNDARY_REQUIRED_CHECKS:
+        checks = payload.get("checks_verified")
+        required_opts = set(BOUNDARY_REQUIRED_CHECKS[expected_boundary_id])
+        if not isinstance(checks, list) or not (set(str(c) for c in checks) & required_opts):
+            raise ValueError(
+                f"Evidence artifact '{artifact_path}' must declare boundary checks matching {sorted(required_opts)}"
+            )
+
     return stored_path, sha256
+
+
+def _workspace_fingerprints(ws: Path, active_target: str | None) -> tuple[str, str, str]:
+    mig = ws / ".laravel-migrate"
+    inv_path = mig / "audit" / "inventory.json"
+    audit_sha = hashlib.sha256(inv_path.read_bytes()).hexdigest() if inv_path.is_file() else ""
+    fp_path = mig / "source-fingerprint.json"
+    source_sha = str(json.loads(fp_path.read_text(encoding="utf-8")).get("aggregate_sha256") or "") if fp_path.is_file() else ""
+    plan_sha = ""
+    if active_target:
+        plan_path = mig / "plans" / str(active_target) / "plan.json"
+        if plan_path.is_file():
+            plan_sha = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    return audit_sha, source_sha, plan_sha
+
+
+def execute_state_probe(
+    workspace: Path,
+    boundary_id: str,
+    command: list[str],
+    checks_verified: list[str],
+    test_suite: str = "state-probe",
+    assertions_total: int = 1,
+    is_rollback: bool = False,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """Execute a real command inside workspace and emit a strict schema v1 state/rollback evidence JSON inside .laravel-migrate/verification."""
+    if not command:
+        raise ValueError("command must be non-empty")
+    if boundary_id not in BOUNDARY_REQUIRED_CHECKS:
+        raise ValueError(f"Unsupported boundary_id for probe: {boundary_id}")
+    ws = workspace.resolve()
+    mig = ws / ".laravel-migrate"
+    state = load_state(ws)
+    active_target = str(state.get("active_target") or "go")
+    audit_sha, source_sha, plan_sha = _workspace_fingerprints(ws, active_target)
+
+    slug = boundary_id.replace(".", "-")
+    default_name = f"{slug}-rollback.json" if is_rollback else f"{slug}-evidence.json"
+    target_out = output_path if output_path is not None else (mig / "verification" / default_name)
+    if not target_out.is_absolute():
+        target_out = ws / target_out
+    ver_dir = (mig / "verification").resolve()
+    target_out.parent.mkdir(parents=True, exist_ok=True)
+    if target_out.resolve().parent != ver_dir and ver_dir not in target_out.resolve().parents:
+        raise ValueError(f"Probe output must reside inside .laravel-migrate/verification: {target_out}")
+
+    started_at = utc_now()
+    proc = subprocess.run(command, cwd=str(ws), capture_output=True, text=True, check=False)
+    completed_at = utc_now()
+    passed = proc.returncode == 0
+    total_cnt = max(1, int(assertions_total))
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "producer": "laravel-migrate-runner",
+        "artifact_kind": "rollback_verification" if is_rollback else "state_verification",
+        "run_id": f"run-{hashlib.sha256(f'{started_at}|{boundary_id}|{' '.join(command)}'.encode()).hexdigest()[:12]}",
+        "boundary_id": boundary_id,
+        "target": active_target,
+        "source_fingerprint": source_sha,
+        "audit_fingerprint": audit_sha,
+        "plan_fingerprint": plan_sha,
+        "test_suite": test_suite,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "command": command,
+        "exit_code": proc.returncode,
+        "assertions_total": total_cnt,
+        "assertions_passed": total_cnt if passed else 0,
+        "assertions_failed": 0 if passed else total_cnt,
+        "checks_verified": checks_verified,
+        "rollback_tested": bool(is_rollback and passed),
+        "status": "passed" if passed else "failed",
+        "stdout_tail": proc.stdout[-1000:],
+        "stderr_tail": proc.stderr[-1000:],
+    }
+    atomic_write_json(target_out, payload)
+    return {"artifact": target_out.relative_to(ws).as_posix(), "payload": payload}
+
+
+def import_state_evidence(
+    workspace: Path,
+    source_file: Path,
+    boundary_id: str,
+    dest_name: str | None = None,
+) -> dict[str, Any]:
+    """Import an external CI schema-v1 evidence JSON into .laravel-migrate/verification/imported/ with provenance binding."""
+    ws = workspace.resolve()
+    src = source_file.resolve()
+    if not src.is_file():
+        raise ValueError(f"External CI evidence file not found: {source_file}")
+    payload = json.loads(src.read_bytes().decode("utf-8"))
+    if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+        raise ValueError("Imported evidence must be a schema_version=1 JSON object")
+    if payload.get("boundary_id") != boundary_id:
+        raise ValueError(
+            f"Imported evidence boundary_id '{payload.get('boundary_id')}' != '{boundary_id}'"
+        )
+    state = load_state(ws)
+    active_target = str(state.get("active_target") or "") or None
+    audit_sha, source_sha, plan_sha = _workspace_fingerprints(ws, active_target)
+    ext_sha = hashlib.sha256(src.read_bytes()).hexdigest()
+    imported_payload = {
+        **payload,
+        "producer": "laravel-migrate-ci-import",
+        "imported_from": str(src),
+        "external_sha256": ext_sha,
+        "audit_fingerprint": audit_sha,
+        "source_fingerprint": source_sha,
+        "plan_fingerprint": plan_sha,
+        "imported_at": utc_now(),
+    }
+    imp_dir = ws / ".laravel-migrate" / "verification" / "imported"
+    imp_dir.mkdir(parents=True, exist_ok=True)
+    fname = Path(dest_name or src.name).name
+    dest = imp_dir / fname
+    atomic_write_json(dest, imported_payload)
+    _validate_evidence_artifact(
+        ws,
+        dest,
+        expected_boundary_id=boundary_id,
+        expected_target=active_target,
+        expected_audit_sha=audit_sha,
+        expected_source_fp_sha=source_sha,
+        expected_plan_sha=plan_sha,
+        is_rollback=bool(imported_payload.get("rollback_tested") is True),
+    )
+    return {"artifact": dest.relative_to(ws).as_posix(), "external_sha256": ext_sha}
 
 
 def record_state_verification(
@@ -513,16 +796,18 @@ def record_state_verification(
     approved_by: str = "",
     strategy_override_approved: bool = False,
     override_reason: str = "",
+    recovery_limitation_acknowledged: bool = False,
+    recovery_limitation_reason: str = "",
 ) -> dict[str, Any]:
-    """Record M37.1 evidence-backed state boundary verification, binding artifact SHA-256, audit SHA-256, source fingerprint & planned strategy."""
+    """Record M37.3/M37.4 strict evidence-backed state boundary verification & rollback recovery contract."""
+    if strategy_selected not in ROLLBACK_CONTRACTS:
+        raise ValueError(f"Unsupported strategy '{strategy_selected}'")
     ws = workspace.resolve()
     mig = ws / ".laravel-migrate"
     inv_path = mig / "audit" / "inventory.json"
     if not inv_path.is_file():
         raise ValueError("Cannot verify state boundary before audit/inventory.json exists.")
-    inv_bytes = inv_path.read_bytes()
-    audit_sha256 = hashlib.sha256(inv_bytes).hexdigest()
-    inv_data = json.loads(inv_bytes.decode("utf-8"))
+    inv_data = json.loads(inv_path.read_text(encoding="utf-8"))
     audited_boundaries = {
         str(b.get("boundary_id")): b
         for b in (inv_data.get("state_compatibility") or [])
@@ -533,9 +818,10 @@ def record_state_verification(
 
     state = load_state(ws)
     active_target = state.get("active_target")
+    active_target_str = str(active_target) if active_target else None
     planned_strategy: str | None = None
-    if active_target:
-        plan_path = mig / "plans" / str(active_target) / "plan.json"
+    if active_target_str:
+        plan_path = mig / "plans" / active_target_str / "plan.json"
         if plan_path.is_file():
             plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
             for pb in plan_data.get("state_boundaries") or []:
@@ -550,48 +836,67 @@ def record_state_verification(
                 "without explicit strategy_override_approved=True, approved_by, and override_reason"
             )
 
-    fp_path = mig / "source-fingerprint.json"
-    source_fp_sha = ""
-    if fp_path.is_file():
-        source_fp_sha = str(json.loads(fp_path.read_text(encoding="utf-8")).get("aggregate_sha256") or "")
+    audit_sha256, source_fp_sha, plan_sha256 = _workspace_fingerprints(ws, active_target_str)
 
     evidence_obj: dict[str, Any] | None = None
-    if verification_status in ("verified", "partially_verified"):
+    if verification_status in ("verified", "partially_verified") or evidence_artifact is not None:
         if evidence_artifact is None:
             raise ValueError(f"verification_status='{verification_status}' requires a real JSON evidence_artifact")
-        ev_rel, ev_sha = _validate_evidence_artifact(ws, Path(evidence_artifact))
+        ev_rel, ev_sha = _validate_evidence_artifact(
+            ws,
+            Path(evidence_artifact),
+            expected_boundary_id=boundary_id,
+            expected_target=active_target_str,
+            expected_audit_sha=audit_sha256,
+            expected_source_fp_sha=source_fp_sha,
+            expected_plan_sha=plan_sha256,
+            is_rollback=False,
+        )
+        ev_payload = json.loads((ws / ev_rel).read_text(encoding="utf-8"))
+        recorded_exit = 0 if exit_code is None else int(exit_code)
+        if recorded_exit != 0:
+            raise ValueError(f"Cannot record passing state verification with non-zero exit_code={recorded_exit}")
         evidence_obj = {
             "artifact": ev_rel,
             "sha256": ev_sha,
-            "test_suite": test_suite,
-            "command": command,
-            "exit_code": 0 if exit_code is None else int(exit_code),
-            "verified_at": utc_now(),
-        }
-        if evidence_obj["exit_code"] != 0:
-            raise ValueError(f"Cannot record passing state verification with non-zero exit_code={evidence_obj['exit_code']}")
-    elif evidence_artifact is not None:
-        ev_rel, ev_sha = _validate_evidence_artifact(ws, Path(evidence_artifact))
-        evidence_obj = {
-            "artifact": ev_rel,
-            "sha256": ev_sha,
-            "test_suite": test_suite,
-            "command": command,
-            "exit_code": 0 if exit_code is None else int(exit_code),
+            "producer": ev_payload.get("producer", "laravel-migrate-db-comparator"),
+            "run_id": ev_payload.get("run_id"),
+            "test_suite": test_suite or str(ev_payload.get("test_suite") or ""),
+            "command": command or str(ev_payload.get("command") or ""),
+            "exit_code": recorded_exit,
             "verified_at": utc_now(),
         }
 
-    rollback_obj: dict[str, Any] = {"verified": False, "artifact": None, "sha256": None}
+    contract_tpl = ROLLBACK_CONTRACTS[strategy_selected]
+    rollback_obj: dict[str, Any] = {
+        "verified": False,
+        "artifact": None,
+        "sha256": None,
+        "rollback_possible": contract_tpl["rollback_possible"],
+        "recovery_mode": contract_tpl["recovery_mode"],
+        "limitation_acknowledged": bool(recovery_limitation_acknowledged),
+        "limitation_reason": recovery_limitation_reason,
+    }
     if rollback_verified:
         if rollback_artifact is None:
             raise ValueError("rollback_verified=True requires a real JSON rollback_artifact")
-        rb_rel, rb_sha = _validate_evidence_artifact(ws, Path(rollback_artifact))
-        rollback_obj = {
-            "verified": True,
-            "artifact": rb_rel,
-            "sha256": rb_sha,
-            "verified_at": utc_now(),
-        }
+        rb_rel, rb_sha = _validate_evidence_artifact(
+            ws,
+            Path(rollback_artifact),
+            expected_boundary_id=boundary_id,
+            expected_target=active_target_str,
+            expected_audit_sha=audit_sha256,
+            expected_source_fp_sha=source_fp_sha,
+            expected_plan_sha=plan_sha256,
+            is_rollback=True,
+        )
+        rollback_obj.update({"verified": True, "artifact": rb_rel, "sha256": rb_sha, "verified_at": utc_now()})
+    elif (not contract_tpl["requires_rollback_artifact"]) and verification_status in ("verified", "partially_verified"):
+        if not (recovery_limitation_acknowledged and approved and approved_by.strip() and recovery_limitation_reason.strip()):
+            raise ValueError(
+                f"Irreversible strategy '{strategy_selected}' requires either a passing rollback_artifact or explicit "
+                "recovery_limitation_acknowledged=True, approved=True, approved_by, and recovery_limitation_reason"
+            )
 
     ver_path = mig / "verification" / "state-compatibility.json"
     existing = json.loads(ver_path.read_text(encoding="utf-8")) if ver_path.is_file() else {"schema_version": 1, "boundaries": {}}
@@ -609,6 +914,7 @@ def record_state_verification(
         "approved": bool(approved),
         "source_fingerprint_sha256": source_fp_sha,
         "audit_sha256": audit_sha256,
+        "plan_sha256": plan_sha256,
         "evidence": evidence_obj,
         "rollback": rollback_obj,
         "updated_at": utc_now(),
@@ -699,11 +1005,29 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--evidence-artifact", help="Path to passing verification JSON artifact.")
     p_st.add_argument("--rollback-artifact", help="Path to passing rollback verification JSON artifact.")
     p_st.add_argument("--test-suite", default="")
-    p_st.add_argument("--command", default="")
+    p_st.add_argument("--command", dest="executed_command", default="")
     p_st.add_argument("--exit-code", type=int)
     p_st.add_argument("--approved-by", default="")
     p_st.add_argument("--strategy-override-approved", action="store_true")
     p_st.add_argument("--override-reason", default="")
+    p_st.add_argument("--recovery-limitation-acknowledged", action="store_true")
+    p_st.add_argument("--recovery-limitation-reason", default="")
+
+    p_probe = sub.add_parser("run-state-probe", help="Execute a state verification command and emit a signed/bound schema-v1 artifact.")
+    p_probe.add_argument("--workspace", default=".")
+    p_probe.add_argument("--boundary-id", required=True)
+    p_probe.add_argument("--test-suite", default="state-probe")
+    p_probe.add_argument("--check", action="append", dest="checks", default=[], help="Boundary check name verified (repeatable).")
+    p_probe.add_argument("--assertions-total", type=int, default=1)
+    p_probe.add_argument("--rollback", action="store_true")
+    p_probe.add_argument("--output", help="Optional artifact path inside .laravel-migrate/verification.")
+    p_probe.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute after `--`.")
+
+    p_imp = sub.add_parser("import-evidence", help="Import an external CI schema-v1 evidence JSON into .laravel-migrate/verification/imported/.")
+    p_imp.add_argument("--workspace", default=".")
+    p_imp.add_argument("--source-file", required=True)
+    p_imp.add_argument("--boundary-id", required=True)
+    p_imp.add_argument("--dest-name", help="Optional filename inside verification/imported/.")
 
     args = parser.parse_args(argv)
     ws = Path(args.workspace)
@@ -776,11 +1100,34 @@ def main(argv: list[str] | None = None) -> int:
             evidence_artifact=Path(args.evidence_artifact) if args.evidence_artifact else None,
             rollback_artifact=Path(args.rollback_artifact) if args.rollback_artifact else None,
             test_suite=args.test_suite,
-            command=args.command,
+            command=args.executed_command,
             exit_code=args.exit_code,
             approved_by=args.approved_by,
             strategy_override_approved=args.strategy_override_approved,
             override_reason=args.override_reason,
+            recovery_limitation_acknowledged=args.recovery_limitation_acknowledged,
+            recovery_limitation_reason=args.recovery_limitation_reason,
+        )
+    elif args.command == "run-state-probe":
+        raw_cmd = list(args.cmd or [])
+        if raw_cmd and raw_cmd[0] == "--":
+            raw_cmd = raw_cmd[1:]
+        res = execute_state_probe(
+            ws,
+            boundary_id=args.boundary_id,
+            command=raw_cmd,
+            checks_verified=args.checks or list(BOUNDARY_REQUIRED_CHECKS.get(args.boundary_id, ("checked",))),
+            test_suite=args.test_suite,
+            assertions_total=args.assertions_total,
+            is_rollback=args.rollback,
+            output_path=Path(args.output) if args.output else None,
+        )
+    elif args.command == "import-evidence":
+        res = import_state_evidence(
+            ws,
+            source_file=Path(args.source_file),
+            boundary_id=args.boundary_id,
+            dest_name=args.dest_name,
         )
     else:
         return 1

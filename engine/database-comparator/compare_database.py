@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import Counter
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
@@ -496,14 +497,27 @@ PROTECTED_COLUMN_NAMES = {
 }
 
 
+_PROTECTED_CONCEPT_RE = re.compile(
+    r"(?:^|_)(?:ref|reference|owner|account|customer|merchant|workspace|credit|billing|"
+    r"value|price|fee|tax|currency|payout|wallet|ledger|ssn|iban|card|cents|secret|"
+    r"token|hash|key|amount|balance|total|subtotal|tenant|org|organization|password|"
+    r"role|roles|permissions|identifier)(?:$|_)",
+    re.IGNORECASE,
+)
+
+
 def _protected_column_reason(
     tbl: str,
     col: str,
     source_schema: dict[str, Any] | None,
     target_schema: dict[str, Any] | None,
+    protected_columns: set[str] | None = None,
 ) -> str | None:
     col_l = col.lower()
-    if col_l in PROTECTED_COLUMN_NAMES or col_l.endswith("_cents") or col_l.endswith("_secret"):
+    col_key = f"{tbl}.{col}"
+    if protected_columns and (col_key in protected_columns or col_l in protected_columns):
+        return f"explicitly classified sensitive column '{tbl}.{col}'"
+    if col_l in PROTECTED_COLUMN_NAMES or col_l.endswith("_cents") or col_l.endswith("_secret") or _PROTECTED_CONCEPT_RE.search(col_l):
         return f"protected identifier/financial/tenant/security column '{col}'"
     for sch in (source_schema, target_schema):
         if not isinstance(sch, dict) or tbl not in sch:
@@ -515,6 +529,9 @@ def _protected_column_reason(
             fk_cols = fk.get("columns") or ([fk["from"]] if fk.get("from") else [])
             if col in fk_cols:
                 return f"foreign key column '{tbl}.{col}'"
+        for idx in meta.get("indexes") or []:
+            if idx.get("unique") and col in (idx.get("columns") or []):
+                return f"unique constrained column '{tbl}.{col}'"
     return None
 
 
@@ -525,6 +542,52 @@ _DETERMINISTIC_TRANSFORMS = {
     "integer_seq": r"^\d+$",
 }
 
+_CURRENCY_SIBLING_KEYS = ("currency", "currency_code", "unit")
+
+
+def _extract_approval_metadata(
+    col_key: str,
+    policy: dict[str, Any],
+    allow_protected_overrides: bool,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate structured protected-column approval record (approver, reason, column, expiry, unit/currency)."""
+    app_rec = policy.get("approval_record")
+    if app_rec is not None and not isinstance(app_rec, dict):
+        return None, f"{col_key}: approval_record must be a dict"
+    rec = app_rec if isinstance(app_rec, dict) else {}
+    approved_by = str(rec.get("approved_by") or policy.get("approved_by") or "").strip()
+    reason = str(rec.get("reason") or policy.get("reason") or "").strip()
+    if not (allow_protected_overrides and approved_by and reason):
+        return None, "missing allow_protected_overrides=True, approved_by, or reason"
+    if rec.get("column") and str(rec.get("column")) != col_key:
+        return None, f"{col_key}: approval_record.column '{rec.get('column')}' does not match '{col_key}'"
+    exp_raw = str(rec.get("expires_at") or "").strip()
+    if exp_raw:
+        try:
+            exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if exp_dt < datetime.now(timezone.utc):
+                return None, f"{col_key}: protected override approval_record expired at {exp_raw}"
+        except ValueError as err:
+            return None, f"{col_key}: invalid approval_record.expires_at '{exp_raw}': {err}"
+    if "max_delta" in rec and "max_delta" in policy:
+        try:
+            if Decimal(str(rec["max_delta"])) != Decimal(str(policy["max_delta"])):
+                return None, f"{col_key}: approval_record.max_delta disagrees with policy max_delta"
+        except (InvalidOperation, ValueError):
+            return None, f"{col_key}: invalid max_delta in approval_record"
+    meta = {
+        "approved_by": approved_by,
+        "reason": reason,
+        "column": col_key,
+        **({"currency": str(rec["currency"])} if rec.get("currency") else {}),
+        **({"unit": str(rec["unit"])} if rec.get("unit") else {}),
+        **({"migration_run": str(rec["migration_run"])} if rec.get("migration_run") else {}),
+        **({"max_affected_rows": int(rec["max_affected_rows"])} if isinstance(rec.get("max_affected_rows"), int) else {}),
+    }
+    return meta, None
+
 
 def _validate_single_policy(
     tbl: str,
@@ -534,19 +597,20 @@ def _validate_single_policy(
     source_schema: dict[str, Any] | None = None,
     target_schema: dict[str, Any] | None = None,
     allow_protected_overrides: bool = False,
+    protected_columns: set[str] | None = None,
 ) -> tuple[str | None, str | None]:
-    """Validate policy schema, reason, bounds, and protected-column rules. Returns (error_or_None, resolved_pattern_or_None)."""
+    """Validate policy schema, reason, bounds, approval record, and protected-column rules."""
     mode = str(policy.get("mode") or "exact").strip().lower()
-    reason = str(policy.get("reason") or "").strip()
+    reason = str((policy.get("approval_record") or {}).get("reason") if isinstance(policy.get("approval_record"), dict) else "" or policy.get("reason") or "").strip()
     if mode not in {"exact", "tolerance", "deterministic", "ignored"}:
         return f"{col_key}: unsupported column policy mode '{mode}'", None
 
-    protected_why = _protected_column_reason(tbl, col, source_schema, target_schema)
+    protected_why = _protected_column_reason(tbl, col, source_schema, target_schema, protected_columns=protected_columns)
     if protected_why and mode in ("ignored", "deterministic", "tolerance"):
-        approved_by = str(policy.get("approved_by") or "").strip()
-        if not (allow_protected_overrides and approved_by and reason):
+        _, app_err = _extract_approval_metadata(col_key, policy, allow_protected_overrides)
+        if app_err:
             return (
-                f"{col_key}: cannot apply '{mode}' to {protected_why} without explicit allow_protected_overrides=True, approved_by, and reason",
+                f"{col_key}: cannot apply '{mode}' to {protected_why} without explicit allow_protected_overrides=True, approved_by, and reason ({app_err})",
                 None,
             )
 
@@ -581,6 +645,12 @@ def _validate_single_policy(
             re.compile(pattern)
         except re.error as err:
             return f"{col_key}: invalid regex pattern ({err})", None
+        manifest = policy.get("mapping_manifest")
+        if manifest is not None and not isinstance(manifest, dict):
+            return f"{col_key}: 'mapping_manifest' must be a dict mapping source->target values", None
+        tf_fn = str(policy.get("transform_fn") or "").strip().lower()
+        if tf_fn and tf_fn not in {"sha256_hex", "lowercase", "uppercase"}:
+            return f"{col_key}: unsupported deterministic transform_fn '{tf_fn}'", None
         return None, pattern
 
     return None, None
@@ -599,6 +669,9 @@ def _values_equal_with_policy(
     source_schema: dict[str, Any] | None = None,
     target_schema: dict[str, Any] | None = None,
     allow_protected_overrides: bool = False,
+    protected_columns: set[str] | None = None,
+    s_row: dict[str, Any] | None = None,
+    t_row: dict[str, Any] | None = None,
 ) -> bool:
     mode = str(policy.get("mode") or "exact").strip().lower()
     reason = str(policy.get("reason") or "").strip()
@@ -610,24 +683,26 @@ def _values_equal_with_policy(
         source_schema=source_schema,
         target_schema=target_schema,
         allow_protected_overrides=allow_protected_overrides,
+        protected_columns=protected_columns,
     )
     if err:
         if err not in policy_errors:
             policy_errors.append(err)
         return False
 
-    protected_why = _protected_column_reason(tbl, col, source_schema, target_schema)
+    protected_why = _protected_column_reason(tbl, col, source_schema, target_schema, protected_columns=protected_columns)
+    app_meta, _ = _extract_approval_metadata(col_key, policy, allow_protected_overrides)
     rec = applied_counts.setdefault(
         col_key,
         {
             "column": col_key,
             "mode": mode,
-            "reason": reason or ("numeric tolerance" if mode == "tolerance" else "deterministic bijective mapping"),
+            "reason": reason or (app_meta["reason"] if app_meta else "numeric tolerance" if mode == "tolerance" else "deterministic mapping"),
             "affected_row_count": 0,
             "suppressed_mismatches_count": 0,
             "suppressed_sample_diffs": [],
             "protected_column": bool(protected_why),
-            **({"approved_by": str(policy.get("approved_by"))} if policy.get("approved_by") else {}),
+            **({"approval_record": app_meta, "approved_by": app_meta["approved_by"]} if app_meta else {}),
         },
     )
     rec["affected_row_count"] += 1
@@ -643,6 +718,25 @@ def _values_equal_with_policy(
         return _record_suppression(True)
 
     if mode == "tolerance":
+        # Never allow numeric tolerance to equate distinct currencies or units!
+        if isinstance(s_row, dict) and isinstance(t_row, dict):
+            unit_keys = (*_CURRENCY_SIBLING_KEYS, f"{col}_currency", f"{col}_unit")
+            for uk in unit_keys:
+                s_u = s_row.get(uk)
+                t_u = t_row.get(uk)
+                if s_u is not None or t_u is not None:
+                    if str(s_u or "").strip().upper() != str(t_u or "").strip().upper():
+                        msg = f"{col_key}: currency/unit mismatch on '{uk}' ({s_u!r} vs {t_u!r}) blocks tolerance equivalence"
+                        if msg not in policy_errors:
+                            policy_errors.append(msg)
+                        return False
+                    if app_meta:
+                        expected_u = str(app_meta.get("currency") or app_meta.get("unit") or "").strip().upper()
+                        if expected_u and str(s_u or "").strip().upper() != expected_u:
+                            msg = f"{col_key}: row {uk}={s_u!r} does not match approved currency/unit '{expected_u}'"
+                            if msg not in policy_errors:
+                                policy_errors.append(msg)
+                            return False
         try:
             max_delta = Decimal(str(policy["max_delta"]))
             s_num = Decimal(str(s_val))
@@ -659,12 +753,29 @@ def _values_equal_with_policy(
         assert resolved_pattern is not None
         rx = re.compile(resolved_pattern)
         rec["pattern"] = resolved_pattern
+        manifest = policy.get("mapping_manifest")
+        tf_fn = str(policy.get("transform_fn") or "").strip().lower()
+        rec["mapping_verification_mode"] = (
+            "manifest" if isinstance(manifest, dict) else ("transform_fn" if tf_fn else "bijective_format_only")
+        )
         if s_val is None or t_val is None:
             return s_val is None and t_val is None
         s_str, t_str = str(s_val), str(t_val)
         if not (rx.fullmatch(s_str) and rx.fullmatch(t_str)):
             return False
-        # Require consistent 1-to-1 source -> target bijection across rows (not arbitrary matching formats)
+        if isinstance(manifest, dict):
+            if s_str not in manifest or str(manifest[s_str]) != t_str:
+                return False
+        elif tf_fn:
+            if tf_fn == "sha256_hex":
+                expected_t = hashlib.sha256(s_str.encode("utf-8")).hexdigest()
+            elif tf_fn == "lowercase":
+                expected_t = s_str.lower()
+            else:
+                expected_t = s_str.upper()
+            if t_str != expected_t:
+                return False
+        # Require consistent 1-to-1 source -> target bijection across rows
         col_maps = mapping_state.setdefault(col_key, {"s_to_t": {}, "t_to_s": {}})
         if s_str in col_maps["s_to_t"] and col_maps["s_to_t"][s_str] != t_str:
             return False
@@ -688,6 +799,7 @@ def _rows_equal_with_policies(
     source_schema: dict[str, Any] | None = None,
     target_schema: dict[str, Any] | None = None,
     allow_protected_overrides: bool = False,
+    protected_columns: set[str] | None = None,
 ) -> bool:
     if not isinstance(s_row, dict) or not isinstance(t_row, dict):
         return s_row == t_row
@@ -708,6 +820,9 @@ def _rows_equal_with_policies(
                 source_schema=source_schema,
                 target_schema=target_schema,
                 allow_protected_overrides=allow_protected_overrides,
+                protected_columns=protected_columns,
+                s_row=s_row,
+                t_row=t_row,
             ):
                 return False
         elif s_row.get(col) != t_row.get(col):
@@ -726,6 +841,7 @@ def _table_deltas_equal_with_policies(
     source_schema: dict[str, Any] | None = None,
     target_schema: dict[str, Any] | None = None,
     allow_protected_overrides: bool = False,
+    protected_columns: set[str] | None = None,
 ) -> bool:
     for op in ("inserted", "deleted"):
         s_list = s_tbl.get(op) or []
@@ -744,6 +860,7 @@ def _table_deltas_equal_with_policies(
                 source_schema=source_schema,
                 target_schema=target_schema,
                 allow_protected_overrides=allow_protected_overrides,
+                protected_columns=protected_columns,
             ):
                 return False
     s_upd = s_tbl.get("updated") or []
@@ -764,6 +881,7 @@ def _table_deltas_equal_with_policies(
             source_schema=source_schema,
             target_schema=target_schema,
             allow_protected_overrides=allow_protected_overrides,
+            protected_columns=protected_columns,
         ):
             return False
         if not _rows_equal_with_policies(
@@ -777,6 +895,7 @@ def _table_deltas_equal_with_policies(
             source_schema=source_schema,
             target_schema=target_schema,
             allow_protected_overrides=allow_protected_overrides,
+            protected_columns=protected_columns,
         ):
             return False
     return True
@@ -789,9 +908,11 @@ def compare_deltas(
     source_schema: dict[str, Any] | None = None,
     target_schema: dict[str, Any] | None = None,
     allow_protected_overrides: bool = False,
+    protected_columns: set[str] | list[str] | None = None,
 ) -> dict[str, Any]:
     """Verify whether target DB transitions match source PHP DB transitions strictly or via validated column policies."""
     policies = column_policies or {}
+    prot_set = {str(c) for c in protected_columns} if protected_columns else None
     all_tables = sorted(set(source_delta.keys()) | set(target_delta.keys()))
     discrepancies: dict[str, Any] = {}
     applied_counts: dict[str, dict[str, Any]] = {}
@@ -809,6 +930,7 @@ def compare_deltas(
                 source_schema=source_schema,
                 target_schema=target_schema,
                 allow_protected_overrides=allow_protected_overrides,
+                protected_columns=prot_set,
             )
             if err and err not in policy_errors:
                 policy_errors.append(err)
@@ -828,11 +950,20 @@ def compare_deltas(
                 source_schema=source_schema,
                 target_schema=target_schema,
                 allow_protected_overrides=allow_protected_overrides,
+                protected_columns=prot_set,
             )
         else:
             matched = s_tbl == t_tbl
         if not matched:
             discrepancies[tbl] = {"source": s_tbl, "target": t_tbl}
+
+    for col_key, rec in applied_counts.items():
+        app_rec = rec.get("approval_record") or {}
+        max_rows = app_rec.get("max_affected_rows")
+        if isinstance(max_rows, int) and rec["suppressed_mismatches_count"] > max_rows:
+            policy_errors.append(
+                f"{col_key}: suppressed mismatches ({rec['suppressed_mismatches_count']}) exceeded approved max_affected_rows={max_rows}"
+            )
 
     return {
         "parity": len(discrepancies) == 0 and len(policy_errors) == 0,

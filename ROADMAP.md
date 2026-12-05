@@ -680,14 +680,32 @@ This roadmap tracks pending improvements and hardening items after the initial M
 - **Status**: `[x]` Implemented — Blocked `"tolerance"` normalization on protected columns by default (`id`, PKs, FKs, tenant, financial, security), switched tolerance math to `decimal.Decimal`, enforced bounded `re.fullmatch` + 1-to-1 bijective mapping on `"deterministic"`, recorded `suppressed_mismatches_count` and `suppressed_sample_diffs`, marked MySQL snapshots explicitly as `single_transaction_snapshot: False` with explicit JSON row parse errors, separated `compose_config_verified` & `compose_services_verified` from `compose_stack_start_verified`, and upgraded live Docker verification tests to decompress `docker save` layers via `tarfile` and probe in-flight `/slow` request completion across `SIGTERM`.
 - **Priority**: P0
 
-### 54. M38–M44 — Remaining Production Verification Backlog
+### 54. M37.3 — P0: Evidence Provenance, Path Containment & Boundary Binding
+- **Status**: `[x]` Implemented — Restricted all verification & rollback artifacts strictly inside `.laravel-migrate/verification/` (rejecting path traversal, outside files, and symlinks via `_resolve_verification_artifact`); replaced generic truthy signal matching with strict `schema_version=1` producer/assertion validation (`APPROVED_EVIDENCE_PRODUCERS`, `BOUNDARY_REQUIRED_CHECKS`, active `target`, `audit_fingerprint`, `source_fingerprint`, `plan_fingerprint`, non-zero exit rejection, and dedicated `database-parity.json` / `cutover-rehearsal.json` schemas scoped strictly to `state.database_records`); added `execute_state_probe()` (`run-state-probe`) and external CI importer `import_state_evidence()` (`import-evidence`); and fixed `--command` argparse `dest` collision on `verify-state`.
+- **Priority**: P0
+
+### 55. M37.4 — P0: Strict Strategy-Aware Rollback & Recovery Contracts
+- **Status**: `[x]` Implemented — Defined `ROLLBACK_CONTRACTS` across all strategies (`preserve`, `transform`, `bridge`, `drain`, `invalidate_with_approval`). Reversible strategies require verified passing `rollback_artifact`; irreversible strategies (`drain`, `invalidate_with_approval`) require either a passing rollback artifact or explicit `recovery_limitation_acknowledged=True`, `approved=True`, `approved_by`, and `recovery_limitation_reason` (failing closed in `parity_report.py` as `blocked` otherwise).
+- **Priority**: P0
+
+### 56. M37.5 — P1: PHP Config Expression Parser, DB Policy Hardening, Feature Dependencies & Strict Go/Rust Gates
+- **Status**: `[x]` Implemented — Replaced the regex driver extractor in `audit_laravel.py` with a PHP config tokenizer and recursive-descent expression evaluator (`_tokenize_php_config`, `_eval_php_expr`, `_extract_php_config_driver`) resolving nested `env()` calls, `config()` fallbacks, `??`, ternary expressions, comments, and array-depth scoping cleanly, plus explicit `dict[str, Any]` inventory typing. Hardened `compare_database.py` with semantic/unique-index protected column classification, currency/unit mismatch blocks on numeric `tolerance`, structured `approval_record` validation (`column`, `expires_at`, `currency`/`unit`, `max_affected_rows`), and explicit `mapping_manifest` / `transform_fn` verification on `deterministic` mappings. Added `depends_on`, `required_database_objects`, `required_state_boundaries`, and `required_framework_capabilities` in `planner.py` enforced by `build_compatibility_ledger()`, and upgraded native gates in `adapter.py` to `go test -race ./...`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo test --all-targets`.
+- **Priority**: P1
+
+### 57. M38–M50 — Production Verification Backlog
 - **Status**: `[ ]` Pending
 - **Priority**: P0–P2
 - **Scope**:
-  - **M38 (P0)**: Full PHP `artisan migrate` on PostgreSQL -> toolkit-generated Go/Rust migration files -> native target framework migration runner -> concurrent write, savepoint, transaction, and rollback E2E.
+  - **M38 (P0)**: Full PHP `artisan migrate` on PostgreSQL -> toolkit-generated Go/Rust migration files -> native target framework migration runner -> concurrent write, savepoint, transaction, and rollback E2E across non-trivial multi-app fixtures (SaaS tenant isolation, Ecommerce inventory/payments, Billing/webhooks, Queues/schedules, Analytics SQL, Blade/Inertia/uploads).
   - **M39 (P1)**: Real Sanctum token persistence & revocation middleware, DB-backed PHP session handoff, and Laravel-dispatched `serialize()` queue drain/bridge E2E.
   - **M40 (P1)**: Full multi-container Compose stack (`compose_up=True`: app + Postgres + Redis + worker + scheduler) runtime lifecycle with non-root container UID enforcement.
-  - **M41 (P1)**: Live PHP/target dual-traffic coexistence and rollback verification after target-format writes.
+  - **M41 (P0)**: Live PHP/target dual-traffic coexistence sharing DB/Redis and rollback verification after target-format writes.
   - **M42 (P2)**: Executable Composer-installed 6-archetype compatibility corpus parity runs across Go & Rust targets.
   - **M43 (P1)**: Live MySQL 8+ repeatable-read DDL-freeze parity & multi-connection / read-write split verification.
   - **M44 (P1)**: Interrupted migration crash recovery, resume from `.laravel-migrate/state.json`, and lock/concurrency safety.
+  - **M45 (P1)**: Laravel Eloquent behavior compatibility suite (global/local scopes, observers, events, encrypted/decimal/JSON casts, polymorphic/pivot relations, lazy/eager loading, soft deletes).
+  - **M46 (P1)**: Database transaction & concurrency semantics suite (nested transactions, savepoints, deadlock retries, isolation levels, `afterCommit`, optimistic/pessimistic locking, outbox).
+  - **M47 (P1)**: Multi-tenant worker isolation & job lifecycle gate (preventing tenant context leakage across pooled/reused workers and transaction switches).
+  - **M48 (P2)**: Frontend, streaming, SSE/WebSocket, localization, Inertia/Livewire, and HTTP/proxy compatibility suite.
+  - **M49 (P2)**: Production operations & observability continuity (pool exhaustion, dependency failure degradation, secret rotation, trace correlation, timezone/clock sync).
+  - **M50 (P1)**: Full dependency-graph feature orchestration (refusing feature verification across all workflows when `depends_on` or `required_state_boundaries` remain unverified).

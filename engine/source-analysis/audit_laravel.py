@@ -1500,6 +1500,180 @@ def inspect_external_integrations(
     return integrations
 
 
+def _tokenize_php_config(txt: str) -> list[tuple[str, str]]:
+    """Tokenize a PHP configuration file into strings, identifiers, operators, and punctuation."""
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(txt)
+    while i < n:
+        ch = txt[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if txt.startswith("//", i) or ch == "#":
+            nl = txt.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if txt.startswith("/*", i):
+            end = txt.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            buf: list[str] = []
+            while i < n:
+                c = txt[i]
+                if c == "\\" and i + 1 < n:
+                    buf.append(txt[i + 1])
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            tokens.append(("STR", "".join(buf)))
+            continue
+        if txt.startswith("=>", i) or txt.startswith("??", i):
+            tokens.append(("OP", txt[i : i + 2]))
+            i += 2
+            continue
+        if ch in "()[],;?.:":
+            tokens.append(("PUNCT", ch))
+            i += 1
+            continue
+        if ch.isalpha() or ch in ("_", "$"):
+            j = i + 1
+            while j < n and (txt[j].isalnum() or txt[j] == "_"):
+                j += 1
+            tokens.append(("IDENT", txt[i:j]))
+            i = j
+            continue
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (txt[j].isdigit() or txt[j] == "."):
+                j += 1
+            tokens.append(("NUM", txt[i:j]))
+            i = j
+            continue
+        i += 1
+    return tokens
+
+
+def _eval_php_expr(tokens: list[tuple[str, str]], pos: int, env_meta: dict[str, str]) -> tuple[str | None, int]:
+    """Recursively evaluate a PHP config expression (string literals, env(), config(), ??, ternary, concat)."""
+    n = len(tokens)
+
+    def _skip_parens(idx: int) -> int:
+        depth = 0
+        while idx < n:
+            if tokens[idx] == ("PUNCT", "("):
+                depth += 1
+            elif tokens[idx] == ("PUNCT", ")"):
+                depth -= 1
+                if depth == 0:
+                    return idx + 1
+            idx += 1
+        return idx
+
+    def _parse_atom(idx: int) -> tuple[str | None, int]:
+        if idx >= n:
+            return None, idx
+        kind, val = tokens[idx]
+        if kind == "STR":
+            return val, idx + 1
+        if kind == "NUM":
+            return val, idx + 1
+        if kind == "IDENT":
+            low = val.lower()
+            if low in ("null",):
+                return None, idx + 1
+            if low in ("true", "false"):
+                return low, idx + 1
+            if idx + 1 < n and tokens[idx + 1] == ("PUNCT", "("):
+                # Parse function arguments separated by commas at paren depth 0
+                arg_vals: list[str | None] = []
+                cur = idx + 2
+                while cur < n and tokens[cur] != ("PUNCT", ")"):
+                    av, cur = _eval_php_expr(tokens, cur, env_meta)
+                    arg_vals.append(av)
+                    while cur < n and tokens[cur] not in (("PUNCT", ","), ("PUNCT", ")")):
+                        if tokens[cur] == ("PUNCT", "("):
+                            cur = _skip_parens(cur)
+                        else:
+                            cur += 1
+                    if cur < n and tokens[cur] == ("PUNCT", ","):
+                        cur += 1
+                if cur < n and tokens[cur] == ("PUNCT", ")"):
+                    cur += 1
+                if low == "env" and arg_vals:
+                    env_key = str(arg_vals[0] or "").strip()
+                    if env_key and str(env_meta.get(env_key) or "").strip():
+                        return str(env_meta[env_key]).strip(), cur
+                    return (arg_vals[1] if len(arg_vals) > 1 else None), cur
+                if low == "config" and len(arg_vals) > 1:
+                    return arg_vals[1], cur
+                return None, cur
+            return None, idx + 1
+        if tokens[idx] == ("PUNCT", "("):
+            inner, cur = _eval_php_expr(tokens, idx + 1, env_meta)
+            if cur < n and tokens[cur] == ("PUNCT", ")"):
+                cur += 1
+            return inner, cur
+        return None, idx + 1
+
+    lhs, pos = _parse_atom(pos)
+    while pos < n:
+        if tokens[pos] == ("PUNCT", "."):
+            rhs, pos = _parse_atom(pos + 1)
+            if lhs is not None and rhs is not None:
+                lhs = lhs + rhs
+            elif rhs is not None:
+                lhs = rhs
+            continue
+        if tokens[pos] == ("OP", "??"):
+            rhs, pos = _eval_php_expr(tokens, pos + 1, env_meta)
+            lhs = lhs if (lhs is not None and str(lhs) != "") else rhs
+            continue
+        if tokens[pos] == ("PUNCT", "?"):
+            t_val, pos = _eval_php_expr(tokens, pos + 1, env_meta)
+            if pos < n and tokens[pos] == ("PUNCT", ":"):
+                f_val, pos = _eval_php_expr(tokens, pos + 1, env_meta)
+            else:
+                f_val = None
+            lhs = t_val if (lhs is not None and str(lhs) not in ("", "false", "0")) else f_val
+            continue
+        break
+    return lhs, pos
+
+
+def _extract_php_config_driver(txt: str, config_keys: tuple[str, ...], env_meta: dict[str, str]) -> str:
+    """Resolve top-level config key expressions (supporting nested env(), config(), ??, ternary, comments)."""
+    tokens = _tokenize_php_config(txt)
+    n = len(tokens)
+    for target_depth in (1, None):
+        bracket_depth = 0
+        paren_depth = 0
+        for i in range(n - 2):
+            kind, val = tokens[i]
+            if tokens[i] == ("PUNCT", "["):
+                bracket_depth += 1
+            elif tokens[i] == ("PUNCT", "]"):
+                bracket_depth = max(0, bracket_depth - 1)
+            elif tokens[i] == ("PUNCT", "("):
+                paren_depth += 1
+            elif tokens[i] == ("PUNCT", ")"):
+                paren_depth = max(0, paren_depth - 1)
+            if target_depth is not None and (bracket_depth != target_depth or paren_depth != 0):
+                continue
+            if kind == "STR" and val in config_keys and tokens[i + 1] == ("OP", "=>"):
+                resolved, _ = _eval_php_expr(tokens, i + 2, env_meta)
+                if resolved is not None and str(resolved).strip():
+                    return str(resolved).strip()
+    return ""
+
+
 def _resolve_laravel_runtime_driver(
     source_dir: Path,
     env_meta: dict[str, str],
@@ -1525,17 +1699,7 @@ def _resolve_laravel_runtime_driver(
     cfg_path = source_dir / config_file
     if cfg_path.is_file():
         txt = _read_text(cfg_path)
-        for ck in config_keys:
-            # Handle literal, env('K', 'default'), and nested env('K1', env('K2', 'default'))
-            m = re.search(
-                rf"['\"]{re.escape(ck)}['\"]\s*=>\s*(?:env\s*\([^;]+?['\"]([^'\"]+)['\"]\s*\)+|['\"]([^'\"]+)['\"])",
-                txt,
-            )
-            if m:
-                chosen = (m.group(1) or m.group(2) or "").strip()
-                if chosen:
-                    static_val = chosen
-                    break
+        static_val = _extract_php_config_driver(txt, config_keys, env_meta)
 
     if runtime_val:
         prov = "effective_config_confirmed" if (not env_val or runtime_val == env_val) else "runtime_config_observed"
@@ -1783,7 +1947,15 @@ def audit_laravel_app(
         src, database, data_compatibility, deep_context, async_and_infra, webhooks, external_integrations, runtime_info=runtime_info
     )
 
-    inventory = {
+    feature_tests = _list_php_files(src, "tests/Feature")
+    unit_tests = _list_php_files(src, "tests/Unit")
+    tests_info: dict[str, Any] = {
+        "feature": feature_tests,
+        "unit": unit_tests,
+        "cases": test_cases,
+    }
+
+    inventory: dict[str, Any] = {
         "source_path": str(src),
         "app_name": src.name,
         "route_discovery_mode": route_source,
@@ -1831,11 +2003,7 @@ def audit_laravel_app(
         "runtime_reconciliation": runtime_reconciliation,
         "external_integrations": external_integrations,
         "state_compatibility": state_compatibility,
-        "tests": {
-            "feature": _list_php_files(src, "tests/Feature"),
-            "unit": _list_php_files(src, "tests/Unit"),
-            "cases": test_cases,
-        },
+        "tests": tests_info,
         "config_files": _list_php_files(src, "config"),
     }
 
@@ -1865,8 +2033,8 @@ def audit_laravel_app(
         "multi_tenancy_detected": tenancy_and_databases["multi_tenancy"]["detected"],
         "database_connections": len(tenancy_and_databases["database_connections"]["configured_connections"]),
         "state_boundaries": len(state_compatibility),
-        "feature_tests": len(inventory["tests"]["feature"]),
-        "unit_tests": len(inventory["tests"]["unit"]),
+        "feature_tests": len(feature_tests),
+        "unit_tests": len(unit_tests),
         "test_cases": len(test_cases),
         "composer_packages": len(packages["composer"]["require"]),
         "npm_packages": len(packages["npm"]["dependencies"]),

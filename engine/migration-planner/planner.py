@@ -68,10 +68,20 @@ def build_feature_plan_entry(
     contract_ids: list[str],
     target_files: list[str],
     priority: int,
+    *,
+    depends_on: list[str] | None = None,
+    required_database_objects: list[str] | None = None,
+    required_state_boundaries: list[str] | None = None,
+    required_framework_capabilities: list[str] | None = None,
 ) -> dict[str, Any]:
     return {
         "feature": feature,
         "priority": priority,
+        "depends_on": sorted(set(depends_on or [])),
+        "required_contracts": sorted(set(contract_ids)),
+        "required_database_objects": sorted(set(required_database_objects or [])),
+        "required_state_boundaries": sorted(set(required_state_boundaries or [])),
+        "required_framework_capabilities": sorted(set(required_framework_capabilities or [])),
         "source": {"files": sorted(set(source_files))},
         "target_layout_hints": target_files,
         "behaviour_contracts": contract_ids,
@@ -93,6 +103,8 @@ def build_feature_plan_entry(
             "design_review": "pending",
             "tests": "pending",
         },
+        "implementation_status": "planned",
+        "verification_status": "unverified",
     }
 
 
@@ -193,6 +205,10 @@ def generate_migration_plan(
             contract_ids=["database.migrations.history.v1"],
             target_files=mig_targets,
             priority=1,
+            depends_on=[],
+            required_database_objects=list(database.get("created_tables") or []),
+            required_state_boundaries=["state.database_records"],
+            required_framework_capabilities=["migrations"],
         )
         db_mig_entry["required_checks"] = [
             "migration_history_parity",
@@ -473,6 +489,9 @@ def generate_migration_plan(
             contract_ids=[str(c.get("contract_id")) for c in contracts if c.get("contract_id")],
             target_files=[".laravel-migrate/verification/state-compatibility.json"],
             priority=1,
+            depends_on=["database_migrations"] if "database_migrations" in entries_by_feature else [],
+            required_state_boundaries=[b["boundary_id"] for b in state_boundaries],
+            required_framework_capabilities=["state_boundaries"],
         )
         sc_entry["required_checks"] = sorted({*sc_entry["required_checks"], *sb_notes})
         sc_entry["state_boundaries"] = [b["boundary_id"] for b in state_boundaries]

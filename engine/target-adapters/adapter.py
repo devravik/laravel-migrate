@@ -124,11 +124,14 @@ def run_native_quality_gates(target_dir: Path, kind: str) -> dict[str, Any]:
                 }
             )
         gates.append(_run_gate(["go", "vet", "./..."], root))
-        gates.append(_run_gate(["go", "test", "./..."], root))
+        if (shutil.which("gcc") or shutil.which("cc")) and os.environ.get("CGO_ENABLED") != "0":
+            gates.append(_run_gate(["go", "test", "-race", "./..."], root))
+        else:
+            gates.append(_run_gate(["go", "test", "./..."], root))
     elif kind == "rust":
         gates.append(_run_gate(["cargo", "fmt", "--check"], root))
-        gates.append(_run_gate(["cargo", "clippy", "--all-targets"], root))
-        gates.append(_run_gate(["cargo", "test"], root))
+        gates.append(_run_gate(["cargo", "clippy", "--all-targets", "--all-features", "--", "-D", "warnings"], root))
+        gates.append(_run_gate(["cargo", "test", "--all-targets"], root))
     else:
         raise ValueError(f"Unsupported target kind: {kind}")
 
