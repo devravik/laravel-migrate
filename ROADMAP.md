@@ -672,11 +672,22 @@ This roadmap tracks pending improvements and hardening items after the initial M
 - **Status**: `[x]` Implemented & Gate-Enforced — `classify_state_boundaries()` resolves drivers from `.env` + `config/*.php` defaults and emits `detected`, `strategy_selected`, `approval_required`, `implementation_status`, `verification_status`, and `rollback_verified`; `planner.py` consumes `inventory["state_compatibility"]` into `plan.json` / `migration-plan.md` (`state_compatibility` feature + `state_approvals_required`); `state_manager.py verify-state` records `.laravel-migrate/verification/state-compatibility.json`; `parity_report.py` enforces `state_compatibility` as a **mandatory 9th gate** blocking `overall_status = "verified"` when any boundary is unverified, unapproved, failed, or lacks rollback verification.
 - **Priority**: P0
 
-### 52. M38–M41 — Remaining Production Verification Backlog
+### 52. M37.1 — P0: State Verification Anti-Self-Certification & Config Provenance Hardening
+- **Status**: `[x]` Implemented — Removed `"verified"`/`True` defaults in `state_manager.py` `record_state_verification()`; required structured `evidence_artifact` & `rollback_artifact` JSON files with live SHA-256 verification and `exit_code == 0`; rejected unknown boundary IDs and unapproved strategy deviations from `plan.json`; bound state records to `audit_sha256` & `source_fingerprint_sha256`; removed missing-audit fallback certification in `parity_report.py`; added nested `env()` resolution with 5 provenance tiers (`effective_config_confirmed`..`not_resolved`) in `audit_laravel.py`; expanded `FINGERPRINT_PATTERNS`; and replaced blind E2E boundary stamping with artifact-backed DB parity + cutover rehearsal verification.
+- **Priority**: P0
+
+### 53. M37.2 — P0: Protected Normalization Policies, MySQL Snapshot Honesty & Runtime Isolation
+- **Status**: `[x]` Implemented — Blocked `"tolerance"` normalization on protected columns by default (`id`, PKs, FKs, tenant, financial, security), switched tolerance math to `decimal.Decimal`, enforced bounded `re.fullmatch` + 1-to-1 bijective mapping on `"deterministic"`, recorded `suppressed_mismatches_count` and `suppressed_sample_diffs`, marked MySQL snapshots explicitly as `single_transaction_snapshot: False` with explicit JSON row parse errors, separated `compose_config_verified` & `compose_services_verified` from `compose_stack_start_verified`, and upgraded live Docker verification tests to decompress `docker save` layers via `tarfile` and probe in-flight `/slow` request completion across `SIGTERM`.
+- **Priority**: P0
+
+### 54. M38–M44 — Remaining Production Verification Backlog
 - **Status**: `[ ]` Pending
-- **Priority**: P0–P1
+- **Priority**: P0–P2
 - **Scope**:
   - **M38 (P0)**: Full PHP `artisan migrate` on PostgreSQL -> toolkit-generated Go/Rust migration files -> native target framework migration runner -> concurrent write, savepoint, transaction, and rollback E2E.
   - **M39 (P1)**: Real Sanctum token persistence & revocation middleware, DB-backed PHP session handoff, and Laravel-dispatched `serialize()` queue drain/bridge E2E.
-  - **M40 (P1)**: Full multi-container Compose stack (app + Postgres + Redis + worker + scheduler) runtime lifecycle with non-root container UID enforcement and active request shutdown.
+  - **M40 (P1)**: Full multi-container Compose stack (`compose_up=True`: app + Postgres + Redis + worker + scheduler) runtime lifecycle with non-root container UID enforcement.
   - **M41 (P1)**: Live PHP/target dual-traffic coexistence and rollback verification after target-format writes.
+  - **M42 (P2)**: Executable Composer-installed 6-archetype compatibility corpus parity runs across Go & Rust targets.
+  - **M43 (P1)**: Live MySQL 8+ repeatable-read DDL-freeze parity & multi-connection / read-write split verification.
+  - **M44 (P1)**: Interrupted migration crash recovery, resume from `.laravel-migrate/state.json`, and lock/concurrency safety.

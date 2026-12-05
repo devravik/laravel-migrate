@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -14,7 +15,7 @@ from typing import Any
 ENGINE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ENGINE_DIR / "checkpoint-manager"))
 
-from state_manager import check_source_drift, update_feature  # noqa: E402
+from state_manager import _validate_evidence_artifact, check_source_drift, update_feature  # noqa: E402
 
 
 def _load_optional(path: Path) -> dict[str, Any] | None:
@@ -367,40 +368,117 @@ def build_parity_report(
     merged_boundaries: list[dict[str, Any]] = []
     boundary_eval_statuses: list[str] = []
 
-    if detected_boundaries:
+    inv_file = mig / "audit" / "inventory.json"
+    cur_audit_sha = hashlib.sha256(inv_file.read_bytes()).hexdigest() if inv_file.is_file() else ""
+    fp_file = mig / "source-fingerprint.json"
+    cur_fp_sha = (
+        str((_load_optional(fp_file) or {}).get("aggregate_sha256") or "")
+        if fp_file.is_file()
+        else ""
+    )
+    active_target = state.get("active_target")
+    planned_strat_by_id: dict[str, str] = {}
+    if active_target:
+        plan_obj = _load_optional(mig / "plans" / str(active_target) / "plan.json") or {}
+        for pb in plan_obj.get("state_boundaries") or []:
+            if isinstance(pb, dict) and pb.get("boundary_id"):
+                planned_strat_by_id[str(pb["boundary_id"])] = str(
+                    pb.get("strategy_selected") or pb.get("strategy") or ""
+                )
+
+    def _artifact_ok(rec_sub: Any) -> tuple[bool, str | None]:
+        if not isinstance(rec_sub, dict):
+            return False, "missing structured evidence artifact reference"
+        art = str(rec_sub.get("artifact") or "").strip()
+        exp_sha = str(rec_sub.get("sha256") or "").strip()
+        if not art or not exp_sha:
+            return False, "evidence object missing artifact path or sha256"
+        try:
+            _, actual_sha = _validate_evidence_artifact(ws, Path(art))
+        except ValueError as err:
+            return False, str(err)
+        if actual_sha != exp_sha:
+            return False, f"evidence artifact digest mismatch ({art})"
+        if isinstance(rec_sub.get("exit_code"), int) and rec_sub["exit_code"] != 0:
+            return False, f"non-zero evidence exit_code={rec_sub['exit_code']}"
+        return True, None
+
+    # Never mark state compatibility verified when audit inventory is absent!
+    if detected_boundaries and inv_file.is_file():
         for b in detected_boundaries:
             bid = str(b.get("boundary_id") or "")
             rec = rec_boundaries.get(bid) if bid else None
             if not isinstance(rec, dict):
-                merged_boundaries.append({**b, "approved": False})
+                merged_boundaries.append({**b, "approved": False, "gate_status": "unverified", "blocker_reason": "no state verification recorded"})
                 boundary_eval_statuses.append("unverified")
                 continue
-            impl_st = str(rec.get("implementation_status") or b.get("implementation_status") or "pending")
-            ver_st = str(rec.get("verification_status") or b.get("verification_status") or "unverified")
+
+            impl_st = str(rec.get("implementation_status") or "pending")
+            ver_st = str(rec.get("verification_status") or "unverified")
             strat_sel = str(rec.get("strategy_selected") or b.get("strategy_selected") or b.get("strategy") or "preserve")
-            rb_ok = bool(rec.get("rollback_verified", False))
             app_ok = bool(rec.get("approved", False))
-            merged = {
-                **b,
-                "strategy_selected": strat_sel,
-                "implementation_status": impl_st,
-                "verification_status": ver_st,
-                "rollback_verified": rb_ok,
-                "approved": app_ok,
-                "evidence": rec.get("evidence") or "",
-            }
+            ev_obj = rec.get("evidence")
+            rb_obj = rec.get("rollback") if isinstance(rec.get("rollback"), dict) else {}
+            rb_ok = bool(rb_obj.get("verified", rec.get("rollback_verified", False)))
+
+            ev_ok, ev_err = _artifact_ok(ev_obj)
+            rb_art_ok, rb_err = _artifact_ok(rb_obj) if rb_ok else (False, "rollback artifact not verified")
+
+            rec_audit_sha = str(rec.get("audit_sha256") or "")
+            rec_fp_sha = str(rec.get("source_fingerprint_sha256") or "")
+            stale_audit = bool(cur_audit_sha and rec_audit_sha != cur_audit_sha)
+            stale_fp = bool(cur_fp_sha and rec_fp_sha and rec_fp_sha != cur_fp_sha)
+
+            planned_strat = planned_strat_by_id.get(bid)
+            strategy_conflict = bool(
+                planned_strat
+                and strat_sel != planned_strat
+                and not (rec.get("strategy_override_approved") and rec.get("approved_by"))
+            )
+
+            blocker: str | None = None
             if impl_st == "failed" or ver_st == "failed":
                 b_gate = "failed"
+                blocker = "state boundary verification failed"
+            elif strategy_conflict:
+                b_gate = "blocked"
+                blocker = f"recorded strategy '{strat_sel}' deviates from planned strategy '{planned_strat}' without re-approval"
             elif b.get("approval_required") and not app_ok:
                 b_gate = "blocked"
+                blocker = "developer approval missing for state boundary"
+            elif stale_audit or stale_fp:
+                b_gate = "unverified"
+                blocker = "stale state verification record (audit or source changed since verification)"
             elif impl_st != "implemented" or ver_st == "unverified":
                 b_gate = "unverified"
-            elif ver_st == "partially_verified" or (strat_sel in ("preserve", "bridge", "transform") and not rb_ok):
+                blocker = "boundary not implemented or verified"
+            elif not ev_ok:
+                b_gate = "failed" if ev_obj else "unverified"
+                blocker = ev_err or "missing verified evidence artifact"
+            elif strat_sel in ("preserve", "bridge", "transform") and (not rb_ok or not rb_art_ok):
                 b_gate = "partially_verified"
+                blocker = rb_err or "rollback verification artifact missing"
+            elif ver_st == "partially_verified":
+                b_gate = "partially_verified"
+                blocker = "partial verification recorded"
             else:
                 b_gate = "verified"
-            merged["gate_status"] = b_gate
-            merged_boundaries.append(merged)
+
+            merged_boundaries.append(
+                {
+                    **b,
+                    "strategy_selected": strat_sel,
+                    "planned_strategy": planned_strat,
+                    "implementation_status": impl_st,
+                    "verification_status": ver_st,
+                    "rollback_verified": bool(rb_ok and rb_art_ok),
+                    "approved": app_ok,
+                    "evidence": ev_obj,
+                    "rollback": rb_obj,
+                    "gate_status": b_gate,
+                    "blocker_reason": blocker,
+                }
+            )
             boundary_eval_statuses.append(b_gate)
 
         bs_set = set(boundary_eval_statuses)
@@ -408,21 +486,6 @@ def build_parity_report(
             state_comp_status = "failed"
         elif "blocked" in bs_set:
             state_comp_status = "blocked"
-        elif bs_set == {"verified"}:
-            state_comp_status = "verified"
-        elif "verified" in bs_set or "partially_verified" in bs_set:
-            state_comp_status = "partially_verified"
-        else:
-            state_comp_status = "unverified"
-    elif rec_boundaries:
-        for bid, rec in sorted(rec_boundaries.items()):
-            impl_st = str(rec.get("implementation_status") or "pending")
-            ver_st = str(rec.get("verification_status") or "unverified")
-            merged_boundaries.append({**rec, "boundary_id": bid})
-            boundary_eval_statuses.append("failed" if (impl_st == "failed" or ver_st == "failed") else ver_st)
-        bs_set = set(boundary_eval_statuses)
-        if "failed" in bs_set:
-            state_comp_status = "failed"
         elif bs_set == {"verified"}:
             state_comp_status = "verified"
         elif "verified" in bs_set or "partially_verified" in bs_set:

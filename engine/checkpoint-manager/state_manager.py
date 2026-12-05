@@ -38,10 +38,19 @@ FINGERPRINT_PATTERNS = (
     "bun.lockb",
     ".env.example",
     "artisan",
+    "*.php",
+    "phpunit.xml*",
+    "pest.php",
+    "vite.config.*",
+    "webpack.mix.js",
+    "Dockerfile*",
+    "docker-compose*.yml",
     "bootstrap/**/*.php",
     "routes/**/*.php",
     "database/migrations/**/*.php",
     "database/seeders/**/*.php",
+    "database/factories/**/*.php",
+    "database/schema/**/*",
     "app/**/*.php",
     "config/**/*.php",
     "lang/**/*",
@@ -443,29 +452,165 @@ def record_framework_evidence(
     return state
 
 
+def _validate_evidence_artifact(ws: Path, artifact_path: Path) -> tuple[str, str]:
+    """Validate that an evidence JSON artifact exists, is valid JSON, and records a passing run."""
+    cand = artifact_path if artifact_path.is_absolute() else (ws / artifact_path)
+    resolved = cand.resolve()
+    if not resolved.is_file():
+        raise ValueError(f"State evidence artifact does not exist: {artifact_path}")
+    raw_bytes = resolved.read_bytes()
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise ValueError(f"State evidence artifact is invalid JSON ({artifact_path}): {err}") from err
+    if not isinstance(payload, dict):
+        raise ValueError(f"State evidence artifact must be a JSON object: {artifact_path}")
+
+    passing_signals = (
+        payload.get("exit_code") == 0,
+        payload.get("overall_status") in ("verified", "passed"),
+        payload.get("status") in ("verified", "passed"),
+        payload.get("compatible") is True and payload.get("parity") is not False,
+        payload.get("parity") is True and payload.get("compatible") is not False,
+        payload.get("ready") is True,
+        payload.get("cutover_ready") is True,
+        payload.get("passed") is True,
+        payload.get("isolated") is True,
+    )
+    failing_signals = (
+        isinstance(payload.get("exit_code"), int) and payload.get("exit_code") != 0,
+        payload.get("overall_status") in ("failed", "blocked"),
+        payload.get("status") in ("failed", "blocked"),
+        payload.get("compatible") is False,
+        payload.get("parity") is False,
+        payload.get("passed") is False,
+        payload.get("cutover_ready") is False,
+    )
+    if any(failing_signals) or not any(passing_signals):
+        raise ValueError(f"State evidence artifact did not pass verification checks: {artifact_path}")
+
+    try:
+        stored_path = resolved.relative_to(ws).as_posix()
+    except ValueError:
+        stored_path = str(resolved)
+    return stored_path, sha256
+
+
 def record_state_verification(
     workspace: Path,
     boundary_id: str,
     strategy_selected: str,
-    implementation_status: str = "implemented",
-    verification_status: str = "verified",
-    rollback_verified: bool = True,
-    approved: bool = True,
-    evidence: str = "",
+    implementation_status: str = "pending",
+    verification_status: str = "unverified",
+    rollback_verified: bool = False,
+    approved: bool = False,
+    evidence_artifact: Path | None = None,
+    rollback_artifact: Path | None = None,
+    test_suite: str = "",
+    command: str = "",
+    exit_code: int | None = None,
+    approved_by: str = "",
+    strategy_override_approved: bool = False,
+    override_reason: str = "",
 ) -> dict[str, Any]:
-    """Record per-boundary M37 state compatibility implementation, approval, verification, and rollback proof."""
+    """Record M37.1 evidence-backed state boundary verification, binding artifact SHA-256, audit SHA-256, source fingerprint & planned strategy."""
     ws = workspace.resolve()
-    ver_path = ws / ".laravel-migrate" / "verification" / "state-compatibility.json"
+    mig = ws / ".laravel-migrate"
+    inv_path = mig / "audit" / "inventory.json"
+    if not inv_path.is_file():
+        raise ValueError("Cannot verify state boundary before audit/inventory.json exists.")
+    inv_bytes = inv_path.read_bytes()
+    audit_sha256 = hashlib.sha256(inv_bytes).hexdigest()
+    inv_data = json.loads(inv_bytes.decode("utf-8"))
+    audited_boundaries = {
+        str(b.get("boundary_id")): b
+        for b in (inv_data.get("state_compatibility") or [])
+        if isinstance(b, dict) and b.get("boundary_id")
+    }
+    if boundary_id not in audited_boundaries:
+        raise ValueError(f"Unknown boundary_id '{boundary_id}' not present in current audit/inventory.json")
+
+    state = load_state(ws)
+    active_target = state.get("active_target")
+    planned_strategy: str | None = None
+    if active_target:
+        plan_path = mig / "plans" / str(active_target) / "plan.json"
+        if plan_path.is_file():
+            plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+            for pb in plan_data.get("state_boundaries") or []:
+                if isinstance(pb, dict) and pb.get("boundary_id") == boundary_id:
+                    planned_strategy = str(pb.get("strategy_selected") or pb.get("strategy") or "")
+                    break
+
+    if planned_strategy and strategy_selected != planned_strategy:
+        if not (strategy_override_approved and approved_by.strip() and override_reason.strip()):
+            raise ValueError(
+                f"Strategy '{strategy_selected}' does not match planned strategy '{planned_strategy}' "
+                "without explicit strategy_override_approved=True, approved_by, and override_reason"
+            )
+
+    fp_path = mig / "source-fingerprint.json"
+    source_fp_sha = ""
+    if fp_path.is_file():
+        source_fp_sha = str(json.loads(fp_path.read_text(encoding="utf-8")).get("aggregate_sha256") or "")
+
+    evidence_obj: dict[str, Any] | None = None
+    if verification_status in ("verified", "partially_verified"):
+        if evidence_artifact is None:
+            raise ValueError(f"verification_status='{verification_status}' requires a real JSON evidence_artifact")
+        ev_rel, ev_sha = _validate_evidence_artifact(ws, Path(evidence_artifact))
+        evidence_obj = {
+            "artifact": ev_rel,
+            "sha256": ev_sha,
+            "test_suite": test_suite,
+            "command": command,
+            "exit_code": 0 if exit_code is None else int(exit_code),
+            "verified_at": utc_now(),
+        }
+        if evidence_obj["exit_code"] != 0:
+            raise ValueError(f"Cannot record passing state verification with non-zero exit_code={evidence_obj['exit_code']}")
+    elif evidence_artifact is not None:
+        ev_rel, ev_sha = _validate_evidence_artifact(ws, Path(evidence_artifact))
+        evidence_obj = {
+            "artifact": ev_rel,
+            "sha256": ev_sha,
+            "test_suite": test_suite,
+            "command": command,
+            "exit_code": 0 if exit_code is None else int(exit_code),
+            "verified_at": utc_now(),
+        }
+
+    rollback_obj: dict[str, Any] = {"verified": False, "artifact": None, "sha256": None}
+    if rollback_verified:
+        if rollback_artifact is None:
+            raise ValueError("rollback_verified=True requires a real JSON rollback_artifact")
+        rb_rel, rb_sha = _validate_evidence_artifact(ws, Path(rollback_artifact))
+        rollback_obj = {
+            "verified": True,
+            "artifact": rb_rel,
+            "sha256": rb_sha,
+            "verified_at": utc_now(),
+        }
+
+    ver_path = mig / "verification" / "state-compatibility.json"
     existing = json.loads(ver_path.read_text(encoding="utf-8")) if ver_path.is_file() else {"schema_version": 1, "boundaries": {}}
     boundaries = existing.setdefault("boundaries", {})
     boundaries[boundary_id] = {
         "boundary_id": boundary_id,
         "strategy_selected": strategy_selected,
+        "planned_strategy": planned_strategy,
+        "strategy_override_approved": bool(strategy_override_approved),
+        "override_reason": override_reason,
+        "approved_by": approved_by,
         "implementation_status": implementation_status,
         "verification_status": verification_status,
-        "rollback_verified": bool(rollback_verified),
+        "rollback_verified": bool(rollback_obj["verified"]),
         "approved": bool(approved),
-        "evidence": evidence,
+        "source_fingerprint_sha256": source_fp_sha,
+        "audit_sha256": audit_sha256,
+        "evidence": evidence_obj,
+        "rollback": rollback_obj,
         "updated_at": utc_now(),
     }
     existing["updated_at"] = utc_now()
@@ -543,15 +688,22 @@ def main(argv: list[str] | None = None) -> int:
     p_fwe.add_argument("--doc-ref", action="append", default=[])
     p_fwe.add_argument("--reviewed", action="store_true")
 
-    p_st = sub.add_parser("verify-state", help="Record M37 state compatibility boundary verification & rollback proof.")
+    p_st = sub.add_parser("verify-state", help="Record M37.1 evidence-backed state boundary verification & rollback proof.")
     p_st.add_argument("--workspace", default=".")
     p_st.add_argument("--boundary-id", required=True)
     p_st.add_argument("--strategy", required=True, choices=["preserve", "transform", "drain", "bridge", "invalidate_with_approval"])
-    p_st.add_argument("--implementation-status", default="implemented", choices=["pending", "implemented", "failed"])
-    p_st.add_argument("--verification-status", default="verified", choices=["unverified", "partially_verified", "verified", "failed"])
+    p_st.add_argument("--implementation-status", default="pending", choices=["pending", "implemented", "failed"])
+    p_st.add_argument("--verification-status", default="unverified", choices=["unverified", "partially_verified", "verified", "failed"])
     p_st.add_argument("--rollback-verified", action="store_true")
     p_st.add_argument("--approved", action="store_true")
-    p_st.add_argument("--evidence", default="")
+    p_st.add_argument("--evidence-artifact", help="Path to passing verification JSON artifact.")
+    p_st.add_argument("--rollback-artifact", help="Path to passing rollback verification JSON artifact.")
+    p_st.add_argument("--test-suite", default="")
+    p_st.add_argument("--command", default="")
+    p_st.add_argument("--exit-code", type=int)
+    p_st.add_argument("--approved-by", default="")
+    p_st.add_argument("--strategy-override-approved", action="store_true")
+    p_st.add_argument("--override-reason", default="")
 
     args = parser.parse_args(argv)
     ws = Path(args.workspace)
@@ -621,7 +773,14 @@ def main(argv: list[str] | None = None) -> int:
             verification_status=args.verification_status,
             rollback_verified=args.rollback_verified,
             approved=args.approved,
-            evidence=args.evidence,
+            evidence_artifact=Path(args.evidence_artifact) if args.evidence_artifact else None,
+            rollback_artifact=Path(args.rollback_artifact) if args.rollback_artifact else None,
+            test_suite=args.test_suite,
+            command=args.command,
+            exit_code=args.exit_code,
+            approved_by=args.approved_by,
+            strategy_override_approved=args.strategy_override_approved,
+            override_reason=args.override_reason,
         )
     else:
         return 1

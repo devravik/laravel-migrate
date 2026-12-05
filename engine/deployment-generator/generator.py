@@ -474,6 +474,14 @@ def _render_cutover_checklist(
     return "\n".join(lines) + "\n"
 
 
+def _read_json_dict(path: Path | None) -> dict[str, Any] | None:
+    """Read a JSON object from path, returning None when absent or non-dict."""
+    if not path or not path.is_file():
+        return None
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    return loaded if isinstance(loaded, dict) else None
+
+
 def generate_deployment_artifacts(
     target_dir: Path,
     kind: str,
@@ -488,8 +496,8 @@ def generate_deployment_artifacts(
 
     db_driver = "pgsql"
     env_keys: list[str] = []
-    if audit_database_json and audit_database_json.is_file():
-        db_info = json.loads(audit_database_json.read_text(encoding="utf-8"))
+    db_info = _read_json_dict(audit_database_json)
+    if db_info is not None:
         db_driver = str((db_info.get("env_metadata") or {}).get("DB_CONNECTION", "pgsql") or "pgsql")
         env_keys = list(db_info.get("env_keys_present") or [])
 
@@ -498,9 +506,8 @@ def generate_deployment_artifacts(
     storage_disks: list[str] = []
     has_broadcast = False
     has_webhooks = False
-    inv: dict[str, Any] | None = None
-    if audit_inventory_json and audit_inventory_json.is_file():
-        inv = json.loads(audit_inventory_json.read_text(encoding="utf-8"))
+    inv = _read_json_dict(audit_inventory_json)
+    if inv is not None:
         schedules = list(inv.get("schedules") or [])
         queues = sorted(
             {
@@ -694,15 +701,15 @@ def verify_deployment(
     missing_required_env_keys: list[str] = []
     expected_subcommands: dict[str, bool] = {}
     has_audit_routes = False
-    if audit_inventory_json and audit_inventory_json.is_file() and env_ex.is_file():
-        inv = json.loads(audit_inventory_json.read_text(encoding="utf-8"))
-        enc = ((inv.get("data_compatibility") or {}).get("encryption")) or {}
+    inv_check = _read_json_dict(audit_inventory_json)
+    if inv_check is not None and env_ex.is_file():
+        enc = ((inv_check.get("data_compatibility") or {}).get("encryption")) or {}
         if enc.get("encrypted_model_fields") or enc.get("crypt_call_files"):
             if "APP_KEY" not in present_env_keys:
                 missing_required_env_keys.append("APP_KEY")
-        expected_subcommands["queues_expected"] = bool(inv.get("job_details"))
-        expected_subcommands["schedules_expected"] = bool(inv.get("schedules"))
-        has_audit_routes = bool(inv.get("routes"))
+        expected_subcommands["queues_expected"] = bool(inv_check.get("job_details"))
+        expected_subcommands["schedules_expected"] = bool(inv_check.get("schedules"))
+        has_audit_routes = bool(inv_check.get("routes"))
 
     observability = _scan_observability(root, dep_dir)
     missing_entrypoints: list[str] = []
@@ -743,6 +750,8 @@ def verify_deployment(
             "image_build_verified": False,
             "binary_start_verified": False,
             "container_start_verified": False,
+            "compose_config_verified": False,
+            "compose_services_verified": False,
             "compose_stack_start_verified": False,
             "health_endpoint_verified": False,
             "business_endpoint_verified": False,
@@ -755,6 +764,8 @@ def verify_deployment(
             "image_build_verified": "not_run",
             "binary_start_verified": "not_run",
             "container_start_verified": "not_run",
+            "compose_config_verified": "not_run",
+            "compose_services_verified": "not_run",
             "compose_stack_start_verified": "not_run",
             "health_endpoint_verified": "not_run",
             "business_endpoint_verified": "not_run",
@@ -810,45 +821,49 @@ def verify_deployment_runtime(
     docker_build: bool = False,
     docker_run: bool = False,
     compose_verify: bool = False,
+    compose_up: bool = False,
     container_env: dict[str, str] | None = None,
     allow_remote_url: bool = False,
     probe_timeout: float = 30.0,
     audit_inventory_json: Path | None = None,
 ) -> dict[str, Any]:
-    """Verify runtime deployment separating host binary start from real container & compose probes."""
+    """Verify runtime deployment separating host binary, container start, compose config, and compose stack start."""
     base = verify_deployment(target_dir, audit_inventory_json=audit_inventory_json)
     root = target_dir.resolve()
     dep_dir = root / "deployment"
     exp_sub = base.get("expected_subcommands") or {}
 
-    inv_data: dict[str, Any] = {}
-    if audit_inventory_json and audit_inventory_json.is_file():
-        inv_data = json.loads(audit_inventory_json.read_text(encoding="utf-8"))
+    inv_data = _read_json_dict(audit_inventory_json) or {}
 
-    # Derive which checks are applicable for this target without conflating host binaries with containers
+    # Derive which checks are applicable for this target without conflating host binaries with containers or compose config with stack start
     has_dockerfile = (dep_dir / "Dockerfile").is_file()
     statuses: dict[str, str] = {
         "image_build_verified": "not_run" if has_dockerfile else "not_applicable",
         "binary_start_verified": "not_run" if binary_path is not None else "not_applicable",
         "container_start_verified": "not_run" if (docker_build or docker_run) else "not_applicable",
-        "compose_stack_start_verified": "not_run" if compose_verify else "not_applicable",
+        "compose_config_verified": "not_run" if (compose_verify or compose_up) else "not_applicable",
+        "compose_services_verified": "not_run" if (compose_verify or compose_up) else "not_applicable",
+        "compose_stack_start_verified": "not_run" if compose_up else "not_applicable",
         "health_endpoint_verified": "not_run",
         "business_endpoint_verified": "not_run" if (inv_data.get("routes") or business_url or business_route) else "not_applicable",
         "database_connectivity_verified": "not_run" if (inv_data.get("routes") or db_check_cmd) else "not_applicable",
         "worker_execution_verified": "not_run" if (exp_sub.get("queues_expected") or worker_cmd) else "not_applicable",
         "scheduler_execution_verified": "not_run" if (exp_sub.get("schedules_expected") or scheduler_cmd) else "not_applicable",
-        "graceful_shutdown_verified": "not_run" if (binary_path is not None or docker_run) else "not_applicable",
+        "graceful_shutdown_verified": "not_run" if (binary_path is not None or docker_run or compose_up) else "not_applicable",
     }
     probe_errors: list[str] = []
     probes_run = 0
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
-    if compose_verify:
+    if compose_verify or compose_up:
         probes_run += 1
         docker_bin = shutil.which("docker")
         compose_file = dep_dir / "docker-compose.yml"
         if not docker_bin or not compose_file.is_file():
-            statuses["compose_stack_start_verified"] = "failed"
+            statuses["compose_config_verified"] = "failed"
+            statuses["compose_services_verified"] = "failed"
+            if compose_up:
+                statuses["compose_stack_start_verified"] = "failed"
             probe_errors.append("docker CLI or deployment/docker-compose.yml missing for compose verification")
         else:
             compose_env = {
@@ -884,20 +899,46 @@ def verify_deployment_runtime(
                         check=False,
                     )
             if cfg.returncode != 0:
-                statuses["compose_stack_start_verified"] = "failed"
+                statuses["compose_config_verified"] = "failed"
+                statuses["compose_services_verified"] = "failed"
                 probe_errors.append(f"docker compose config failed: {cfg.stderr.strip() or cfg.stdout.strip()}")
             else:
+                statuses["compose_config_verified"] = "passed"
                 try:
                     parsed_cmp = json.loads(cfg.stdout)
                     services = set((parsed_cmp.get("services") or {}).keys())
                     if "app" in services:
+                        statuses["compose_services_verified"] = "passed"
+                    else:
+                        statuses["compose_services_verified"] = "failed"
+                        probe_errors.append(f"docker compose missing 'app' service (found: {sorted(services)})")
+                except json.JSONDecodeError as exc:
+                    statuses["compose_services_verified"] = "failed"
+                    probe_errors.append(f"docker compose config JSON parse error: {exc}")
+
+            if compose_up and statuses["compose_services_verified"] == "passed":
+                proj = f"lmprobe_{root.name.lower()}"
+                try:
+                    up_p = subprocess.run(
+                        [docker_bin, "compose", "-p", proj, "-f", str(compose_file), "up", "-d", "--wait"],
+                        env=compose_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=180,
+                        check=False,
+                    )
+                    if up_p.returncode == 0:
                         statuses["compose_stack_start_verified"] = "passed"
                     else:
                         statuses["compose_stack_start_verified"] = "failed"
-                        probe_errors.append(f"docker compose missing 'app' service (found: {sorted(services)})")
-                except json.JSONDecodeError as exc:
-                    statuses["compose_stack_start_verified"] = "failed"
-                    probe_errors.append(f"docker compose config JSON parse error: {exc}")
+                        probe_errors.append(f"docker compose up failed: {up_p.stderr.strip() or up_p.stdout.strip()}")
+                finally:
+                    subprocess.run(
+                        [docker_bin, "compose", "-p", proj, "-f", str(compose_file), "down", "-v"],
+                        env=compose_env,
+                        capture_output=True,
+                        check=False,
+                    )
 
     if docker_build or docker_run:
         probes_run += 1

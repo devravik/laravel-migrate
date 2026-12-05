@@ -7,13 +7,16 @@ Docker image build + Compose validation + persistence runtime test runs when TES
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import shutil
 import socket
 import sqlite3
 import subprocess
+import tarfile
 import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
@@ -265,6 +268,11 @@ func main() {
         w.WriteHeader(200)
         _, _ = w.Write([]byte("ok"))
     })
+    mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+        time.Sleep(350 * time.Millisecond)
+        w.WriteHeader(200)
+        _, _ = w.Write([]byte("drained"))
+    })
     mux.HandleFunc("/orders", func(w http.ResponseWriter, r *http.Request) {
         if r.Method == http.MethodPost {
             body, _ := io.ReadAll(r.Body)
@@ -352,13 +360,15 @@ func main() {
                 "image_build_verified",
                 "binary_start_verified",
                 "container_start_verified",
-                "compose_stack_start_verified",
+                "compose_config_verified",
+                "compose_services_verified",
                 "health_endpoint_verified",
                 "business_endpoint_verified",
                 "database_connectivity_verified",
                 "graceful_shutdown_verified",
             ):
                 self.assertEqual(ver["runtime_check_statuses"][chk_key], "passed", f"{chk_key}: {ver}")
+            self.assertEqual(ver["runtime_check_statuses"]["compose_stack_start_verified"], "not_applicable", ver)
 
             # Verify exported image layers contain zero .env trap secrets + HTTP write persistence across docker restart
             img_tag = "laravel-migrate-stack-probe:test"
@@ -375,6 +385,34 @@ func main() {
                 tar_bytes = img_tar.read_bytes()
                 self.assertNotIn(b"super-secret-do-not-leak", tar_bytes)
                 self.assertNotIn(b"topsecret", tar_bytes)
+                # Decompress and inspect every image layer tarball + JSON config/Env metadata
+                layer_count = 0
+                with tarfile.open(img_tar, mode="r:*") as outer_tf:
+                    for member in outer_tf.getmembers():
+                        if not member.isfile():
+                            continue
+                        extracted = outer_tf.extractfile(member)
+                        if extracted is None:
+                            continue
+                        member_bytes = extracted.read()
+                        if member.name.endswith(".json") or member.name == "manifest.json":
+                            self.assertNotIn(b"super-secret-do-not-leak", member_bytes, f"Secret in image metadata {member.name}")
+                            self.assertNotIn(b"topsecret", member_bytes, f"Secret in image metadata {member.name}")
+                        try:
+                            with tarfile.open(fileobj=io.BytesIO(member_bytes), mode="r:*") as layer_tf:
+                                layer_count += 1
+                                for lm in layer_tf.getmembers():
+                                    self.assertNotEqual(Path(lm.name).name, ".env", f".env leaked in image layer {member.name}: {lm.name}")
+                                    if lm.isfile() and lm.size < 2_000_000:
+                                        lf = layer_tf.extractfile(lm)
+                                        if lf is not None:
+                                            lbytes = lf.read()
+                                            self.assertNotIn(b"super-secret-do-not-leak", lbytes, f"Secret in layer {member.name}:{lm.name}")
+                                            self.assertNotIn(b"topsecret", lbytes, f"Secret in layer {member.name}:{lm.name}")
+                        except tarfile.TarError:
+                            # Skip non-tar blobs (e.g. manifest/config JSON already checked above)
+                            pass
+                self.assertGreater(layer_count, 0, "Expected at least one inspectable filesystem layer in exported image")
 
                 data_dir.chmod(0o777)
                 host_port = _free_port()
@@ -404,6 +442,26 @@ func main() {
                 with opener.open(f"http://127.0.0.1:{host_port}/orders", timeout=5.0) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(body["count"], 1)
+
+                # Verify active in-flight HTTP request drains cleanly across SIGTERM (`docker stop`)
+                slow_result: dict[str, object] = {}
+
+                def _call_slow() -> None:
+                    try:
+                        with opener.open(f"http://127.0.0.1:{host_port}/slow", timeout=5.0) as s_resp:
+                            slow_result["status"] = s_resp.status
+                            slow_result["body"] = s_resp.read().decode("utf-8")
+                    except Exception as exc:
+                        slow_result["error"] = repr(exc)
+
+                t = threading.Thread(target=_call_slow, daemon=True)
+                t.start()
+                time.sleep(0.1)
+                stop_proc = subprocess.run(["docker", "stop", "-t", "5", c_name], check=True, capture_output=True, text=True)
+                self.assertEqual(stop_proc.returncode, 0, stop_proc.stderr)
+                t.join(timeout=5.0)
+                self.assertEqual(slow_result.get("status"), 200, f"In-flight request dropped on SIGTERM: {slow_result}")
+                self.assertEqual(slow_result.get("body"), "drained", slow_result)
             finally:
                 subprocess.run(["docker", "rm", "-f", c_name], capture_output=True, check=False)
                 subprocess.run(["docker", "rmi", "-f", img_tag], capture_output=True, check=False)
