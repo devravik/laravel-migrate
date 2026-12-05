@@ -33,6 +33,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - `framework-intelligence/discover.py` extracts exact versions, skills, and commands cleanly.
 
 ### 2. PostgreSQL & MySQL Schema + Row-Delta Parity Support
+- **Status**: `[x]` Completed — added `parse_sql_ddl_schema` (PostgreSQL `pg_dump` & MySQL `mysqldump`), `snapshot_postgres`, `snapshot_mysql`, `parse-ddl` CLI, and `--output` support on `compare-schemas` / `compare-deltas`.
 - **Priority**: High
 - **Target Files**:
   - `engine/database-comparator/compare_database.py`

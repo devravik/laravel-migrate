@@ -182,6 +182,62 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             self.assertFalse(schema_cmp["compatible"])
             self.assertIn("orders", schema_cmp["table_diffs"])
 
+    def test_postgres_and_mysql_ddl_parsing_and_output_flag(self) -> None:
+        pg_ddl = """
+        CREATE TABLE public.users (
+            id bigint NOT NULL,
+            email character varying(255) NOT NULL
+        );
+        ALTER TABLE ONLY public.users
+            ADD CONSTRAINT users_pkey PRIMARY KEY (id);
+
+        CREATE TABLE public.orders (
+            id bigint NOT NULL,
+            user_id bigint NOT NULL,
+            total numeric(10,2) NOT NULL
+        );
+        ALTER TABLE ONLY public.orders
+            ADD CONSTRAINT orders_pkey PRIMARY KEY (id);
+        ALTER TABLE ONLY public.orders
+            ADD CONSTRAINT orders_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id);
+        """
+        mysql_ddl = """
+        CREATE TABLE `users` (
+          `id` bigint NOT NULL,
+          `email` varchar(255) NOT NULL,
+          PRIMARY KEY (`id`)
+        );
+        CREATE TABLE `orders` (
+          `id` bigint NOT NULL,
+          `user_id` bigint NOT NULL,
+          `total` numeric(10,2) NOT NULL,
+          PRIMARY KEY (`id`),
+          CONSTRAINT `orders_user_id_fkey` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
+        );
+        """
+        pg_schema = db_mod.parse_sql_ddl_schema(pg_ddl, dialect="pgsql")
+        my_schema = db_mod.parse_sql_ddl_schema(mysql_ddl, dialect="mysql")
+        self.assertEqual(pg_schema["orders"]["primary_key"], ["id"])
+        self.assertEqual(pg_schema["orders"]["foreign_keys"][0]["table"], "users")
+        self.assertTrue(db_mod.compare_schemas(pg_schema, my_schema)["compatible"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            pg_file = ws / "pg.sql"
+            pg_json = ws / "pg.json"
+            out_file = ws / "schema-parity.json"
+            pg_file.write_text(pg_ddl, encoding="utf-8")
+
+            rc_parse = db_mod.main(
+                ["parse-ddl", "--sql", str(pg_file), "--dialect", "pgsql", "--output", str(pg_json)]
+            )
+            self.assertEqual(rc_parse, 0)
+            rc_cmp = db_mod.main(
+                ["compare-schemas", "--source", str(pg_json), "--target", str(pg_json), "--output", str(out_file)]
+            )
+            self.assertEqual(rc_cmp, 0)
+            self.assertTrue(json.loads(out_file.read_text(encoding="utf-8"))["compatible"])
+
 
 if __name__ == "__main__":
     unittest.main()

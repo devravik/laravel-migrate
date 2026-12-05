@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -221,6 +224,263 @@ def compare_deltas(
     }
 
 
+def _strip_ident(raw: str) -> str:
+    part = raw.strip().strip("`\"")
+    if "." in part:
+        part = part.split(".")[-1].strip("`\"")
+    return part
+
+
+def _split_top_level_commas(body: str) -> list[str]:
+    items: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    in_sq = False
+    for ch in body:
+        if ch == "'":
+            in_sq = not in_sq
+        elif not in_sq:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif ch == "," and depth == 0:
+                items.append("".join(cur).strip())
+                cur = []
+                continue
+        cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _normalize_sql_type(raw_type: str) -> str:
+    t = re.sub(r"\s+", " ", raw_type.strip()).upper()
+    aliases = {
+        "CHARACTER VARYING": "VARCHAR",
+        "INT": "INTEGER",
+        "INT4": "INTEGER",
+        "INT8": "BIGINT",
+        "BOOL": "BOOLEAN",
+        "TINYINT(1)": "BOOLEAN",
+    }
+    for k, v in aliases.items():
+        if t == k:
+            return v
+        if t.startswith(k + "("):
+            return v + t[len(k):]
+    return t
+
+
+def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any]:
+    """Parse PostgreSQL or MySQL DDL dumps into normalized schema dictionaries."""
+    schema: dict[str, Any] = {}
+    create_re = re.compile(
+        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)\s*\(",
+        re.IGNORECASE,
+    )
+
+    pos = 0
+    while True:
+        m = create_re.search(sql_text, pos)
+        if not m:
+            break
+        tbl_name = _strip_ident(m.group(1))
+        start = m.end()
+        depth = 1
+        i = start
+        in_sq = False
+        while i < len(sql_text) and depth > 0:
+            ch = sql_text[i]
+            if ch == "'":
+                in_sq = not in_sq
+            elif not in_sq:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            i += 1
+        body = sql_text[start : i - 1]
+        pos = i
+
+        columns: dict[str, Any] = {}
+        pks: list[str] = []
+        fks: list[dict[str, Any]] = []
+
+        for entry in _split_top_level_commas(body):
+            upper = entry.upper()
+            if upper.startswith(("PRIMARY KEY", "CONSTRAINT ", "UNIQUE ", "KEY ", "INDEX ", "FULLTEXT ", "FOREIGN KEY")):
+                pk_m = re.search(r"PRIMARY\s+KEY\s*\(([^)]+)\)", entry, re.IGNORECASE)
+                if pk_m:
+                    pks.extend(_strip_ident(c) for c in pk_m.group(1).split(","))
+                fk_m = re.search(
+                    r"FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+([^\s(]+)\s*\(([^)]+)\)",
+                    entry,
+                    re.IGNORECASE,
+                )
+                if fk_m:
+                    from_col = _strip_ident(fk_m.group(1))
+                    ref_tbl = _strip_ident(fk_m.group(2))
+                    to_col = _strip_ident(fk_m.group(3))
+                    fks.append(
+                        {
+                            "from": from_col,
+                            "table": ref_tbl,
+                            "to": to_col,
+                            "on_update": "NO ACTION",
+                            "on_delete": "NO ACTION",
+                        }
+                    )
+                continue
+
+            col_m = re.match(r'^([`"]?[A-Za-z0-9_]+[`"]?)\s+(.+)$', entry, re.DOTALL)
+            if not col_m:
+                continue
+            col_name = _strip_ident(col_m.group(1))
+            rest = col_m.group(2).strip()
+            type_m = re.match(
+                r"^([A-Za-z0-9_ ]+?(?:\([^)]+\))?)(?=\s+(?:NOT\s+NULL|NULL|DEFAULT|PRIMARY\s+KEY|UNIQUE|AUTO_INCREMENT|GENERATED|REFERENCES|CHECK|COMMENT)|$)",
+                rest,
+                re.IGNORECASE,
+            )
+            col_type = _normalize_sql_type(type_m.group(1) if type_m else rest.split()[0])
+            notnull = bool(re.search(r"\bNOT\s+NULL\b", rest, re.IGNORECASE)) or bool(
+                re.search(r"\bPRIMARY\s+KEY\b", rest, re.IGNORECASE)
+            )
+            def_m = re.search(r"\bDEFAULT\s+([^\s,]+(?:\([^)]*\))?)", rest, re.IGNORECASE)
+            columns[col_name] = {
+                "type": col_type,
+                "notnull": notnull,
+                "default": def_m.group(1) if def_m else None,
+                "pk": 1 if re.search(r"\bPRIMARY\s+KEY\b", rest, re.IGNORECASE) else 0,
+            }
+            if columns[col_name]["pk"] and col_name not in pks:
+                pks.append(col_name)
+
+        for idx, pk_col in enumerate(pks, start=1):
+            if pk_col in columns:
+                columns[pk_col]["pk"] = idx
+
+        schema[tbl_name] = {
+            "columns": columns,
+            "primary_key": pks,
+            "foreign_keys": sorted(fks, key=lambda x: (x["from"], x["table"], x["to"])),
+            "indexes": [],
+            "dialect": dialect,
+        }
+
+    # Parse pg_dump style ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY / FOREIGN KEY
+    alter_pk_re = re.compile(
+        r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)\s+ADD\s+CONSTRAINT\s+[^\s]+\s+PRIMARY\s+KEY\s*\(([^)]+)\)",
+        re.IGNORECASE,
+    )
+    for m in alter_pk_re.finditer(sql_text):
+        tbl = _strip_ident(m.group(1))
+        if tbl in schema:
+            pks = [_strip_ident(c) for c in m.group(2).split(",")]
+            schema[tbl]["primary_key"] = pks
+            for idx, pk_col in enumerate(pks, start=1):
+                if pk_col in schema[tbl]["columns"]:
+                    schema[tbl]["columns"][pk_col]["pk"] = idx
+                    schema[tbl]["columns"][pk_col]["notnull"] = True
+
+    alter_fk_re = re.compile(
+        r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)\s+ADD\s+CONSTRAINT\s+[^\s]+\s+FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+([^\s(]+)\s*\(([^)]+)\)",
+        re.IGNORECASE,
+    )
+    for m in alter_fk_re.finditer(sql_text):
+        tbl = _strip_ident(m.group(1))
+        if tbl in schema:
+            schema[tbl]["foreign_keys"].append(
+                {
+                    "from": _strip_ident(m.group(2)),
+                    "table": _strip_ident(m.group(3)),
+                    "to": _strip_ident(m.group(4)),
+                    "on_update": "NO ACTION",
+                    "on_delete": "NO ACTION",
+                }
+            )
+            schema[tbl]["foreign_keys"].sort(key=lambda x: (x["from"], x["table"], x["to"]))
+
+    return schema
+
+
+def snapshot_postgres(dsn: str, output_path: Path | None = None) -> dict[str, Any]:
+    """Capture schema and row JSON snapshot from an isolated PostgreSQL DB via pg_dump & psql."""
+    for tool in ("pg_dump", "psql"):
+        if shutil.which(tool) is None:
+            raise RuntimeError(f"Required PostgreSQL CLI '{tool}' not installed")
+
+    ddl = subprocess.run(
+        ["pg_dump", "--schema-only", "--no-owner", "--no-privileges", dsn],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    schema = parse_sql_ddl_schema(ddl, dialect="pgsql")
+    data: dict[str, list[dict[str, Any]]] = {}
+    for tbl, meta in sorted(schema.items()):
+        pks = meta.get("primary_key") or []
+        order_by = f" ORDER BY {', '.join(pks)}" if pks else ""
+        sql = f"SELECT COALESCE(json_agg(t), '[]'::json) FROM (SELECT * FROM {tbl}{order_by}) t;"
+        out = subprocess.run(
+            ["psql", dsn, "-t", "-A", "-c", sql],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        data[tbl] = json.loads(out or "[]")
+
+    snap = {"schema_version": 1, "driver": "pgsql", "schema": schema, "data": data}
+    if output_path:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
+    return snap
+
+
+def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None) -> dict[str, Any]:
+    """Capture schema and row snapshot from an isolated MySQL/MariaDB database via mysqldump & mysql."""
+    for tool in ("mysqldump", "mysql"):
+        if shutil.which(tool) is None:
+            raise RuntimeError(f"Required MySQL CLI '{tool}' not installed")
+
+    ddl = subprocess.run(
+        ["mysqldump", "--no-data", "--skip-comments", dsn_or_db],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    schema = parse_sql_ddl_schema(ddl, dialect="mysql")
+    data: dict[str, list[dict[str, Any]]] = {}
+    for tbl, meta in sorted(schema.items()):
+        cols = list((meta.get("columns") or {}).keys())
+        pks = meta.get("primary_key") or []
+        order_by = f" ORDER BY {', '.join(pks)}" if pks else ""
+        out = subprocess.run(
+            ["mysql", "--batch", "--raw", dsn_or_db, "-e", f"SELECT * FROM `{tbl}`{order_by}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        lines = out.splitlines()
+        if len(lines) <= 1:
+            data[tbl] = []
+        else:
+            headers = lines[0].split("\t") if lines else cols
+            rows = []
+            for line in lines[1:]:
+                vals = [None if v == "NULL" else v for v in line.split("\t")]
+                rows.append(dict(zip(headers, vals)))
+            data[tbl] = rows
+
+    snap = {"schema_version": 1, "driver": "mysql", "schema": schema, "data": data}
+    if output_path:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
+    return snap
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Database snapshot and continuity comparator.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -229,15 +489,30 @@ def main(argv: list[str] | None = None) -> int:
     p_snap.add_argument("--db", required=True)
     p_snap.add_argument("--output", required=True)
 
+    p_pg = sub.add_parser("snapshot-pgsql", help="Snapshot an isolated PostgreSQL DB.")
+    p_pg.add_argument("--dsn", required=True)
+    p_pg.add_argument("--output", required=True)
+
+    p_my = sub.add_parser("snapshot-mysql", help="Snapshot an isolated MySQL/MariaDB DB.")
+    p_my.add_argument("--db", required=True)
+    p_my.add_argument("--output", required=True)
+
+    p_ddl = sub.add_parser("parse-ddl", help="Parse a PostgreSQL or MySQL DDL dump into normalized schema JSON.")
+    p_ddl.add_argument("--sql", required=True)
+    p_ddl.add_argument("--dialect", required=True, choices=["pgsql", "mysql"])
+    p_ddl.add_argument("--output")
+
     p_schema = sub.add_parser("compare-schemas", help="Compare source vs target schema snapshots.")
     p_schema.add_argument("--source", required=True)
     p_schema.add_argument("--target", required=True)
+    p_schema.add_argument("--output")
 
     p_delta = sub.add_parser("compare-deltas", help="Compare source vs target before/after transitions.")
     p_delta.add_argument("--source-before", required=True)
     p_delta.add_argument("--source-after", required=True)
     p_delta.add_argument("--target-before", required=True)
     p_delta.add_argument("--target-after", required=True)
+    p_delta.add_argument("--output")
 
     args = parser.parse_args(argv)
     if args.command == "snapshot-sqlite":
@@ -245,11 +520,37 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"tables": sorted(snap["schema"].keys())}, indent=2))
         return 0
 
+    if args.command == "snapshot-pgsql":
+        snap = snapshot_postgres(args.dsn, Path(args.output))
+        print(json.dumps({"tables": sorted(snap["schema"].keys())}, indent=2))
+        return 0
+
+    if args.command == "snapshot-mysql":
+        snap = snapshot_mysql(args.db, Path(args.output))
+        print(json.dumps({"tables": sorted(snap["schema"].keys())}, indent=2))
+        return 0
+
+    if args.command == "parse-ddl":
+        schema = parse_sql_ddl_schema(Path(args.sql).read_text(encoding="utf-8"), dialect=args.dialect)
+        payload = {"schema_version": 1, "driver": args.dialect, "schema": schema}
+        encoded = json.dumps(payload, indent=2) + "\n"
+        if args.output:
+            out_p = Path(args.output)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(encoded, encoding="utf-8")
+        print(encoded.strip())
+        return 0
+
     if args.command == "compare-schemas":
         s = json.loads(Path(args.source).read_text(encoding="utf-8"))
         t = json.loads(Path(args.target).read_text(encoding="utf-8"))
         res = compare_schemas(s.get("schema", s), t.get("schema", t))
-        print(json.dumps(res, indent=2))
+        encoded = json.dumps(res, indent=2) + "\n"
+        if args.output:
+            out_p = Path(args.output)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(encoded, encoding="utf-8")
+        print(encoded.strip())
         return 0 if res["compatible"] else 1
 
     sb = json.loads(Path(args.source_before).read_text(encoding="utf-8"))
@@ -259,7 +560,12 @@ def main(argv: list[str] | None = None) -> int:
     s_delta = compute_delta(sb, sa)
     t_delta = compute_delta(tb, ta)
     res = compare_deltas(s_delta, t_delta)
-    print(json.dumps(res, indent=2))
+    encoded = json.dumps(res, indent=2) + "\n"
+    if args.output:
+        out_p = Path(args.output)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(encoded, encoding="utf-8")
+    print(encoded.strip())
     return 0 if res["parity"] else 1
 
 
