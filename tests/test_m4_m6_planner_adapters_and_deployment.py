@@ -109,7 +109,7 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertEqual(plan["features"][1]["feature"], "auth")
             self.assertTrue((mig / "plans" / "go" / "migration-plan.md").is_file())
             mystery = [p for p in plan["package_compatibility"] if p["package"] == "vendor/mystery-package"][0]
-            self.assertEqual(mystery["classification"], "needs_review_or_unsupported")
+            self.assertEqual(mystery["classification"], "unsupported_or_needs_decision")
 
             # M4/M5 target inspection & PHP independence check
             existing = adapter_mod.inspect_existing_target(go_app, "go")
@@ -279,8 +279,8 @@ class TestM4ToM6Pipeline(unittest.TestCase):
                 self.assertIn(expected, feature_names)
 
             pkgs = {p["package"]: p["classification"] for p in plan["package_compatibility"]}
-            self.assertEqual(pkgs["spatie/laravel-webhook-server"], "custom_port_required")
-            self.assertEqual(pkgs["laravel/scout"], "custom_port_required")
+            self.assertEqual(pkgs["spatie/laravel-webhook-server"], "custom_implementation_recommended")
+            self.assertEqual(pkgs["laravel/scout"], "native_alternative_available")
 
             # Verify schedule/queue/storage/broadcast-aware deployment generation
             rust_app = ws / "enterprise-rust"

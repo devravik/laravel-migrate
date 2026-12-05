@@ -14,6 +14,11 @@ Implement planned features incrementally into the target Laravel Go or Laravel R
 ## Prerequisites & Guardrails
 
 - Confirm `.laravel-migrate/state.json`, `.laravel-migrate/plans/<target>/migration-plan.md`, and `.laravel-migrate/framework-intelligence/<target>/version.json` exist.
+- Verify developer approval & scope gate before touching target code:
+  ```bash
+  python3 <plugin-root>/engine/checkpoint-manager/state_manager.py check-plan-gate --workspace . --target <go|rust>
+  ```
+- **Out-of-plan change protocol**: If implementation reveals any new package, feature, schema change, or architectural deviation not in `plan.json`, STOP, record it as pending (`state_manager.py propose-scope-change --workspace . --kind <...> --item <...> --reason <...>`), inform the user, and confirm (`--confirm`) before editing target files.
 - If `<plugin-root>/engine` is not adjacent to this skill (e.g. `npx skills add`), resolve `LARAVEL_MIGRATE_ROOT` via `$LARAVEL_MIGRATE_ROOT` or `~/.local/share/laravel-migrate`.
 - Check for source drift before starting: `python3 <plugin-root>/engine/checkpoint-manager/state_manager.py check-drift --workspace .`
 - **Never modify PHP source files.**

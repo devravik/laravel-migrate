@@ -10,62 +10,33 @@ import sys
 from pathlib import Path
 from typing import Any
 
-
-KNOWN_PACKAGE_CAPABILITIES: dict[str, dict[str, str]] = {
-    "php": {"classification": "runtime_replaced", "note": "Replaced by compiled Go or Rust binary."},
-    "laravel/framework": {"classification": "native_builtin", "note": "Covered by Laravel Go / Laravel Rust core."},
-    "laravel/sanctum": {"classification": "native_review", "note": "Verify token/session auth APIs in target auth-and-authorization skill."},
-    "laravel/breeze": {"classification": "native_review", "note": "Port auth routes/Inertia pages using target auth & frontend skills."},
-    "laravel/fortify": {"classification": "native_review", "note": "Port auth actions, 2FA, and password resets via target auth-and-authorization skill."},
-    "laravel/jetstream": {"classification": "custom_port_required", "note": "Teams, API tokens, and profile flows require native feature porting."},
-    "laravel/horizon": {"classification": "custom_port_required", "note": "Dashboard UI has no automatic 1:1 port; use target queue worker metrics."},
-    "laravel/tinker": {"classification": "not_required", "note": "Interactive PHP REPL not required in compiled target."},
-    "laravel/scout": {"classification": "custom_port_required", "note": "Search indexing/driver integration requires native Go/Rust search client."},
-    "laravel/socialite": {"classification": "custom_port_required", "note": "OAuth provider flows require native OAuth2 client integration."},
-    "laravel/reverb": {"classification": "native_review", "note": "Verify broadcasting/WebSocket support in routes/channels and target docs."},
-    "laravel/pennant": {"classification": "custom_port_required", "note": "Feature flag storage & evaluation require native port preserving DB schema."},
-    "inertiajs/inertia-laravel": {"classification": "native_builtin", "note": "Supported via target inertia-frontend skill."},
-    "spatie/laravel-permission": {"classification": "custom_port_required", "note": "Port roles/permissions tables via database continuity & target policies."},
-    "spatie/laravel-activitylog": {"classification": "custom_port_required", "note": "Port activity log writes/listeners preserving activity_log schema."},
-    "spatie/laravel-webhook-server": {"classification": "custom_port_required", "note": "Port outbound signed webhook jobs using target queue & HTTP client."},
-    "spatie/laravel-webhook-client": {"classification": "custom_port_required", "note": "Port inbound webhook signature verification & async job processing."},
-    "laravel/cashier": {"classification": "needs_review_or_unsupported", "note": "Stripe/Paddle billing webhooks & SDK require explicit native port."},
-}
+ENGINE_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ENGINE_DIR / "source-analysis"))
+from package_advisor import assess_packages  # noqa: E402
 
 
-def analyze_package_compatibility(packages_json: dict[str, Any]) -> list[dict[str, str]]:
-    """Classify PHP Composer packages transparently without guessing unsupported equivalents."""
-    require = (packages_json.get("composer") or {}).get("require") or {}
-    assessments: list[dict[str, str]] = []
-    for pkg, meta in sorted(require.items()):
-        if pkg.startswith("ext-"):
-            assessments.append(
-                {
-                    "package": pkg,
-                    "constraint": str(meta.get("constraint", "")),
-                    "classification": "runtime_extension",
-                    "note": "PHP extension; verify native stdlib/crate equivalent if feature uses it.",
-                }
-            )
+def analyze_package_compatibility(
+    packages_json: dict[str, Any],
+    precomputed: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Classify PHP Composer packages via shared package_advisor without guessing."""
+    report = precomputed if precomputed is not None else assess_packages(packages_json)
+    assessments: list[dict[str, Any]] = []
+    for item in report.get("packages", []):
+        if item.get("section") == "require_dev" and not item.get("requires_developer_decision"):
             continue
-        known = KNOWN_PACKAGE_CAPABILITIES.get(pkg)
-        if known:
-            assessments.append(
-                {
-                    "package": pkg,
-                    "constraint": str(meta.get("constraint", "")),
-                    **known,
-                }
-            )
-        else:
-            assessments.append(
-                {
-                    "package": pkg,
-                    "constraint": str(meta.get("constraint", "")),
-                    "classification": "needs_review_or_unsupported",
-                    "note": "No verified automatic replacement in registry; review manually before planning.",
-                }
-            )
+        assessments.append(
+            {
+                "package": item["package"],
+                "constraint": item.get("constraint", ""),
+                "classification": item["classification"],
+                "requires_developer_decision": bool(item.get("requires_developer_decision", False)),
+                "note": item.get("summary", ""),
+                "go_alternatives": item.get("go_alternatives", []),
+                "rust_alternatives": item.get("rust_alternatives", []),
+                "fallback_strategies": item.get("fallback_strategies", []),
+            }
+        )
     return assessments
 
 
@@ -356,7 +327,14 @@ def generate_migration_plan(
             entries.append(entry)
             entries_by_feature[sub_name] = entry
 
-    pkg_assessments = analyze_package_compatibility(packages)
+    precomputed_pkg_path = audit_dir / "package-recommendations.json"
+    precomputed_pkg = (
+        json.loads(precomputed_pkg_path.read_text(encoding="utf-8"))
+        if precomputed_pkg_path.is_file()
+        else None
+    )
+    pkg_assessments = analyze_package_compatibility(packages, precomputed=precomputed_pkg)
+    decisions_required = [p["package"] for p in pkg_assessments if p.get("requires_developer_decision")]
     plan = {
         "schema_version": 1,
         "source_path": inventory.get("source_path"),
@@ -364,6 +342,8 @@ def generate_migration_plan(
         "target_path": str(target_path.resolve()) if target_path else None,
         "framework": f"laravel-{target_kind}",
         "framework_version": fw_version,
+        "approval_required": True,
+        "decisions_required_packages": decisions_required,
         "database_continuity": {
             "driver": (database.get("env_metadata") or {}).get("DB_CONNECTION", "unknown"),
             "tables_to_preserve": database.get("created_tables", []),
@@ -414,9 +394,36 @@ def generate_migration_plan(
             ]
         )
 
-    md_lines.extend(["## Package Compatibility Assessment", "", "| Package | Classification | Notes |", "| :--- | :--- | :--- |"])
+    md_lines.extend(
+        [
+            "## Package Compatibility & Alternatives (Developer Sign-Off Required)",
+            "",
+            "| Package | Classification | Target Alternative (Version) | Decision Required | Fallback Strategy |",
+            "| :--- | :--- | :--- | :---: | :--- |",
+        ]
+    )
+    alt_key = "go_alternatives" if target_kind == "go" else "rust_alternatives"
     for p in pkg_assessments:
-        md_lines.append(f"| `{p['package']}` | `{p['classification']}` | {p['note']} |")
+        alts = ", ".join(
+            f"`{a['package']}`" + (f" ({a['latest_version']})" if a.get("latest_version") else "")
+            for a in p.get(alt_key, [])
+        ) or "Custom native implementation"
+        strat = (p.get("fallback_strategies") or [""])[0]
+        dec_req = "YES" if p.get("requires_developer_decision") else "no"
+        md_lines.append(
+            f"| `{p['package']}` | `{p['classification']}` | {alts} | {dec_req} | {strat} |"
+        )
+
+    md_lines.extend(
+        [
+            "",
+            "## Pre-Implementation Approval Gate",
+            "",
+            "1. Developer reviews every feature, migration timeline, and package strategy above.",
+            "2. Confirm package choices and run `state_manager.py approve-plan` before writing target code.",
+            "3. Any new package, feature, schema change, or architectural deviation discovered during implementation must be surfaced and confirmed via `state_manager.py propose-scope-change` before proceeding.",
+        ]
+    )
 
     (output_dir / "migration-plan.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     return plan

@@ -145,6 +145,17 @@ def init_workspace(
                 "M6_deployment_readiness": "pending",
             },
         ),
+        "plan_approval": existing.get(
+            "plan_approval",
+            {
+                "status": "pending",
+                "target": None,
+                "plan_sha256": None,
+                "package_decisions": {},
+                "approved_at": None,
+            },
+        ),
+        "scope_changes": existing.get("scope_changes", []),
         "features": existing.get("features", {}),
     }
 
@@ -256,6 +267,143 @@ def check_source_drift(workspace: Path) -> dict[str, Any]:
     }
 
 
+def _plan_sha256(plan_path: Path) -> str:
+    return hashlib.sha256(plan_path.read_bytes()).hexdigest()
+
+
+def approve_plan(
+    workspace: Path,
+    target: str,
+    package_decisions: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Record explicit developer approval of plan.json and all package decisions."""
+    if target not in ("go", "rust"):
+        raise ValueError(f"Unsupported target: {target}")
+
+    ws = workspace.resolve()
+    state = load_state(ws)
+    plan_path = ws / ".laravel-migrate" / "plans" / target / "plan.json"
+    if not plan_path.is_file():
+        raise FileNotFoundError(f"Migration plan not found: {plan_path}")
+
+    plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+    existing_decisions = dict((state.get("plan_approval") or {}).get("package_decisions") or {})
+    merged_decisions = {**existing_decisions, **(package_decisions or {})}
+
+    required_pkgs = list(plan_data.get("decisions_required_packages") or [])
+    missing = [p for p in required_pkgs if not str(merged_decisions.get(p, "")).strip()]
+    if missing:
+        raise ValueError(
+            f"Developer decisions required before plan approval for packages: {missing}"
+        )
+
+    state["active_target"] = target
+    state["plan_approval"] = {
+        "status": "approved",
+        "target": target,
+        "plan_sha256": _plan_sha256(plan_path),
+        "package_decisions": merged_decisions,
+        "approved_at": utc_now(),
+    }
+    state["updated_at"] = utc_now()
+    atomic_write_json(ws / ".laravel-migrate" / "state.json", state)
+    return state
+
+
+def propose_scope_change(
+    workspace: Path,
+    kind: str,
+    item: str,
+    reason: str,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """Record an out-of-plan discovery (pending user confirmation or confirmed)."""
+    allowed_kinds = {"new_feature", "new_package", "architecture_change", "schema_change"}
+    if kind not in allowed_kinds:
+        raise ValueError(f"Invalid scope change kind '{kind}'. Expected one of: {sorted(allowed_kinds)}")
+
+    ws = workspace.resolve()
+    state = load_state(ws)
+    changes: list[dict[str, Any]] = list(state.get("scope_changes") or [])
+
+    updated = False
+    for entry in changes:
+        if entry.get("kind") == kind and entry.get("item") == item:
+            entry["reason"] = reason
+            entry["status"] = "confirmed" if confirm else "pending_confirmation"
+            entry["updated_at"] = utc_now()
+            updated = True
+            break
+
+    if not updated:
+        changes.append(
+            {
+                "kind": kind,
+                "item": item,
+                "reason": reason,
+                "status": "confirmed" if confirm else "pending_confirmation",
+                "created_at": utc_now(),
+                "updated_at": utc_now(),
+            }
+        )
+
+    state["scope_changes"] = changes
+    if confirm:
+        approval = state.get("plan_approval") or {}
+        tgt = approval.get("target") or state.get("active_target")
+        if tgt:
+            plan_path = ws / ".laravel-migrate" / "plans" / str(tgt) / "plan.json"
+            if plan_path.is_file() and approval.get("status") == "approved":
+                approval["plan_sha256"] = _plan_sha256(plan_path)
+                state["plan_approval"] = approval
+    state["updated_at"] = utc_now()
+    atomic_write_json(ws / ".laravel-migrate" / "state.json", state)
+    return state
+
+
+def check_plan_gate(workspace: Path, target: str | None = None) -> dict[str, Any]:
+    """Verify plan is approved, unmodified since approval, and has no unconfirmed scope changes."""
+    ws = workspace.resolve()
+    state = load_state(ws)
+    approval = state.get("plan_approval") or {}
+    tgt = target or state.get("active_target") or approval.get("target")
+
+    pending_changes = [
+        c for c in (state.get("scope_changes") or []) if c.get("status") == "pending_confirmation"
+    ]
+    if pending_changes:
+        return {
+            "allowed": False,
+            "reason": f"Unconfirmed out-of-plan scope change(s): {[c['item'] for c in pending_changes]}. Inform user and confirm before proceeding.",
+            "pending_scope_changes": pending_changes,
+        }
+
+    if approval.get("status") != "approved":
+        return {
+            "allowed": False,
+            "reason": "Migration plan is not approved yet. Present plan and package decisions to developer and run approve-plan first.",
+            "pending_scope_changes": [],
+        }
+
+    if tgt and approval.get("target") and approval.get("target") != tgt:
+        return {
+            "allowed": False,
+            "reason": f"Approved plan target is '{approval.get('target')}', not '{tgt}'.",
+            "pending_scope_changes": [],
+        }
+
+    if tgt:
+        plan_path = ws / ".laravel-migrate" / "plans" / str(tgt) / "plan.json"
+        if plan_path.is_file() and approval.get("plan_sha256") != _plan_sha256(plan_path):
+            return {
+                "allowed": False,
+                "reason": "plan.json changed after approval. Re-present changes to developer and re-run approve-plan.",
+                "pending_scope_changes": [],
+            }
+
+    return {"allowed": True, "reason": "", "pending_scope_changes": []}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Manage .laravel-migrate persistent state.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -292,6 +440,31 @@ def main(argv: list[str] | None = None) -> int:
     p_drift = sub.add_parser("check-drift", help="Check if PHP source changed since audit.")
     p_drift.add_argument("--workspace", default=".")
 
+    p_app = sub.add_parser("approve-plan", help="Record developer approval of plan & package decisions.")
+    p_app.add_argument("--workspace", default=".")
+    p_app.add_argument("--target", required=True, choices=["go", "rust"])
+    p_app.add_argument(
+        "--decision",
+        action="append",
+        default=[],
+        help="Package decision in 'vendor/pkg=strategy' format (repeatable).",
+    )
+
+    p_scope = sub.add_parser("propose-scope-change", help="Log or confirm an out-of-plan scope change.")
+    p_scope.add_argument("--workspace", default=".")
+    p_scope.add_argument(
+        "--kind",
+        required=True,
+        choices=["new_feature", "new_package", "architecture_change", "schema_change"],
+    )
+    p_scope.add_argument("--item", required=True)
+    p_scope.add_argument("--reason", required=True)
+    p_scope.add_argument("--confirm", action="store_true")
+
+    p_gate = sub.add_parser("check-plan-gate", help="Verify plan approval & no pending scope changes.")
+    p_gate.add_argument("--workspace", default=".")
+    p_gate.add_argument("--target", choices=["go", "rust"])
+
     args = parser.parse_args(argv)
     ws = Path(args.workspace)
 
@@ -325,6 +498,22 @@ def main(argv: list[str] | None = None) -> int:
         res = update_milestone(ws, milestone=args.milestone, status=args.status)
     elif args.command == "check-drift":
         res = check_source_drift(ws)
+    elif args.command == "approve-plan":
+        decisions: dict[str, str] = {}
+        for item in args.decision:
+            if "=" not in item:
+                raise ValueError(f"Expected 'package=decision', got '{item}'")
+            k, v = item.split("=", 1)
+            decisions[k.strip()] = v.strip()
+        res = approve_plan(ws, target=args.target, package_decisions=decisions)
+    elif args.command == "propose-scope-change":
+        res = propose_scope_change(
+            ws, kind=args.kind, item=args.item, reason=args.reason, confirm=args.confirm
+        )
+    elif args.command == "check-plan-gate":
+        res = check_plan_gate(ws, target=args.target)
+        print(json.dumps(res, indent=2))
+        return 0 if res["allowed"] else 1
     else:
         return 1
 

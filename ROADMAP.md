@@ -204,3 +204,19 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Verify migration history order/completeness via `compare-database.py compare-migrations`.
 - **Acceptance Criteria**:
   - Chronological multi-migration timelines (create -> alter -> drop -> rename) produce accurate `effective_schema`, priority-1 plans, and `compare-migrations` passes/fails as expected.
+
+### 14. Third-Party Package Advisor, Live Version Check & Informed Approval / Scope-Change Gates
+- **Status**: `[x]` Completed — added `engine/source-analysis/package_advisor.py` (Go/Rust alternatives, `proxy.golang.org` & `crates.io` latest version lookup, and custom-implementation/sidecar recommendations), integrated into `audit_laravel.py` & `planner.py`, and enforced `approve-plan`, `propose-scope-change`, and `check-plan-gate` in `state_manager.py` and `hooks/scripts/safety-guard.py`.
+- **Priority**: High
+- **Target Files**:
+  - `engine/source-analysis/package_advisor.py`
+  - `engine/source-analysis/audit_laravel.py`
+  - `engine/migration-planner/planner.py`
+  - `engine/checkpoint-manager/state_manager.py`
+  - `hooks/scripts/safety-guard.py`
+  - `rules/AGENTS.md`, `AGENTS.md`, `agents/`, `skills/{audit,plan,migrate}/SKILL.md`
+- **Scope**:
+  - Audit third-party PHP packages, suggest Go/Rust alternatives with live available versions, and provide fallback recommendations when no 1:1 package exists.
+  - Require developer plan & package approval (`approve-plan`) before target code implementation, and block/confirm any out-of-plan discovery (`propose-scope-change`) via `safety-guard.py`.
+- **Acceptance Criteria**:
+  - Missing package decisions block `approve-plan`; unapproved plans or pending scope changes block target edits in `safety-guard.py`.

@@ -93,11 +93,64 @@ class TestFrameworkIntelligenceStateAndHooks(unittest.TestCase):
             self.assertFalse(allowed_php)
             self.assertIn("read-only", reason)
 
-            # Writes inside Go target must be allowed
+            # Writes inside Go target must be blocked until plan is explicitly approved
+            allowed_go_before, go_reason = guard_mod.evaluate_tool_call(
+                "write_file", {"Path": str(go_dst / "handlers" / "order.go")}, ws
+            )
+            self.assertFalse(allowed_go_before)
+            self.assertIn("not approved", go_reason)
+
+            # Create plan requiring a package decision and verify approve_plan enforces it
+            plan_dir = ws / ".laravel-migrate" / "plans" / "go"
+            plan_dir.mkdir(parents=True, exist_ok=True)
+            (plan_dir / "plan.json").write_text(
+                json.dumps(
+                    {
+                        "target": "go",
+                        "decisions_required_packages": ["vendor/custom-pkg"],
+                        "features": [{"feature": "orders"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                state_mod.approve_plan(ws, "go")
+
+            state_mod.approve_plan(
+                ws,
+                "go",
+                package_decisions={"vendor/custom-pkg": "custom_implementation"},
+            )
             allowed_go, _ = guard_mod.evaluate_tool_call(
                 "write_file", {"Path": str(go_dst / "handlers" / "order.go")}, ws
             )
             self.assertTrue(allowed_go)
+
+            # Out-of-plan scope change must block Go target writes until confirmed
+            state_mod.propose_scope_change(
+                ws,
+                kind="new_package",
+                item="github.com/stripe/stripe-go",
+                reason="Added webhook verification package outside plan",
+                confirm=False,
+            )
+            allowed_pending, pending_reason = guard_mod.evaluate_tool_call(
+                "write_file", {"Path": str(go_dst / "handlers" / "order.go")}, ws
+            )
+            self.assertFalse(allowed_pending)
+            self.assertIn("unconfirmed out-of-plan scope change", pending_reason)
+
+            state_mod.propose_scope_change(
+                ws,
+                kind="new_package",
+                item="github.com/stripe/stripe-go",
+                reason="Confirmed by developer",
+                confirm=True,
+            )
+            allowed_after_confirm, _ = guard_mod.evaluate_tool_call(
+                "write_file", {"Path": str(go_dst / "handlers" / "order.go")}, ws
+            )
+            self.assertTrue(allowed_after_confirm)
 
             # Destructive DB commands must be blocked
             allowed_db, db_reason = guard_mod.evaluate_tool_call(

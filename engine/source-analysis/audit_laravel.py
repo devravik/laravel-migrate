@@ -12,6 +12,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from package_advisor import assess_packages  # noqa: E402
+
 
 SECRET_ENV_PATTERNS = re.compile(
     r"(KEY|SECRET|PASSWORD|PASS|TOKEN|CREDENTIAL|PRIVATE|CERT|AUTH|DSN)",
@@ -768,6 +771,7 @@ def audit_laravel_app(
     source_dir: Path,
     output_dir: Path | None = None,
     run_artisan: bool = False,
+    check_versions: bool = False,
 ) -> dict[str, Any]:
     """Perform complete read-only audit of a Laravel PHP project."""
     src = source_dir.resolve()
@@ -775,6 +779,9 @@ def audit_laravel_app(
         raise FileNotFoundError(f"composer.json not found in {src}")
 
     packages = inspect_packages(src)
+    package_recommendations = assess_packages(
+        packages, source_dir=src, check_versions=check_versions
+    )
     routes, route_source = inspect_routes(src, run_artisan=run_artisan)
     database = inspect_database(src)
     request_rules, policy_abilities, model_details = inspect_requests_and_policies(src)
@@ -881,9 +888,30 @@ def audit_laravel_app(
     else:
         report_lines.append("- None detected via static `Schema::create` scan.")
 
-    report_lines.extend(["", "## Key Composer Dependencies", ""])
-    for pkg_name, meta in packages["composer"]["require"].items():
-        report_lines.append(f"- `{pkg_name}`: `{meta['constraint']}` (locked: `{meta['locked'] or 'n/a'}`)")
+    report_lines.extend(
+        [
+            "",
+            "## Third-Party Package Alternatives & Recommendations",
+            "",
+            "| Package | Classification | Go Alternative | Rust Alternative | Decision Needed |",
+            "| :--- | :--- | :--- | :--- | :---: |",
+        ]
+    )
+    for item in package_recommendations["packages"]:
+        if item["section"] == "require_dev" and not item["requires_developer_decision"]:
+            continue
+        go_str = ", ".join(
+            f"`{a['package']}`" + (f" ({a['latest_version']})" if a.get("latest_version") else "")
+            for a in item["go_alternatives"]
+        ) or "Custom / Native"
+        rust_str = ", ".join(
+            f"`{a['package']}`" + (f" ({a['latest_version']})" if a.get("latest_version") else "")
+            for a in item["rust_alternatives"]
+        ) or "Custom / Native"
+        dec_flag = "YES" if item["requires_developer_decision"] else "no"
+        report_lines.append(
+            f"| `{item['package']}` | `{item['classification']}` | {go_str} | {rust_str} | {dec_flag} |"
+        )
 
     report_text = "\n".join(report_lines) + "\n"
 
@@ -892,6 +920,9 @@ def audit_laravel_app(
         out.mkdir(parents=True, exist_ok=True)
         (out / "inventory.json").write_text(json.dumps(inventory, indent=2) + "\n", encoding="utf-8")
         (out / "packages.json").write_text(json.dumps(packages, indent=2) + "\n", encoding="utf-8")
+        (out / "package-recommendations.json").write_text(
+            json.dumps(package_recommendations, indent=2) + "\n", encoding="utf-8"
+        )
         (out / "database.json").write_text(json.dumps(database, indent=2) + "\n", encoding="utf-8")
         (out / "audit-report.md").write_text(report_text, encoding="utf-8")
 
@@ -899,6 +930,7 @@ def audit_laravel_app(
         "summary": summary,
         "inventory": inventory,
         "packages": packages,
+        "package_recommendations": package_recommendations,
         "database": database,
     }
 
@@ -912,12 +944,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Attempt read-only `php artisan route:list --json` when PHP & vendor/ are available.",
     )
+    parser.add_argument(
+        "--check-versions",
+        action="store_true",
+        help="Query proxy.golang.org and crates.io for latest stable alternative package versions.",
+    )
     args = parser.parse_args(argv)
 
     result = audit_laravel_app(
         Path(args.source),
         Path(args.output) if args.output else None,
         run_artisan=args.run_artisan,
+        check_versions=args.check_versions,
     )
     print(json.dumps(result["summary"], indent=2))
     return 0

@@ -26,6 +26,7 @@ Laravel Migrate is a local, agentic migration toolkit for porting existing **Lar
 - **Never claim a feature is migrated without evidence** (compiled, formatted, linted, tested natively, and verified against behavioural/DB contracts).
 - **Never silently skip a failed verification**; report `verified`, `partially_verified`, `unverified`, `blocked`, or `failed` honestly.
 - **Never overwrite existing target work** without inspecting and diffing it first.
+- **Never implement target code before developer plan & package sign-off** (`state_manager.py approve-plan`), and **never introduce out-of-plan features, packages, or schema changes** without informing the user and confirming (`state_manager.py propose-scope-change --confirm`).
 - **Never deploy without explicit developer approval.**
 
 ## Workflows (Skills)

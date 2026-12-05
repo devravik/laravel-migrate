@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -17,16 +18,16 @@ DESTRUCTIVE_DB_RE = re.compile(
 )
 
 
-def find_migration_state(start_dir: Path) -> dict[str, Any] | None:
+def find_migration_state(start_dir: Path) -> tuple[Path, dict[str, Any]] | tuple[None, None]:
     cur = start_dir.resolve()
     for candidate in (cur, *cur.parents):
         state_file = candidate / ".laravel-migrate" / "state.json"
         if state_file.is_file():
             try:
-                return json.loads(state_file.read_text(encoding="utf-8"))
+                return candidate, json.loads(state_file.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
-                return None
-    return None
+                return None, None
+    return None, None
 
 
 def _is_within(path: Path, parent: Path) -> bool:
@@ -43,12 +44,17 @@ def evaluate_tool_call(
     cwd: Path,
 ) -> tuple[bool, str]:
     """Return (allowed, reason). Only enforces migration guards when state.json exists."""
-    state = find_migration_state(cwd)
-    if not state:
+    ws_root, state = find_migration_state(cwd)
+    if not state or ws_root is None:
         return True, ""
 
     source_str = (state.get("source") or {}).get("path")
     source_path = Path(source_str) if source_str else None
+
+    target_paths: list[Path] = []
+    for t_meta in (state.get("targets") or {}).values():
+        if isinstance(t_meta, dict) and t_meta.get("path"):
+            target_paths.append(Path(t_meta["path"]))
 
     lower_tool = tool_name.lower()
     if lower_tool in ("write_file", "edit_file", "write", "edit"):
@@ -58,15 +64,42 @@ def evaluate_tool_call(
             or tool_args.get("path")
             or ""
         )
-        if raw_target and source_path:
+        if raw_target:
             target = Path(raw_target)
             if not target.is_absolute():
                 target = cwd / target
-            if _is_within(target, source_path):
+            if source_path and _is_within(target, source_path):
                 return (
                     False,
                     f"Blocked by laravel-migrate safety guard: source PHP directory '{source_path}' is read-only during migration.",
                 )
+            if any(_is_within(target, t_dir) for t_dir in target_paths):
+                pending_changes = [
+                    c
+                    for c in (state.get("scope_changes") or [])
+                    if c.get("status") == "pending_confirmation"
+                ]
+                if pending_changes:
+                    return (
+                        False,
+                        f"Blocked by laravel-migrate safety guard: unconfirmed out-of-plan scope change(s) {[c['item'] for c in pending_changes]}. Inform user and confirm before editing target code.",
+                    )
+                approval = state.get("plan_approval") or {}
+                if approval.get("status") != "approved":
+                    return (
+                        False,
+                        "Blocked by laravel-migrate safety guard: migration plan and package decisions are not approved yet. Present plan to user and run approve-plan before writing target code.",
+                    )
+                tgt_kind = approval.get("target") or state.get("active_target")
+                if tgt_kind:
+                    plan_file = ws_root / ".laravel-migrate" / "plans" / str(tgt_kind) / "plan.json"
+                    if plan_file.is_file():
+                        cur_hash = hashlib.sha256(plan_file.read_bytes()).hexdigest()
+                        if approval.get("plan_sha256") != cur_hash:
+                            return (
+                                False,
+                                "Blocked by laravel-migrate safety guard: plan.json changed after approval. Re-confirm plan with user and re-run approve-plan.",
+                            )
 
     if lower_tool in ("run_command", "bash"):
         cmd = (

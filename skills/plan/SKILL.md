@@ -43,5 +43,10 @@ Create an evidence-backed, framework-native migration plan for `--target=go` or 
    ```
    Review `.laravel-migrate/plans/<go|rust>/plan.json` and `migration-plan.md`, refining Stage B target-native designs with `laravel-go-specialist` / `laravel-rust-specialist` and `database-analyst`.
 
-4. **Confirm database continuity, migration history & package decisions**
-   Ensure existing tables, columns, keys, and precision are preserved AND the priority-1 `database_migrations` plan replicates every chronological PHP migration (`migration_history` in `.laravel-migrate/audit/database.json`) using the target's `database-and-models` skill (`references/database-equivalence.md`). Obtain explicit decisions for any `needs_review_or_unsupported` Composer packages.
+4. **Confirm database continuity, migration history, package decisions & developer approval**
+   - Ensure existing tables, columns, keys, and precision are preserved AND the priority-1 `database_migrations` plan replicates every chronological PHP migration (`migration_history` in `.laravel-migrate/audit/database.json`) using the target's `database-and-models` skill (`references/database-equivalence.md`).
+   - Present every planned feature, Go/Rust alternative package (with latest checked version), and fallback recommendation (custom native build vs. sidecar vs. defer) to the developer.
+   - **Mandatory Sign-Off Gate**: Once the developer confirms the plan and package choices, lock approval before implementation:
+     ```bash
+     python3 <plugin-root>/engine/checkpoint-manager/state_manager.py approve-plan --workspace . --target <go|rust> --decision "<vendor/pkg>=<chosen_strategy>"
+     ```
