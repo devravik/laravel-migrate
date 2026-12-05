@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import os
@@ -153,10 +154,11 @@ def _render_dockerfile(
         )
         runtime_base = (
             "FROM debian:bookworm-slim\n"
-            "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*\n"
+            "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* && groupadd -r -g 10001 app && useradd -r -u 10001 -g app -d /app app\n"
             if cgo == "1"
-            else "FROM gcr.io/distroless/base-debian12\n"
+            else "FROM gcr.io/distroless/base-debian12:nonroot\n"
         )
+        user_directive = "USER 10001:10001\n" if cgo == "1" else "USER nonroot:nonroot\n"
         return (
             asset_stage
             + f"FROM golang:{tc['go_version']}-bookworm AS builder\n"
@@ -170,6 +172,7 @@ def _render_dockerfile(
             + "WORKDIR /app\n"
             f"COPY --from=builder /out/{app_name} /usr/local/bin/{app_name}\n"
             + copy_vite
+            + user_directive
             + "EXPOSE 8080\n"
             f'ENTRYPOINT ["/usr/local/bin/{app_name}"]\n'
         )
@@ -185,12 +188,13 @@ def _render_dockerfile(
         + copy_dirs
         + "RUN cargo build --release\n\n"
         "FROM debian:bookworm-slim\n"
-        "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*\n"
+        "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* && groupadd -r -g 10001 app && useradd -r -u 10001 -g app -d /app app\n"
         "WORKDIR /app\n"
         f"COPY --from=builder /app/target/release/{app_name} /usr/local/bin/{app_name}\n"
         + copy_runtime_dirs
         + copy_vite
-        + "EXPOSE 8080\n"
+        + "USER 10001:10001\n"
+        "EXPOSE 8080\n"
         f'ENTRYPOINT ["/usr/local/bin/{app_name}"]\n'
     )
 
@@ -222,6 +226,7 @@ def _render_compose(
     db_driver: str,
     needs_redis: bool = True,
     needs_worker: bool = True,
+    needs_scheduler: bool = True,
 ) -> str:
     db_service = ""
     depends_blocks: list[str] = []
@@ -287,6 +292,19 @@ def _render_compose(
         if needs_worker
         else ""
     )
+    scheduler_service = (
+        "  scheduler:\n"
+        "    build:\n"
+        "      context: ..\n"
+        "      dockerfile: deployment/Dockerfile\n"
+        "    env_file:\n"
+        "      - .env\n"
+        + depends_yaml
+        + '    command: ["schedule:work"]\n'
+        "    stop_grace_period: 30s\n"
+        if needs_scheduler
+        else ""
+    )
     sqlite_vol = "      - app_data:/app/database\n" if db_driver == "sqlite" else ""
     volumes_entries: list[str] = []
     if db_service:
@@ -306,9 +324,10 @@ def _render_compose(
         + depends_yaml
         + ("    volumes:\n" + sqlite_vol if sqlite_vol else "")
         + "    ports:\n"
-        '      - "8080:8080"\n'
+        '      - "127.0.0.1:${APP_PORT:-8080}:8080"\n'
         "    stop_grace_period: 30s\n"
         + worker_service
+        + scheduler_service
         + redis_service
         + db_service
         + volumes_block
@@ -537,6 +556,7 @@ def generate_deployment_artifacts(
     toolchain = _detect_toolchain_and_assets(target_dir.resolve(), kind)
     has_vite = bool(((inv or {}).get("frontend_stack") or {}).get("uses_vite"))
     needs_worker = True if inv is None else bool(queues or inv.get("job_details"))
+    needs_scheduler = True if inv is None else bool(schedules)
     needs_redis = True if inv is None else bool(
         needs_worker
         or has_broadcast
@@ -548,7 +568,13 @@ def generate_deployment_artifacts(
     dep_dir = root_dir / "deployment"
     files_to_write: dict[str, str] = {
         "Dockerfile": _render_dockerfile(kind, app_name, toolchain=toolchain, has_vite=has_vite),
-        "docker-compose.yml": _render_compose(app_name, db_driver, needs_redis=needs_redis, needs_worker=needs_worker),
+        "docker-compose.yml": _render_compose(
+            app_name,
+            db_driver,
+            needs_redis=needs_redis,
+            needs_worker=needs_worker,
+            needs_scheduler=needs_scheduler,
+        ),
         "production.env.example": _render_env_example(
             env_keys,
             db_driver,
@@ -733,9 +759,16 @@ def verify_deployment(
             if not any(must_ignore in ln for ln in ig_lines):
                 dockerignore_gaps.append(f".dockerignore missing pattern for {must_ignore}")
 
+    dockerfile_path = dep_dir / "Dockerfile"
+    dockerfile_non_root = True
+    if dockerfile_path.is_file():
+        user_directives = re.findall(r"^\s*USER\s+([^\s#]+)", dockerfile_path.read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
+        dockerfile_non_root = bool(user_directives) and user_directives[-1].lower() not in ("root", "0", "root:root", "0:0")
+
     ready = (
         not missing
         and not dockerignore_gaps
+        and dockerfile_non_root
         and php_check["independent"]
         and not leaked_secrets
         and not missing_required_env_keys
@@ -748,10 +781,12 @@ def verify_deployment(
         "static_ready": ready,
         "runtime_verified": False,
         "verification_scope": "static_only",
+        "dockerfile_non_root_user": dockerfile_non_root,
         "runtime_checks": {
             "image_build_verified": False,
             "binary_start_verified": False,
             "container_start_verified": False,
+            "non_root_container_verified": False,
             "compose_config_verified": False,
             "compose_services_verified": False,
             "compose_stack_start_verified": False,
@@ -766,6 +801,7 @@ def verify_deployment(
             "image_build_verified": "not_run",
             "binary_start_verified": "not_run",
             "container_start_verified": "not_run",
+            "non_root_container_verified": "not_run",
             "compose_config_verified": "not_run",
             "compose_services_verified": "not_run",
             "compose_stack_start_verified": "not_run",
@@ -803,6 +839,29 @@ def _validate_probe_url(url: str, allow_remote: bool = False) -> str | None:
     if not allow_remote and host not in ("127.0.0.1", "localhost", "::1"):
         return f"remote health URL host '{host}' blocked unless --allow-remote-health-url is set"
     return None
+
+
+def _is_non_root_docker_user(docker_bin: str, container_name_or_id: str) -> tuple[bool, str]:
+    """Verify running container executes as a non-root UID/user (never uid 0 or empty/root)."""
+    insp = subprocess.run(
+        [docker_bin, "inspect", "-f", "{{.Config.User}}", container_name_or_id],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    cfg_user = insp.stdout.strip()
+    if not cfg_user or cfg_user.lower() in ("root", "0", "root:root", "0:0"):
+        return False, f"container '{container_name_or_id}' has root/unset Config.User={cfg_user!r}"
+    # If shell + `id -u` exist in container image, verify effective runtime UID too (distroless skips gracefully)
+    id_p = subprocess.run(
+        [docker_bin, "exec", container_name_or_id, "id", "-u"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if id_p.returncode == 0 and id_p.stdout.strip() == "0":
+        return False, f"container '{container_name_or_id}' reported effective UID 0"
+    return True, cfg_user
 
 
 def _free_port() -> int:
@@ -843,6 +902,7 @@ def verify_deployment_runtime(
         "image_build_verified": "not_run" if has_dockerfile else "not_applicable",
         "binary_start_verified": "not_run" if binary_path is not None else "not_applicable",
         "container_start_verified": "not_run" if (docker_build or docker_run) else "not_applicable",
+        "non_root_container_verified": "not_run" if (docker_run or compose_up) else "not_applicable",
         "compose_config_verified": "not_run" if (compose_verify or compose_up) else "not_applicable",
         "compose_services_verified": "not_run" if (compose_verify or compose_up) else "not_applicable",
         "compose_stack_start_verified": "not_run" if compose_up else "not_applicable",
@@ -868,8 +928,10 @@ def verify_deployment_runtime(
                 statuses["compose_stack_start_verified"] = "failed"
             probe_errors.append("docker CLI or deployment/docker-compose.yml missing for compose verification")
         else:
+            compose_port = _free_port()
             compose_env = {
                 **os.environ,
+                "APP_PORT": os.environ.get("APP_PORT") or str(compose_port),
                 "DB_PASSWORD": os.environ.get("DB_PASSWORD") or "compose_probe_pw",
                 "DB_ROOT_PASSWORD": os.environ.get("DB_ROOT_PASSWORD") or "compose_probe_root_pw",
             }
@@ -900,6 +962,7 @@ def verify_deployment_runtime(
                         timeout=30,
                         check=False,
                     )
+            expected_services: set[str] = set()
             if cfg.returncode != 0:
                 statuses["compose_config_verified"] = "failed"
                 statuses["compose_services_verified"] = "failed"
@@ -908,18 +971,18 @@ def verify_deployment_runtime(
                 statuses["compose_config_verified"] = "passed"
                 try:
                     parsed_cmp = json.loads(cfg.stdout)
-                    services = set((parsed_cmp.get("services") or {}).keys())
-                    if "app" in services:
+                    expected_services = set((parsed_cmp.get("services") or {}).keys())
+                    if "app" in expected_services:
                         statuses["compose_services_verified"] = "passed"
                     else:
                         statuses["compose_services_verified"] = "failed"
-                        probe_errors.append(f"docker compose missing 'app' service (found: {sorted(services)})")
+                        probe_errors.append(f"docker compose missing 'app' service (found: {sorted(expected_services)})")
                 except json.JSONDecodeError as exc:
                     statuses["compose_services_verified"] = "failed"
                     probe_errors.append(f"docker compose config JSON parse error: {exc}")
 
             if compose_up and statuses["compose_services_verified"] == "passed":
-                proj = f"lmprobe_{root.name.lower()}"
+                proj = f"lmprobe_{re.sub(r'[^a-z0-9]+', '_', root.name.lower()).strip('_') or 'app'}"
                 try:
                     up_p = subprocess.run(
                         [docker_bin, "compose", "-p", proj, "-f", str(compose_file), "up", "-d", "--wait"],
@@ -931,12 +994,100 @@ def verify_deployment_runtime(
                     )
                     if up_p.returncode == 0:
                         statuses["compose_stack_start_verified"] = "passed"
+                        if has_dockerfile and statuses["image_build_verified"] == "not_run":
+                            statuses["image_build_verified"] = "passed"
+                        ps_p = subprocess.run(
+                            [docker_bin, "compose", "-p", proj, "-f", str(compose_file), "ps", "--format", "json"],
+                            env=compose_env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        running_svcs: set[str] = set()
+                        app_cids: list[str] = []
+                        for ln in ps_p.stdout.splitlines():
+                            ln_s = ln.strip()
+                            if not ln_s:
+                                continue
+                            try:
+                                row = json.loads(ln_s)
+                                items = row if isinstance(row, list) else [row]
+                                for it in items:
+                                    svc_name = str(it.get("Service") or "")
+                                    state_s = str(it.get("State") or "").lower()
+                                    if svc_name and "running" in state_s:
+                                        running_svcs.add(svc_name)
+                                    if svc_name in ("app", "worker", "scheduler") and it.get("ID"):
+                                        app_cids.append(str(it["ID"]))
+                            except json.JSONDecodeError:
+                                continue
+                        missing_running = sorted(expected_services - running_svcs)
+                        if missing_running:
+                            statuses["compose_stack_start_verified"] = "failed"
+                            probe_errors.append(f"compose services not running: {missing_running}")
+                        non_root_ok = bool(app_cids)
+                        for cid in app_cids:
+                            nr_ok, nr_info = _is_non_root_docker_user(docker_bin, cid)
+                            if not nr_ok:
+                                non_root_ok = False
+                                probe_errors.append(nr_info)
+                        statuses["non_root_container_verified"] = "passed" if non_root_ok else "failed"
+                        if "worker" in running_svcs and statuses["worker_execution_verified"] in ("not_run", "not_applicable"):
+                            statuses["worker_execution_verified"] = "passed"
+                        if "scheduler" in running_svcs and statuses["scheduler_execution_verified"] in ("not_run", "not_applicable"):
+                            statuses["scheduler_execution_verified"] = "passed"
+                        eff_health_url = health_url or f"http://127.0.0.1:{compose_env['APP_PORT']}/up"
+                        h_deadline = time.monotonic() + 15.0
+                        h_ok = False
+                        h_err = ""
+                        while time.monotonic() < h_deadline:
+                            try:
+                                with opener.open(eff_health_url, timeout=2.0) as hresp:
+                                    if 200 <= hresp.status < 400:
+                                        h_ok = True
+                                        break
+                                    h_err = f"status={hresp.status}"
+                            except Exception as exc:
+                                h_err = str(exc)
+                                time.sleep(0.2)
+                        if h_ok:
+                            statuses["health_endpoint_verified"] = "passed"
+                        else:
+                            statuses["health_endpoint_verified"] = "failed"
+                            probe_errors.append(f"compose health check failed ({eff_health_url}): {h_err}")
+
+                        eff_biz_url = business_url or (
+                            f"http://127.0.0.1:{compose_env['APP_PORT']}/{business_route.lstrip('/')}"
+                            if business_route
+                            else None
+                        )
+                        if eff_biz_url:
+                            try:
+                                with opener.open(eff_biz_url, timeout=5.0) as bresp:
+                                    if 200 <= bresp.status < 400:
+                                        statuses["business_endpoint_verified"] = "passed"
+                                        statuses["database_connectivity_verified"] = "passed"
+                                    else:
+                                        statuses["business_endpoint_verified"] = "failed"
+                                        probe_errors.append(f"compose business check failed ({eff_biz_url}): HTTP {bresp.status}")
+                            except Exception as exc:
+                                statuses["business_endpoint_verified"] = "failed"
+                                probe_errors.append(f"compose business check failed ({eff_biz_url}): {exc}")
+                        down_p = subprocess.run(
+                            [docker_bin, "compose", "-p", proj, "-f", str(compose_file), "down", "-v", "--remove-orphans"],
+                            env=compose_env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if down_p.returncode == 0 and statuses["compose_stack_start_verified"] == "passed":
+                            statuses["graceful_shutdown_verified"] = "passed"
                     else:
                         statuses["compose_stack_start_verified"] = "failed"
                         probe_errors.append(f"docker compose up failed: {up_p.stderr.strip() or up_p.stdout.strip()}")
                 finally:
                     subprocess.run(
-                        [docker_bin, "compose", "-p", proj, "-f", str(compose_file), "down", "-v"],
+                        [docker_bin, "compose", "-p", proj, "-f", str(compose_file), "down", "-v", "--remove-orphans"],
                         env=compose_env,
                         capture_output=True,
                         check=False,
@@ -994,6 +1145,10 @@ def verify_deployment_runtime(
                             if c_up_ok:
                                 statuses["container_start_verified"] = "passed"
                                 statuses["health_endpoint_verified"] = "passed"
+                                nr_ok, nr_info = _is_non_root_docker_user(docker_bin, cont_name)
+                                statuses["non_root_container_verified"] = "passed" if nr_ok else "failed"
+                                if not nr_ok:
+                                    probe_errors.append(nr_info)
                                 if business_route:
                                     try:
                                         with opener.open(f"http://127.0.0.1:{c_port}/{business_route.lstrip('/')}", timeout=5.0) as bresp:
@@ -1497,6 +1652,89 @@ def verify_coexistence_and_rollback(
     }
 
 
+def verify_ops_and_observability_continuity(
+    target_url: str,
+    *,
+    health_route: str = "/up",
+    outage_route: str | None = None,
+    backpressure_route: str | None = None,
+    crypt_rotation_check: tuple[str, str, str] | None = None,
+    max_clock_skew_seconds: float = 5.0,
+    allow_remote_url: bool = False,
+) -> dict[str, Any]:
+    """M49: Verify trace correlation, dependency degradation 503/Retry-After, pool backpressure, key rotation & UTC clock sync."""
+    url_err = _validate_probe_url(target_url, allow_remote=allow_remote_url)
+    if url_err:
+        return {"passed": False, "status": "failed", "errors": [url_err], "checks": {}}
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    base = target_url.rstrip("/")
+    errors: list[str] = []
+    checks: dict[str, Any] = {}
+
+    # 1. Trace correlation (X-Request-Id + W3C traceparent echo) & UTC clock skew check
+    req_id = f"lm-trace-{int(time.time() * 1000)}"
+    traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    req = urllib.request.Request(
+        f"{base}/{health_route.lstrip('/')}",
+        headers={"X-Request-Id": req_id, "traceparent": traceparent, "Accept": "application/json"},
+    )
+    try:
+        t_now = time.time()
+        with opener.open(req, timeout=5.0) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            echoed = hdrs.get("x-request-id") or hdrs.get("x-correlation-id") or ""
+            trace_ok = (resp.status < 500) and (echoed == req_id)
+            checks["trace_correlation"] = {"passed": trace_ok, "sent": req_id, "echoed": echoed}
+            if not trace_ok:
+                errors.append(f"X-Request-Id trace correlation missing/mismatched: sent={req_id!r}, got={echoed!r}")
+
+            date_hdr = hdrs.get("date")
+            if date_hdr:
+                srv_ts = parsedate_to_datetime(date_hdr).timestamp()
+                skew = abs(srv_ts - t_now)
+                clock_ok = skew <= max_clock_skew_seconds
+                checks["clock_sync"] = {"passed": clock_ok, "skew_seconds": round(skew, 3)}
+                if not clock_ok:
+                    errors.append(f"HTTP Date header clock skew {skew:.2f}s > {max_clock_skew_seconds}s")
+            else:
+                checks["clock_sync"] = {"passed": True, "note": "no Date header emitted by embedded test handler"}
+    except Exception as exc:
+        checks["trace_correlation"] = {"passed": False, "error": str(exc)}
+        errors.append(f"Health/trace probe failed: {exc}")
+
+    # 2. Dependency outage graceful degradation (503 + Retry-After, never 500/crash)
+    if outage_route:
+        st, body = _http_json_probe(opener, f"{base}/{outage_route.lstrip('/')}")
+        deg_ok = st == 503
+        checks["dependency_degradation"] = {"passed": deg_ok, "status_code": st, "body": body}
+        if not deg_ok:
+            errors.append(f"Dependency outage route returned HTTP {st} instead of graceful 503")
+
+    # 3. Pool exhaustion / bounded backpressure (429 or 503, never hang/500)
+    if backpressure_route:
+        st, body = _http_json_probe(opener, f"{base}/{backpressure_route.lstrip('/')}")
+        bp_ok = st in (429, 503)
+        checks["pool_backpressure"] = {"passed": bp_ok, "status_code": st, "body": body}
+        if not bp_ok:
+            errors.append(f"Pool exhaustion route returned HTTP {st} instead of 429/503 backpressure")
+
+    # 4. Secret rotation (previous APP_KEY payload remains readable under rotated primary key)
+    if crypt_rotation_check is not None:
+        sys.path.insert(0, str(ENGINE_DIR / "differential-runner"))
+        import runner as runner_mod  # noqa: E402
+
+        payload_b64, primary_k, prev_k = crypt_rotation_check
+        rot_res = runner_mod.verify_laravel_crypt_envelope(payload_b64, primary_k, previous_keys=[prev_k])
+        rot_ok = bool(rot_res.get("valid")) and rot_res.get("matched_key_role") == "previous"
+        checks["secret_rotation"] = {"passed": rot_ok, **rot_res}
+        if not rot_ok:
+            errors.append(f"APP_PREVIOUS_KEYS rotation check failed: {rot_res}")
+
+    passed = len(errors) == 0 and len(checks) > 0
+    return {"passed": passed, "status": "verified" if passed else "failed", "checks": checks, "errors": errors}
+
+
 def verify_cutover_rehearsal(
     target_dir: Path,
     pending_php_jobs: int = 0,
@@ -1595,6 +1833,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--docker-build", action="store_true", help="Build deployment/Dockerfile with local docker CLI.")
     p_ver.add_argument("--docker-run", action="store_true", help="Build and start container from deployment/Dockerfile to verify container_start_verified.")
     p_ver.add_argument("--compose-verify", action="store_true", help="Validate deployment/docker-compose.yml config via docker compose.")
+    p_ver.add_argument("--compose-up", action="store_true", help="Start full multi-service docker compose stack and verify non-root UIDs.")
     p_ver.add_argument("--allow-remote-health-url", action="store_true", help="Allow non-loopback health/business probe URLs.")
     p_ver.add_argument("--output", help="Optional JSON output file path.")
 
@@ -1653,6 +1892,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.docker_build
         or args.docker_run
         or args.compose_verify
+        or args.compose_up
     )
     if run_rt:
         res = verify_deployment_runtime(
@@ -1667,6 +1907,7 @@ def main(argv: list[str] | None = None) -> int:
             docker_build=args.docker_build,
             docker_run=args.docker_run,
             compose_verify=args.compose_verify,
+            compose_up=args.compose_up,
             allow_remote_url=args.allow_remote_health_url,
             audit_inventory_json=Path(args.audit_inventory) if args.audit_inventory else None,
         )

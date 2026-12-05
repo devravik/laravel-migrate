@@ -11,11 +11,13 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -1841,7 +1843,7 @@ def parse_postgres_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
     return schema
 
 
-def parse_mysql_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
+def parse_mysql_catalog(catalog: dict[str, Any], schema_name: str | None = None) -> dict[str, Any]:
     """Normalize JSON catalog introspection output from MySQL/MariaDB into canonical schema."""
     schema: dict[str, Any] = {}
     for tbl, meta in sorted((catalog.get("tables") or {}).items()):
@@ -1859,9 +1861,16 @@ def parse_mysql_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
             "check_constraints": checks,
             "dialect": "mysql",
         }
+
+    def _norm_mysql_obj(raw: Any) -> str:
+        s = re.sub(r"\s+", " ", str(raw).strip())
+        if schema_name:
+            s = re.sub(rf"`{re.escape(schema_name)}`\.", "", s)
+        return s
+
     db_objects = {
-        "views": {str(k): re.sub(r"\s+", " ", str(v).strip()) for k, v in (catalog.get("views") or {}).items()},
-        "triggers": {str(k): re.sub(r"\s+", " ", str(v).strip()) for k, v in (catalog.get("triggers") or {}).items()},
+        "views": {str(k): _norm_mysql_obj(v) for k, v in (catalog.get("views") or {}).items()},
+        "triggers": {str(k): _norm_mysql_obj(v) for k, v in (catalog.get("triggers") or {}).items()},
         "procedures": dict(catalog.get("procedures") or {}),
         "unsupported": list(catalog.get("unsupported") or []),
     }
@@ -2001,28 +2010,78 @@ def snapshot_postgres(dsn: str, output_path: Path | None = None) -> dict[str, An
     return snap
 
 
-def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None) -> dict[str, Any]:
+def _mysql_cli_conn(dsn_or_db: str) -> tuple[list[str], list[str], str, dict[str, str]]:
+    """Convert mysql://user:pass@host:port/db or plain db name into (mysql_flags, mysqldump_flags, db_name, env)."""
+    env = os.environ.copy()
+    raw = dsn_or_db.strip()
+    if not raw.startswith(("mysql://", "mariadb://")):
+        return [raw], [raw], raw, env
+    parsed = urllib.parse.urlparse(raw)
+    host = parsed.hostname or "127.0.0.1"
+    port = str(parsed.port or 3306)
+    user = urllib.parse.unquote(parsed.username or "root")
+    db_name = parsed.path.lstrip("/")
+    if parsed.password is not None:
+        env["MYSQL_PWD"] = urllib.parse.unquote(parsed.password)
+    common = ["--protocol=TCP", f"--host={host}", f"--port={port}", f"--user={user}"]
+    # MariaDB 11.x mysql client enables strict SSL by default against self-signed MySQL 8 certs; use --skip-ssl when supported
+    help_txt = ""
+    try:
+        help_txt = subprocess.run(["mysql", "--help"], capture_output=True, text=True, check=False).stdout
+    except OSError:
+        help_txt = ""
+    if "--ssl-mode" in help_txt:
+        common.append("--ssl-mode=DISABLED")
+    elif "--skip-ssl" in help_txt:
+        common.append("--skip-ssl")
+    m_args = [*common, db_name] if db_name else [*common]
+    d_args = [*common, db_name] if db_name else [*common]
+    return m_args, d_args, (db_name or host), env
+
+
+def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None, ddl_freeze: bool = False) -> dict[str, Any]:
     """Capture consistent repeatable-read catalog schema and JSON-encoded row data from MySQL/MariaDB."""
     for tool in ("mysqldump", "mysql"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"Required MySQL CLI '{tool}' not installed")
 
+    m_conn_args, d_conn_args, schema_label, m_env = _mysql_cli_conn(dsn_or_db)
     inspection_errors: list[str] = []
     inspection_method = "information_schema"
     inspection_status = "complete"
+    single_tx_snapshot = False
     schema: dict[str, Any] = {}
 
-    cat_raw = subprocess.run(
-        ["mysql", "--batch", "--raw", "-N", dsn_or_db, "-e", MYSQL_CATALOG_SQL],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    if ddl_freeze:
+        # Acquire metadata/global read lock first, capture repeatable-read snapshot + catalog inside the same session
+        cat_raw = subprocess.run(
+            [
+                "mysql",
+                "--batch",
+                "--raw",
+                "-N",
+                *m_conn_args,
+                "-e",
+                f"FLUSH TABLES WITH READ LOCK; SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ; START TRANSACTION WITH CONSISTENT SNAPSHOT; {MYSQL_CATALOG_SQL}; UNLOCK TABLES;",
+            ],
+            env=m_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    else:
+        cat_raw = subprocess.run(
+            ["mysql", "--batch", "--raw", "-N", *m_conn_args, "-e", MYSQL_CATALOG_SQL],
+            env=m_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     if cat_raw.returncode == 0 and cat_raw.stdout.strip():
         json_line = next((ln.strip() for ln in cat_raw.stdout.splitlines() if ln.strip().startswith("{")), "")
         if json_line:
             try:
-                schema = parse_mysql_catalog(json.loads(json_line))
+                schema = parse_mysql_catalog(json.loads(json_line), schema_name=schema_label)
             except json.JSONDecodeError as err:
                 inspection_errors.append(f"MySQL catalog JSON parse error: {err}")
         else:
@@ -2034,7 +2093,8 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None) -> dict[str,
         inspection_method = "ddl_fallback"
         inspection_status = "fallback"
         ddl = subprocess.run(
-            ["mysqldump", "--single-transaction", "--no-data", "--skip-comments", dsn_or_db],
+            ["mysqldump", "--single-transaction", "--no-data", "--skip-comments", *d_conn_args],
+            env=m_env,
             capture_output=True,
             text=True,
             check=True,
@@ -2044,10 +2104,17 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None) -> dict[str,
     tables_sorted = sorted(k for k in schema.keys() if not k.startswith("__"))
     data: dict[str, list[dict[str, Any]]] = {tbl: [] for tbl in tables_sorted}
     if tables_sorted:
-        sql_parts = [
-            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;",
-            "START TRANSACTION;",
-        ]
+        sql_parts: list[str] = []
+        if ddl_freeze:
+            sql_parts.append("FLUSH TABLES WITH READ LOCK;")
+        sql_parts.extend(
+            [
+                "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;",
+                "START TRANSACTION WITH CONSISTENT SNAPSHOT;",
+            ]
+        )
+        if ddl_freeze and inspection_method == "information_schema":
+            sql_parts.append(f"SELECT '__LARAVEL_MIGRATE_CAT__', ({MYSQL_CATALOG_SQL.rstrip(';')});")
         for tbl in tables_sorted:
             meta = schema[tbl]
             cols = list((meta.get("columns") or {}).keys())
@@ -2058,8 +2125,11 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None) -> dict[str,
             if kv_args:
                 sql_parts.append(f"SELECT JSON_OBJECT({kv_args}) FROM `{tbl}`{order_by};")
         sql_parts.append("COMMIT;")
+        if ddl_freeze:
+            sql_parts.append("UNLOCK TABLES;")
         out = subprocess.run(
-            ["mysql", "--batch", "--raw", "-N", dsn_or_db, "-e", " ".join(sql_parts)],
+            ["mysql", "--batch", "--raw", "-N", *m_conn_args, "-e", " ".join(sql_parts)],
+            env=m_env,
             capture_output=True,
             text=True,
             check=True,
@@ -2069,7 +2139,13 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None) -> dict[str,
             s = line.strip()
             if not s:
                 continue
-            if s.startswith("__LARAVEL_MIGRATE_TBL__:"):
+            if s.startswith("__LARAVEL_MIGRATE_CAT__\t"):
+                try:
+                    schema = parse_mysql_catalog(json.loads(s.split("\t", 1)[1]), schema_name=schema_label)
+                    single_tx_snapshot = True
+                except json.JSONDecodeError:
+                    pass
+            elif s.startswith("__LARAVEL_MIGRATE_TBL__:"):
                 cur_tbl = s.split(":", 1)[1]
             elif cur_tbl is not None and s.startswith("{"):
                 try:
@@ -2084,9 +2160,14 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None) -> dict[str,
         "catalog_inspection": {
             "status": inspection_status,
             "method": inspection_method,
-            "single_transaction_snapshot": False,
-            "consistency_guarantee": "separate_catalog_and_repeatable_read_rows_requires_ddl_freeze",
-            "schemas_inspected": [dsn_or_db],
+            "single_transaction_snapshot": bool(ddl_freeze and single_tx_snapshot),
+            "ddl_freeze_applied": bool(ddl_freeze and single_tx_snapshot),
+            "consistency_guarantee": (
+                "ddl_freeze_flush_tables_with_read_lock_repeatable_read"
+                if (ddl_freeze and single_tx_snapshot)
+                else "separate_catalog_and_repeatable_read_rows_requires_ddl_freeze"
+            ),
+            "schemas_inspected": [schema_label],
             "inspection_errors": inspection_errors,
         },
         "schema": schema,
@@ -2096,6 +2177,43 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None) -> dict[str,
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
     return snap
+
+
+def verify_mysql_rw_split_and_ddl_freeze(
+    writer_dsn: str,
+    reader_dsn: str,
+    *,
+    column_policies: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """M43: Verify MySQL DDL-freeze repeatable-read parity across primary writer and read replica/second connection."""
+    writer_snap = snapshot_mysql(writer_dsn, ddl_freeze=True)
+    reader_snap = snapshot_mysql(reader_dsn, ddl_freeze=True)
+    schema_cmp = compare_schemas(
+        writer_snap["schema"],
+        reader_snap["schema"],
+        source_catalog_inspection=writer_snap["catalog_inspection"],
+        target_catalog_inspection=reader_snap["catalog_inspection"],
+    )
+    empty_w = {"schema": writer_snap["schema"], "data": {t: [] for t in writer_snap["data"]}}
+    empty_r = {"schema": reader_snap["schema"], "data": {t: [] for t in reader_snap["data"]}}
+    delta_cmp = compare_deltas(
+        compute_delta(empty_w, writer_snap),
+        compute_delta(empty_r, reader_snap),
+        column_policies=column_policies,
+    )
+    ddl_frozen = bool(writer_snap["catalog_inspection"].get("ddl_freeze_applied")) and bool(
+        reader_snap["catalog_inspection"].get("ddl_freeze_applied")
+    )
+    passed = bool(schema_cmp.get("compatible")) and bool(delta_cmp.get("parity")) and ddl_frozen
+    return {
+        "passed": passed,
+        "status": "verified" if passed else "failed",
+        "ddl_freeze_verified": ddl_frozen,
+        "schema_comparison": schema_cmp,
+        "delta_comparison": delta_cmp,
+        "writer_catalog": writer_snap["catalog_inspection"],
+        "reader_catalog": reader_snap["catalog_inspection"],
+    }
 
 
 def check_sequence_continuity(

@@ -852,6 +852,144 @@ def verify_sanctum_token_hash(plain_token: str, stored_sha256: str) -> bool:
     return hmac.compare_digest(digest, stored_sha256.strip().lower())
 
 
+def parse_php_serialized_value(raw_value: str) -> tuple[Any, bool]:
+    """Safely decode PHP serialize() primitives and arrays without instantiation; flag PHP objects."""
+    buf = raw_value.encode("utf-8")
+
+    def _parse(pos: int) -> tuple[Any, int, bool]:
+        if pos >= len(buf):
+            raise ValueError("unexpected end of PHP serialized payload")
+        tag = chr(buf[pos])
+        if tag == "N" and buf[pos : pos + 2] == b"N;":
+            return None, pos + 2, True
+        if tag == "b" and buf[pos : pos + 2] == b"b:":
+            end = buf.index(b";", pos + 2)
+            return buf[pos + 2 : end] == b"1", end + 1, True
+        if tag == "i" and buf[pos : pos + 2] == b"i:":
+            end = buf.index(b";", pos + 2)
+            return int(buf[pos + 2 : end].decode("ascii")), end + 1, True
+        if tag == "d" and buf[pos : pos + 2] == b"d:":
+            end = buf.index(b";", pos + 2)
+            return float(buf[pos + 2 : end].decode("ascii")), end + 1, True
+        if tag == "s" and buf[pos : pos + 2] == b"s:":
+            colon2 = buf.index(b":", pos + 2)
+            slen = int(buf[pos + 2 : colon2].decode("ascii"))
+            start = colon2 + 2  # skip :"
+            text = buf[start : start + slen].decode("utf-8", errors="replace")
+            return text, start + slen + 2, True  # skip ";
+        if tag == "a" and buf[pos : pos + 2] == b"a:":
+            colon2 = buf.index(b":", pos + 2)
+            count = int(buf[pos + 2 : colon2].decode("ascii"))
+            cur = colon2 + 2  # skip :{
+            items: list[tuple[Any, Any]] = []
+            bridgeable = True
+            for _ in range(count):
+                k, cur, k_ok = _parse(cur)
+                v, cur, v_ok = _parse(cur)
+                bridgeable = bridgeable and k_ok and v_ok
+                items.append((k, v))
+            if cur >= len(buf) or chr(buf[cur]) != "}":
+                raise ValueError("unterminated PHP serialized array")
+            is_list = all(isinstance(k, int) and k == idx for idx, (k, _) in enumerate(items))
+            val: Any = [v for _, v in items] if is_list else {str(k): v for k, v in items}
+            return val, cur + 1, bridgeable
+        if tag == "O" and buf[pos : pos + 2] == b"O:":
+            c1 = buf.index(b":", pos + 2)
+            clen = int(buf[pos + 2 : c1].decode("ascii"))
+            c_start = c1 + 2
+            cname = buf[c_start : c_start + clen].decode("utf-8", errors="replace")
+            pcount_start = c_start + clen + 2  # skip ":
+            c2 = buf.index(b":", pcount_start)
+            prop_count = int(buf[pcount_start:c2].decode("ascii"))
+            cur = c2 + 2  # skip :{
+            for _ in range(prop_count):
+                _, cur, _ = _parse(cur)
+                _, cur, _ = _parse(cur)
+            if cur >= len(buf) or chr(buf[cur]) != "}":
+                raise ValueError("unterminated PHP serialized object")
+            return {"__php_object__": cname}, cur + 1, False
+        raise ValueError(f"unsupported PHP serialize tag at byte {pos}: {buf[pos:pos+16]!r}")
+
+    parsed, _, bridgeable = _parse(0)
+    return parsed, bridgeable
+
+
+def inspect_laravel_session_row(payload_b64: str) -> dict[str, Any]:
+    """Decode Laravel `sessions.payload` (base64 PHP serialize()) for cross-runtime DB session handoff."""
+    raw_txt = base64.b64decode(payload_b64).decode("utf-8", errors="replace")
+    data, bridgeable = parse_php_serialized_value(raw_txt)
+    if not isinstance(data, dict):
+        return {"bridgeable": False, "reason": "decoded session payload is not an associative array", "data": data}
+    login_user_id: Any = None
+    for k, v in data.items():
+        if str(k).startswith("login_web_"):
+            login_user_id = v
+            break
+    return {
+        "bridgeable": bridgeable,
+        "csrf_token": data.get("_token"),
+        "authenticated_user_id": login_user_id,
+        "keys": sorted(str(k) for k in data.keys()),
+        "data": data,
+    }
+
+
+def inspect_laravel_queue_job_payload(job_payload_json: str | dict[str, Any]) -> dict[str, Any]:
+    """Classify a Laravel `jobs.payload` entry for PHP worker drain vs Go/Rust queue bridging."""
+    obj = json.loads(job_payload_json) if isinstance(job_payload_json, str) else dict(job_payload_json)
+    data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+    cmd_raw = data.get("command")
+    cmd_info = (
+        inspect_php_serialized_payload(str(cmd_raw))
+        if isinstance(cmd_raw, str)
+        else {"format": "json", "kind": "json_command", "json_convertible": True, "requires_drain_or_php_bridge": False}
+    )
+    return {
+        "uuid": obj.get("uuid"),
+        "display_name": obj.get("displayName"),
+        "job_handler": obj.get("job"),
+        "command_name": data.get("commandName"),
+        "command_analysis": cmd_info,
+        "requires_php_worker_drain": bool(cmd_info.get("requires_drain_or_php_bridge")),
+    }
+
+
+def verify_sanctum_token_lifecycle(
+    target_url: str,
+    protected_uri: str,
+    plain_token: str,
+    revoke_callback: Any,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """M39: Verify valid Sanctum bearer -> 200, bogus token -> 401, revoke -> previously valid token -> 401."""
+    client = HttpSessionClient()
+    ok_res = client.execute(
+        target_url,
+        {"method": "GET", "uri": protected_uri, "headers": {"Authorization": f"Bearer {plain_token}", "Accept": "application/json"}},
+        timeout=timeout,
+    )
+    bad_res = client.execute(
+        target_url,
+        {"method": "GET", "uri": protected_uri, "headers": {"Authorization": "Bearer 999999|invalid_secret_token", "Accept": "application/json"}},
+        timeout=timeout,
+    )
+    revoke_callback()
+    revoked_res = client.execute(
+        target_url,
+        {"method": "GET", "uri": protected_uri, "headers": {"Authorization": f"Bearer {plain_token}", "Accept": "application/json"}},
+        timeout=timeout,
+    )
+    passed = (ok_res["status"] == 200) and (bad_res["status"] == 401) and (revoked_res["status"] == 401)
+    return {
+        "passed": passed,
+        "status": "verified" if passed else "failed",
+        "valid_status": ok_res["status"],
+        "invalid_status": bad_res["status"],
+        "revoked_status": revoked_res["status"],
+        "valid_body": ok_res.get("json"),
+    }
+
+
 def classify_php_password_hash(stored_hash: str) -> dict[str, Any]:
     """Identify PHP password hash scheme and Go/Rust cross-runtime compatibility normalization."""
     if stored_hash.startswith(("$2y$", "$2a$", "$2b$")):
@@ -942,6 +1080,197 @@ def run_worker_soak_probe(
         "max_ms": max(latencies_ms) if latencies_ms else 0.0,
         "failures": failures,
     }
+
+
+def verify_eloquent_semantics_contract(
+    *,
+    all_row_ids: list[Any],
+    active_row_ids: list[Any],
+    soft_deleted_ids: list[Any],
+    decimal_values: list[str],
+    decimal_scale: int = 2,
+    json_cast_expected: Any,
+    json_cast_actual: Any,
+    encrypted_cast_payload: str | None = None,
+    app_key: str | None = None,
+    expected_side_effect_counts: dict[str, int] | None = None,
+    actual_side_effect_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """M45: Verify Eloquent SoftDeletes, casts (decimal/JSON/encrypted), and observer/event count parity."""
+    mismatches: list[str] = []
+    deleted_set = set(soft_deleted_ids)
+    active_set = set(active_row_ids)
+    all_set = set(all_row_ids)
+
+    if deleted_set & active_set:
+        mismatches.append(f"SoftDeletes leaked deleted IDs into active query: {sorted(deleted_set & active_set)}")
+    if not deleted_set.issubset(all_set):
+        mismatches.append("withTrashed() set missing soft-deleted IDs")
+    if (all_set - deleted_set) != active_set:
+        mismatches.append("active row set does not equal (withTrashed - deleted)")
+
+    dec_re = re.compile(rf"^-?\d+\.\d{{{decimal_scale}}}$")
+    for val in decimal_values:
+        if not isinstance(val, str) or not dec_re.match(val):
+            mismatches.append(f"decimal cast precision mismatch: expected scale {decimal_scale} string, got {val!r}")
+
+    mismatches.extend(_diff_laravel_values(json_cast_expected, json_cast_actual, path="$.json_cast"))
+
+    if encrypted_cast_payload is not None and app_key is not None:
+        enc_chk = verify_laravel_crypt_envelope(encrypted_cast_payload, app_key)
+        if not enc_chk.get("valid"):
+            mismatches.append(f"encrypted cast envelope invalid: {enc_chk.get('reason')}")
+
+    if expected_side_effect_counts is not None or actual_side_effect_counts is not None:
+        exp_se = expected_side_effect_counts or {}
+        act_se = actual_side_effect_counts or {}
+        if exp_se != act_se:
+            mismatches.append(f"observer/event side-effect mismatch: expected {exp_se}, got {act_se}")
+
+    passed = len(mismatches) == 0
+    return {"passed": passed, "status": "verified" if passed else "failed", "mismatches": mismatches}
+
+
+def verify_transaction_semantics_contract(
+    *,
+    savepoint_parent_committed: bool,
+    savepoint_child_rolled_back: bool,
+    aborted_tx_outbox_count: int,
+    committed_tx_outbox_count: int,
+    optimistic_stale_rows_updated: int,
+    pessimistic_expected_balance: str,
+    pessimistic_actual_balance: str,
+    deadlock_retry_succeeded: bool = True,
+) -> dict[str, Any]:
+    """M46: Verify nested SAVEPOINT rollback, afterCommit outbox, optimistic/pessimistic locking, and deadlock retry parity."""
+    mismatches: list[str] = []
+    if not savepoint_parent_committed or not savepoint_child_rolled_back:
+        mismatches.append(
+            f"nested SAVEPOINT semantics violated (parent_committed={savepoint_parent_committed}, child_rolled_back={savepoint_child_rolled_back})"
+        )
+    if aborted_tx_outbox_count != 0:
+        mismatches.append(f"afterCommit violated on rolled-back tx: {aborted_tx_outbox_count} outbox events emitted")
+    if committed_tx_outbox_count != 1:
+        mismatches.append(f"afterCommit missing outbox event on committed tx: count={committed_tx_outbox_count}")
+    if optimistic_stale_rows_updated != 0:
+        mismatches.append(f"optimistic lock allowed stale overwrite (updated {optimistic_stale_rows_updated} rows)")
+    if str(pessimistic_expected_balance) != str(pessimistic_actual_balance):
+        mismatches.append(
+            f"pessimistic FOR UPDATE balance mismatch: expected {pessimistic_expected_balance}, got {pessimistic_actual_balance}"
+        )
+    if not deadlock_retry_succeeded:
+        mismatches.append("deadlock/serialization retry failed to converge")
+    passed = len(mismatches) == 0
+    return {"passed": passed, "status": "verified" if passed else "failed", "mismatches": mismatches}
+
+
+def verify_worker_tenant_isolation(executions: list[dict[str, Any]]) -> dict[str, Any]:
+    """M47: Verify pooled worker executions reset tenant/DB context cleanly with zero cross-tenant leakage."""
+    violations: list[str] = []
+    last_worker_state: dict[str, dict[str, Any]] = {}
+    for idx, ev in enumerate(executions, start=1):
+        wid = str(ev.get("worker_id") or "worker-1")
+        exp_t = ev.get("expected_tenant_id")
+        obs_t = ev.get("observed_tenant_id")
+        leaked_ids = [t for t in (ev.get("visible_tenant_ids") or []) if t != exp_t]
+        if obs_t != exp_t:
+            violations.append(f"job #{idx} on {wid}: observed tenant {obs_t!r} != expected {exp_t!r}")
+        if leaked_ids:
+            violations.append(f"job #{idx} on {wid}: visible rows from foreign tenants {leaked_ids!r}")
+        prev = last_worker_state.get(wid)
+        if prev is not None:
+            if not prev.get("context_reset"):
+                violations.append(f"job #{idx} on {wid}: prior job on tenant {prev.get('expected_tenant_id')!r} did not reset tenant context")
+            if prev.get("residual_tenant_after_reset") is not None:
+                violations.append(f"job #{idx} on {wid}: residual tenant context {prev.get('residual_tenant_after_reset')!r} persisted across jobs")
+        last_worker_state[wid] = ev
+    if executions:
+        # Also ensure final execution cleared its tenant context for worker pool safety
+        for wid, prev in last_worker_state.items():
+            if not prev.get("context_reset"):
+                violations.append(f"worker {wid}: final job did not reset tenant context")
+            elif prev.get("residual_tenant_after_reset") is not None:
+                violations.append(f"worker {wid}: residual tenant context left after final job")
+    passed = len(violations) == 0 and len(executions) > 0
+    return {
+        "passed": passed,
+        "status": "verified" if passed else "failed",
+        "executions_checked": len(executions),
+        "violations": violations,
+    }
+
+
+def verify_streaming_inertia_proxy_parity(
+    php_url: str,
+    target_url: str,
+    *,
+    sse_uri: str | None = None,
+    inertia_uri: str | None = None,
+    proxy_uri: str | None = None,
+    localized_uri: str | None = None,
+    locale_header: str = "es",
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """M48: Verify SSE streaming, Inertia partial/JSON headers, trusted proxy URLs, and localized HTTP parity."""
+    client = HttpSessionClient()
+    mismatches: list[str] = []
+    checks: dict[str, Any] = {}
+
+    if sse_uri:
+        p_sse = client.execute(php_url, {"method": "GET", "uri": sse_uri}, timeout=timeout)
+        t_sse = client.execute(target_url, {"method": "GET", "uri": sse_uri}, timeout=timeout)
+        p_events = [ln.strip() for ln in str(p_sse.get("body") or "").splitlines() if ln.strip().startswith("data:")]
+        t_events = [ln.strip() for ln in str(t_sse.get("body") or "").splitlines() if ln.strip().startswith("data:")]
+        ok_sse = (
+            p_sse["status"] == t_sse["status"] == 200
+            and "text/event-stream" in str((t_sse.get("headers") or {}).get("content-type", "")).lower()
+            and p_events == t_events
+            and len(t_events) > 0
+        )
+        checks["sse_streaming"] = {"passed": ok_sse, "php_events": p_events, "target_events": t_events}
+        if not ok_sse:
+            mismatches.append(f"SSE stream mismatch on {sse_uri}: php={p_events!r}, target={t_events!r}")
+
+    if inertia_uri:
+        p_in = client.execute(php_url, {"method": "GET", "uri": inertia_uri, "headers": {"X-Inertia": "true"}}, timeout=timeout)
+        t_in = client.execute(target_url, {"method": "GET", "uri": inertia_uri, "headers": {"X-Inertia": "true"}}, timeout=timeout)
+        ok_in = (
+            p_in["status"] == t_in["status"] == 200
+            and str((t_in.get("headers") or {}).get("x-inertia", "")).lower() == "true"
+            and isinstance(t_in.get("json"), dict)
+            and (p_in.get("json") or {}).get("component") == (t_in.get("json") or {}).get("component")
+            and not _diff_laravel_values((p_in.get("json") or {}).get("props"), (t_in.get("json") or {}).get("props"), path="$.props")
+        )
+        checks["inertia_json"] = {"passed": ok_in, "php": p_in.get("json"), "target": t_in.get("json")}
+        if not ok_in:
+            mismatches.append(f"Inertia XHR response mismatch on {inertia_uri}")
+
+    if proxy_uri:
+        px_headers = {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "app.example.test", "X-Forwarded-For": "203.0.113.10"}
+        p_px = client.execute(php_url, {"method": "GET", "uri": proxy_uri, "headers": px_headers}, timeout=timeout)
+        t_px = client.execute(target_url, {"method": "GET", "uri": proxy_uri, "headers": px_headers}, timeout=timeout)
+        ok_px = (
+            p_px["status"] == t_px["status"] == 200
+            and not _diff_laravel_values(p_px.get("json"), t_px.get("json"), path="$.proxy")
+        )
+        checks["trusted_proxy"] = {"passed": ok_px, "php": p_px.get("json"), "target": t_px.get("json")}
+        if not ok_px:
+            mismatches.append(f"Trusted proxy forwarded header mismatch on {proxy_uri}: php={p_px.get('json')}, target={t_px.get('json')}")
+
+    if localized_uri:
+        loc_headers = {"Accept-Language": locale_header, "Accept": "application/json"}
+        p_loc = client.execute(php_url, {"method": "GET", "uri": localized_uri, "headers": loc_headers}, timeout=timeout)
+        t_loc = client.execute(target_url, {"method": "GET", "uri": localized_uri, "headers": loc_headers}, timeout=timeout)
+        ok_loc = (
+            p_loc["status"] == t_loc["status"] == 200
+            and not _diff_laravel_values(p_loc.get("json"), t_loc.get("json"), path="$.localized")
+        )
+        checks["localization"] = {"passed": ok_loc, "php": p_loc.get("json"), "target": t_loc.get("json")}
+        if not ok_loc:
+            mismatches.append(f"Localization parity mismatch for '{locale_header}' on {localized_uri}")
+
+    passed = len(mismatches) == 0 and len(checks) > 0
+    return {"passed": passed, "status": "verified" if passed else "failed", "checks": checks, "mismatches": mismatches}
 
 
 def main(argv: list[str] | None = None) -> int:

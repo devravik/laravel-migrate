@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -12,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -68,18 +71,252 @@ def utc_now() -> str:
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Write JSON atomically to avoid corrupting state on interruption."""
+    """Write JSON atomically with fsync to avoid corrupting state on interruption."""
     path.parent.mkdir(parents=True, exist_ok=True)
     content = json.dumps(payload, indent=2, sort_keys=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_name, path)
     except Exception:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
+
+
+class StateLockError(RuntimeError):
+    """Raised when a workspace migration lock is already held by another active process."""
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def inspect_workspace_lock(workspace: Path) -> dict[str, Any]:
+    """Inspect .laravel-migrate/.state.lock & lock metadata without blocking."""
+    ws = workspace.resolve()
+    mig = ws / ".laravel-migrate"
+    lock_file = mig / ".state.lock"
+    meta_file = mig / "progress" / "lock.json"
+    meta: dict[str, Any] = {}
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+    locked = False
+    if lock_file.is_file():
+        fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                locked = True
+        finally:
+            os.close(fd)
+    pid = int(meta.get("pid") or 0) if isinstance(meta, dict) else 0
+    return {
+        "locked": locked,
+        "stale": bool(meta) and (not locked) and bool(pid and not _pid_alive(pid)),
+        "metadata": meta,
+    }
+
+
+@contextmanager
+def workspace_lock(workspace: Path, holder: str = "agent", timeout_seconds: float = 5.0):
+    """Advisory non-blocking-with-timeout exclusive lock guarding concurrent .laravel-migrate state mutations."""
+    ws = workspace.resolve()
+    mig = ws / ".laravel-migrate"
+    mig.mkdir(parents=True, exist_ok=True)
+    lock_file = mig / ".state.lock"
+    meta_file = mig / "progress" / "lock.json"
+    meta_file.parent.mkdir(parents=True, exist_ok=True)
+
+    fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    acquired = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise StateLockError(
+                        f"Workspace lock held by another active migration process ({lock_file})"
+                    )
+                time.sleep(0.02)
+        atomic_write_json(
+            meta_file,
+            {"pid": os.getpid(), "holder": holder, "acquired_at": utc_now()},
+        )
+        yield
+    finally:
+        if acquired:
+            try:
+                if meta_file.is_file():
+                    meta_file.unlink()
+            except OSError:
+                pass
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def save_state_locked(workspace: Path, mutator: Any, *, holder: str = "state_mutator", timeout_seconds: float = 5.0) -> dict[str, Any]:
+    """Mutate .laravel-migrate/state.json safely under exclusive lock with monotonic state_revision."""
+    ws = workspace.resolve()
+    with workspace_lock(ws, holder=holder, timeout_seconds=timeout_seconds):
+        state = load_state(ws)
+        mutator(state)
+        state["state_revision"] = int(state.get("state_revision") or 0) + 1
+        state["updated_at"] = utc_now()
+        atomic_write_json(ws / ".laravel-migrate" / "state.json", state)
+        return state
+
+
+def begin_feature_checkpoint(workspace: Path, feature_id: str, step_name: str, holder: str = "migrate") -> dict[str, Any]:
+    """M44: Record start of a migration step atomically with crash-recovery journal entry."""
+    ws = workspace.resolve()
+    journal_path = ws / ".laravel-migrate" / "progress" / "journal.jsonl"
+    now = utc_now()
+
+    def _mutate(st: dict[str, Any]) -> None:
+        target = st.get("active_target")
+        st.setdefault("features", {})[feature_id] = {
+            "status": "in_progress",
+            "target": target,
+            "notes": f"In progress: {step_name}",
+            "updated_at": now,
+        }
+        st["in_flight_checkpoint"] = {
+            "feature_id": feature_id,
+            "step": step_name,
+            "started_at": now,
+            "pid": os.getpid(),
+        }
+
+    st = save_state_locked(ws, _mutate, holder=holder)
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    with journal_path.open("a", encoding="utf-8") as jf:
+        jf.write(json.dumps({"event": "begin", "feature_id": feature_id, "step": step_name, "ts": now}) + "\n")
+        jf.flush()
+        os.fsync(jf.fileno())
+    return st
+
+
+def complete_feature_checkpoint(
+    workspace: Path,
+    feature_id: str,
+    step_name: str,
+    *,
+    status: str = "implemented",
+    notes: str | None = None,
+    holder: str = "migrate",
+) -> dict[str, Any]:
+    """M44: Complete an in-flight checkpoint atomically and clear crash recovery pointer."""
+    ws = workspace.resolve()
+    journal_path = ws / ".laravel-migrate" / "progress" / "journal.jsonl"
+    now = utc_now()
+
+    def _mutate(st: dict[str, Any]) -> None:
+        st.setdefault("features", {})[feature_id] = {
+            "status": status,
+            "target": st.get("active_target"),
+            "notes": notes or f"Completed step: {step_name}",
+            "updated_at": now,
+        }
+        if isinstance(st.get("in_flight_checkpoint"), dict) and st["in_flight_checkpoint"].get("feature_id") == feature_id:
+            st["in_flight_checkpoint"] = None
+
+    st = save_state_locked(ws, _mutate, holder=holder)
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    with journal_path.open("a", encoding="utf-8") as jf:
+        jf.write(json.dumps({"event": "complete", "feature_id": feature_id, "step": step_name, "status": status, "ts": now}) + "\n")
+        jf.flush()
+        os.fsync(jf.fileno())
+    return st
+
+
+def resume_from_crash(workspace: Path) -> dict[str, Any]:
+    """M44: Recover from an interrupted migration, clearing orphaned temp files/stale locks and reporting resume order."""
+    ws = workspace.resolve()
+    mig = ws / ".laravel-migrate"
+
+    cleaned_tmp: list[str] = []
+    for p in sorted(mig.glob(".state.json.*")):
+        if p.is_file():
+            try:
+                p.unlink()
+                cleaned_tmp.append(p.name)
+            except OSError:
+                pass
+
+    lock_info = inspect_workspace_lock(ws)
+    if lock_info["locked"]:
+        raise StateLockError("Cannot resume while active lock is still held by a running process.")
+
+    stale_lock_cleared = False
+    meta_file = mig / "progress" / "lock.json"
+    if lock_info["stale"] or meta_file.is_file():
+        try:
+            meta_file.unlink()
+            stale_lock_cleared = True
+        except OSError:
+            pass
+
+    def _clear_inflight(st: dict[str, Any]) -> None:
+        st["last_resumed_at"] = utc_now()
+
+    state = save_state_locked(ws, _clear_inflight, holder="crash_recovery")
+    features = state.get("features") or {}
+    active_target = state.get("active_target")
+    plan_order: list[str] = []
+    if active_target:
+        plan_p = mig / "plans" / str(active_target) / "plan.json"
+        if plan_p.is_file():
+            try:
+                plan_data = json.loads(plan_p.read_text(encoding="utf-8"))
+                plan_order = [str(f["feature_id"]) for f in (plan_data.get("features") or []) if f.get("feature_id")]
+            except (OSError, json.JSONDecodeError):
+                plan_order = []
+
+    all_ids = plan_order + [fid for fid in sorted(features) if fid not in plan_order]
+    completed = [fid for fid in all_ids if (features.get(fid) or {}).get("status") in ("implemented", "verified")]
+    interrupted = [fid for fid in all_ids if (features.get(fid) or {}).get("status") == "in_progress"]
+    in_flight = state.get("in_flight_checkpoint")
+    if isinstance(in_flight, dict) and in_flight.get("feature_id") and in_flight["feature_id"] not in interrupted and in_flight["feature_id"] not in completed:
+        interrupted.insert(0, str(in_flight["feature_id"]))
+    pending = [fid for fid in all_ids if fid not in completed and fid not in interrupted]
+
+    drift = check_source_drift(ws)
+    return {
+        "resumable": not drift.get("drifted", False),
+        "cleaned_temp_files": cleaned_tmp,
+        "stale_lock_cleared": stale_lock_cleared,
+        "completed_features": completed,
+        "interrupted_features": interrupted,
+        "pending_features": pending,
+        "next_feature_to_resume": (interrupted[0] if interrupted else (pending[0] if pending else None)),
+        "in_flight_checkpoint": in_flight,
+        "source_drift": drift,
+        "state_revision": state.get("state_revision", 1),
+    }
 
 
 def compute_source_fingerprint(source_dir: Path) -> dict[str, Any]:
@@ -1328,6 +1565,12 @@ def main(argv: list[str] | None = None) -> int:
     p_imp.add_argument("--boundary-id", required=True)
     p_imp.add_argument("--dest-name", help="Optional filename inside verification/imported/.")
 
+    p_res = sub.add_parser("resume", help="Recover from interrupted migration crash & return resume plan.")
+    p_res.add_argument("--workspace", default=".")
+
+    p_lck = sub.add_parser("lock-status", help="Inspect workspace concurrency lock status.")
+    p_lck.add_argument("--workspace", default=".")
+
     args = parser.parse_args(argv)
     ws = Path(args.workspace)
 
@@ -1430,6 +1673,10 @@ def main(argv: list[str] | None = None) -> int:
             boundary_id=args.boundary_id,
             dest_name=args.dest_name,
         )
+    elif args.command == "resume":
+        res = resume_from_crash(ws)
+    elif args.command == "lock-status":
+        res = inspect_workspace_lock(ws)
     else:
         return 1
 

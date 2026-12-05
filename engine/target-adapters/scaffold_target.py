@@ -412,9 +412,9 @@ def generate_from_audit(
             ]
             if has_numeric:
                 h_imps.append('\t"go.laravel.com/numeric"')
+            if writable_cols:
+                h_imps.extend(['\t"go.laravel.com/validation"', '\t"go.laravel.com/validation/rule"'])
             h_imps.extend([
-                '\t"go.laravel.com/validation"',
-                '\t"go.laravel.com/validation/rule"',
                 '\t"go.laravel.com/web"',
                 "",
                 f'\t"{mod_name}/models"',
@@ -462,46 +462,64 @@ def generate_from_audit(
                 *h_imps,
                 ")",
                 "",
-                f"type Store{m_name} struct {{",
-                *form_fields,
-                "}",
-                "",
-                f"func (f *Store{m_name}) Rules() validation.Rules {{",
-                "\treturn validation.For(f,",
-                *rule_lines,
-                "\t)",
-                "}",
-                "",
-                "func Index(r *web.Request) *web.Response {",
-                f'\titems, err := model.Query[models.{m_name}]().OrderBy("id").Get(r)',
-                "\tif err != nil {",
-                "\t\treturn web.Fail(err)",
-                "\t}",
-                "\tif items == nil {",
-                f"\t\titems = make([]models.{m_name}, 0)",
-                "\t}",
-                f'\treturn web.JSON(map[string]any{{"{tbl}": items}})',
-                "}",
-                "",
-                "func Store(r *web.Request) *web.Response {",
-                f"\tform, err := r.Validate[Store{m_name}]()",
-                "\tif err != nil {",
-                "\t\treturn web.Fail(err)",
-                "\t}",
-                "",
-                f"\tcreated, err := db.TransactionValue(r, func(ctx context.Context) (models.{m_name}, error) {{",
-                f"\t\titem := models.{m_name}{{{', '.join(assign_lines)}}}",
-                "\t\tif err := model.Create(ctx, &item); err != nil {",
-                f"\t\t\treturn models.{m_name}{{}}, err",
-                "\t\t}",
-                "\t\treturn item, nil",
-                "\t})",
-                "\tif err != nil {",
-                "\t\treturn web.Fail(err)",
-                "\t}",
-                "\treturn web.Created(created)",
-                "}",
             ]
+            if writable_cols:
+                h_lines.extend(
+                    [
+                        f"type Store{m_name} struct {{",
+                        *form_fields,
+                        "}",
+                        "",
+                        f"func (f *Store{m_name}) Rules() validation.Rules {{",
+                        "\treturn validation.For(f,",
+                        *rule_lines,
+                        "\t)",
+                        "}",
+                        "",
+                    ]
+                )
+            h_lines.extend(
+                [
+                    "func Index(r *web.Request) *web.Response {",
+                    f'\titems, err := model.Query[models.{m_name}]().OrderBy("id").Get(r)',
+                    "\tif err != nil {",
+                    "\t\treturn web.Fail(err)",
+                    "\t}",
+                    "\tif items == nil {",
+                    f"\t\titems = make([]models.{m_name}, 0)",
+                    "\t}",
+                    f'\treturn web.JSON(map[string]any{{"{tbl}": items}})',
+                    "}",
+                    "",
+                    "func Store(r *web.Request) *web.Response {",
+                ]
+            )
+            if writable_cols:
+                h_lines.extend(
+                    [
+                        f"\tform, err := r.Validate[Store{m_name}]()",
+                        "\tif err != nil {",
+                        "\t\treturn web.Fail(err)",
+                        "\t}",
+                        "",
+                    ]
+                )
+            h_lines.extend(
+                [
+                    f"\tcreated, err := db.TransactionValue(r, func(ctx context.Context) (models.{m_name}, error) {{",
+                    f"\t\titem := models.{m_name}{{{', '.join(assign_lines)}}}",
+                    "\t\tif err := model.Create(ctx, &item); err != nil {",
+                    f"\t\t\treturn models.{m_name}{{}}, err",
+                    "\t\t}",
+                    "\t\treturn item, nil",
+                    "\t})",
+                    "\tif err != nil {",
+                    "\t\treturn web.Fail(err)",
+                    "\t}",
+                    "\treturn web.Created(created)",
+                    "}",
+                ]
+            )
             out_h = h_dir / f"{pkg}.go"
             out_h.write_text("\n".join(h_lines) + "\n", encoding="utf-8")
             generated_files.append(out_h.relative_to(t_root).as_posix())
@@ -717,19 +735,32 @@ def generate_from_audit(
                 "",
                 f"use crate::models::{m_name};",
                 "",
-                f"#[laravel::input(fills = {m_name})]",
-                "#[validate(anyone)]",
-                f"pub struct Store{m_name} {{",
-                *input_fields,
-                "}",
-                "",
+            ])
+            if input_fields:
+                rh_lines.extend([
+                    f"#[laravel::input(fills = {m_name})]",
+                    "#[validate(anyone)]",
+                    f"pub struct Store{m_name} {{",
+                    *input_fields,
+                    "}",
+                    "",
+                ])
+            rh_lines.extend([
                 "pub async fn index() -> laravel::Result<Response> {",
                 f'    let items: Vec<{m_name}> = {m_name}::query().order_by("id").get().await?;',
                 f'    Ok(Json(json!({{ "{tbl}": items }})).into_response())',
                 "}",
                 "",
-                f"pub async fn store(Valid(form): Valid<Store{m_name}>) -> laravel::Result<Created<{m_name}>> {{",
-                f"    let item = db::transaction(async |_| create!({m_name} {{ ..form }}).await).await?;",
+                (
+                    f"pub async fn store(Valid(form): Valid<Store{m_name}>) -> laravel::Result<Created<{m_name}>> {{"
+                    if input_fields
+                    else f"pub async fn store() -> laravel::Result<Created<{m_name}>> {{"
+                ),
+                (
+                    f"    let item = db::transaction(async |_| create!({m_name} {{ ..form }}).await).await?;"
+                    if input_fields
+                    else f"    let item = db::transaction(async |_| create!({m_name} {{ .. }}).await).await?;"
+                ),
                 "    Ok(Created(item))",
                 "}",
             ])
@@ -807,6 +838,175 @@ def generate_from_audit(
         "generated_files": sorted(generated_files),
         "tables_migrated": sorted(app_tables.keys()),
     }
+
+
+def generate_sanctum_middleware(target_dir: Path | str, kind: str) -> dict[str, Any]:
+    """Generate native Go or Rust Sanctum `{id}|{plainText}` bearer persistence/revocation middleware."""
+    if kind not in ("go", "rust"):
+        raise ValueError(f"Unsupported target kind: {kind}")
+    t_root = Path(target_dir).resolve()
+    written: list[str] = []
+
+    if kind == "go":
+        mw_dir = t_root / "middleware"
+        mw_dir.mkdir(parents=True, exist_ok=True)
+        out = mw_dir / "sanctum.go"
+        out.write_text(
+            "\n".join(
+                [
+                    "package middleware",
+                    "",
+                    "import (",
+                    '\t"crypto/sha256"',
+                    '\t"crypto/subtle"',
+                    '\t"encoding/hex"',
+                    '\t"strconv"',
+                    '\t"strings"',
+                    "",
+                    '\t"go.laravel.com/db"',
+                    '\t"go.laravel.com/web"',
+                    ")",
+                    "",
+                    "type sanctumTokenRow struct {",
+                    '\tTokenableID int64  `db:"tokenable_id"`',
+                    '\tToken       string `db:"token"`',
+                    "}",
+                    "",
+                    "// RequireSanctumBearer authenticates Laravel Sanctum `{id}|{plainText}` tokens against personal_access_tokens.",
+                    "func RequireSanctumBearer() web.Middleware {",
+                    "\treturn web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {",
+                    '\t\tauthHdr := r.Header.Get("Authorization")',
+                    '\t\tif !strings.HasPrefix(authHdr, "Bearer ") {',
+                    '\t\t\treturn web.JSON(map[string]string{"message": "Unauthenticated."}).WithStatus(401)',
+                    "\t\t}",
+                    '\t\trawToken := strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))',
+                    '\t\tidPart, secret, ok := strings.Cut(rawToken, "|")',
+                    '\t\tif !ok || secret == "" {',
+                    '\t\t\treturn web.JSON(map[string]string{"message": "Unauthenticated."}).WithStatus(401)',
+                    "\t\t}",
+                    "\t\ttokenID, err := strconv.ParseInt(idPart, 10, 64)",
+                    "\t\tif err != nil || tokenID <= 0 {",
+                    '\t\t\treturn web.JSON(map[string]string{"message": "Unauthenticated."}).WithStatus(401)',
+                    "\t\t}",
+                    "\t\trow, err := db.SelectOne[sanctumTokenRow](",
+                    "\t\t\tr,",
+                    '\t\t\t"SELECT tokenable_id, token FROM personal_access_tokens WHERE id = ? AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)",',
+                    "\t\t\ttokenID,",
+                    "\t\t)",
+                    "\t\tif err != nil {",
+                    '\t\t\treturn web.JSON(map[string]string{"message": "Unauthenticated."}).WithStatus(401)',
+                    "\t\t}",
+                    "\t\tsum := sha256.Sum256([]byte(secret))",
+                    "\t\tdigest := hex.EncodeToString(sum[:])",
+                    "\t\tif subtle.ConstantTimeCompare([]byte(digest), []byte(strings.ToLower(row.Token))) != 1 {",
+                    '\t\t\treturn web.JSON(map[string]string{"message": "Unauthenticated."}).WithStatus(401)',
+                    "\t\t}",
+                    '\t\t_, _ = db.Exec(r, "UPDATE personal_access_tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?", tokenID)',
+                    "\t\treturn next(r)",
+                    "\t})",
+                    "}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        written.append(out.relative_to(t_root).as_posix())
+        gofmt = shutil.which("gofmt")
+        if gofmt:
+            subprocess.run([gofmt, "-w", str(out)], check=False, capture_output=True, text=True)
+    else:
+        mw_dir = t_root / "src" / "http" / "middleware"
+        mw_dir.mkdir(parents=True, exist_ok=True)
+        out = mw_dir / "sanctum.rs"
+        out.write_text(
+            "\n".join(
+                [
+                    "use laravel::db;",
+                    "use laravel::http::{Next, Request, Response, middleware};",
+                    "",
+                    "fn sha256_hex(input: &[u8]) -> String {",
+                    "    const K: [u32; 64] = [",
+                    "        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,",
+                    "        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,",
+                    "        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,",
+                    "        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,",
+                    "        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,",
+                    "        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,",
+                    "        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,",
+                    "        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,",
+                    "    ];",
+                    "    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];",
+                    "    let mut data = input.to_vec();",
+                    "    let bit_len = (data.len() as u64).wrapping_mul(8);",
+                    "    data.push(0x80);",
+                    "    while (data.len() % 64) != 56 { data.push(0); }",
+                    "    data.extend_from_slice(&bit_len.to_be_bytes());",
+                    "    for chunk in data.chunks_exact(64) {",
+                    "        let mut w = [0u32; 64];",
+                    "        for i in 0..16 {",
+                    "            w[i] = u32::from_be_bytes([chunk[i*4], chunk[i*4+1], chunk[i*4+2], chunk[i*4+3]]);",
+                    "        }",
+                    "        for i in 16..64 {",
+                    "            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);",
+                    "            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);",
+                    "            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);",
+                    "        }",
+                    "        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;",
+                    "        for i in 0..64 {",
+                    "            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);",
+                    "            let ch = (e & f) ^ ((!e) & g);",
+                    "            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);",
+                    "            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);",
+                    "            let maj = (a & b) ^ (a & c) ^ (b & c);",
+                    "            let t2 = s0.wrapping_add(maj);",
+                    "            hh = g; g = f; f = e; e = d.wrapping_add(t1);",
+                    "            d = c; c = b; b = a; a = t1.wrapping_add(t2);",
+                    "        }",
+                    "        for (acc, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) { *acc = acc.wrapping_add(v); }",
+                    "    }",
+                    '    h.iter().map(|v| format!("{v:08x}")).collect()',
+                    "}",
+                    "",
+                    "fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {",
+                    "    if a.len() != b.len() { return false; }",
+                    "    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0",
+                    "}",
+                    "",
+                    "#[middleware]",
+                    "pub async fn require_sanctum_bearer(request: Request, next: Next) -> laravel::Result<Response> {",
+                    '    let raw = request.header("authorization").unwrap_or("").trim();',
+                    '    let Some(token) = raw.strip_prefix("Bearer ").map(str::trim) else { laravel::abort!(401); };',
+                    "    let Some((id_str, secret)) = token.split_once('|') else { laravel::abort!(401); };",
+                    "    let Ok(token_id) = id_str.parse::<i64>() else { laravel::abort!(401); };",
+                    "    if token_id <= 0 || secret.is_empty() { laravel::abort!(401); }",
+                    "    let stored: Option<String> = db::query!(",
+                    '        "SELECT token FROM personal_access_tokens WHERE id = {token_id} AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)"',
+                    "    ).scalar::<String>().await?;",
+                    "    let Some(stored_hex) = stored else { laravel::abort!(401); };",
+                    "    let expected_hex = sha256_hex(secret.as_bytes());",
+                    "    if !constant_time_eq(expected_hex.as_bytes(), stored_hex.to_ascii_lowercase().as_bytes()) {",
+                    "        laravel::abort!(401);",
+                    "    }",
+                    '    let _ = db::query!("UPDATE personal_access_tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = {token_id}").update().await;',
+                    "    Ok(next.run(request).await)",
+                    "}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        written.append(out.relative_to(t_root).as_posix())
+        mod_rs = mw_dir / "mod.rs"
+        cur_mod = mod_rs.read_text(encoding="utf-8") if mod_rs.is_file() else ""
+        if "pub mod sanctum;" not in cur_mod:
+            cur_mod = (cur_mod.rstrip() + "\npub mod sanctum;\n").lstrip("\n")
+            mod_rs.write_text(cur_mod, encoding="utf-8")
+            written.append(mod_rs.relative_to(t_root).as_posix())
+        rustfmt = shutil.which("rustfmt")
+        if rustfmt:
+            subprocess.run([rustfmt, *[str(t_root / rel) for rel in written if rel.endswith(".rs")]], check=False, capture_output=True, text=True)
+
+    return {"kind": kind, "generated_files": sorted(written)}
 
 
 def main(argv: list[str] | None = None) -> int:
