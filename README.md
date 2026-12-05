@@ -72,9 +72,11 @@ laravel-migrate/
 
 ## Milestones
 
-- **M1 (Implemented)**: Multi-agent plugin foundation, workspace & Laravel source detection, official Go/Rust target verification, static Laravel source audit, persistent `.laravel-migrate/` state.
+- **M1 (Implemented)**: Multi-agent plugin foundation, workspace & Laravel source detection, official Go/Rust target verification, static Laravel source audit, persistent `.laravel-migrate/` state & source drift detection.
 - **M2 (Implemented)**: Framework Intelligence discovery (`AGENTS.md`, `.agents/skills/`, framework versions, conventions, validation commands).
-- **M3–M6 (Scaffolded / Next)**: Behaviour capture & action contracts, database snapshot/delta comparator, native Go & Rust migration execution pipelines, deployment generation & cutover runbooks.
+- **M3 (Implemented)**: Behaviour capture (`capture.py`), contract store (`contracts.py`), SQLite/schema database snapshot & delta comparator (`compare_database.py`), and differential HTTP replay runner (`runner.py`).
+- **M4–M5 (Implemented)**: Dependency-ordered framework-native planner & package compatibility matrix (`planner.py`), Go/Rust target reconciliation, quality gate runner, and PHP runtime independence verification (`adapter.py`).
+- **M6 (Implemented)**: Multi-stage Docker/Compose/systemd/worker/scheduler/rollback deployment generator & readiness verifier (`generator.py`) and final parity report aggregator (`parity_report.py`).
 
 ---
 

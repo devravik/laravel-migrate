@@ -20,32 +20,27 @@ Create an evidence-backed, framework-native migration plan for `--target=go` or 
 ## Execution Steps
 
 1. **Detect or prepare the target application**
-   - Check `.laravel-migrate/state.json` and sibling directories (`<app>-go` or `<app>-rust`).
-   - **Case A (Existing target detected)**: Verify official Laravel Go/Rust identity via `engine/project-discovery/discover.py`. Inspect existing handlers, models, routes, migrations, and config so nothing is blindly overwritten.
-   - **Case B (No target exists)**: Propose the sibling destination path (`../<app>-go` or `../<app>-rust`). If the user approves initialization now (or using `laravel new <name> --go` / `--rust`), initialize it via the official `laravel` CLI and record the exact path in `.laravel-migrate/state.json`.
+   - **Case A (Existing target detected)**: Verify official Laravel Go/Rust identity via `engine/project-discovery/discover.py` and inventory existing files via `engine/target-adapters/adapter.py inspect --target <target_path> --kind <go|rust>` so existing work is preserved.
+   - **Case B (No target exists)**: Propose the sibling path (`../<app>-go` or `../<app>-rust`). With user confirmation, initialize it using `laravel new <name> --go` or `--rust`, then register it via `state_manager.py set-target`.
 
 2. **Bootstrap Framework Intelligence (Mandatory)**
    Never guess target framework APIs from PHP Laravel or memory. Run:
    ```bash
    python3 <plugin-root>/engine/framework-intelligence/discover.py --target <target_path> --kind <go|rust> --output .laravel-migrate/framework-intelligence/<go|rust>
    ```
-   Read the generated snapshot AND the target project's live files:
-   - `<target_path>/AGENTS.md`
-   - `<target_path>/.agents/skills/*/SKILL.md`
-   - `skills/plan/references/go-capabilities.md` or `rust-capabilities.md`
-   - `targets/<go|rust>/discovery.md` and `architecture-rules.md`
+   Read `<target_path>/AGENTS.md`, `<target_path>/.agents/skills/*/SKILL.md`, `skills/plan/references/<go|rust>-capabilities.md`, and `targets/<go|rust>/{discovery,architecture-rules}.md`.
 
-3. **Two-stage planning per feature**
-   - **Stage A (Source Understanding)**: Map source controllers/routes, models, validation, policies, database transactions, jobs, events, and frontend pages from `.laravel-migrate/audit/inventory.json`.
-   - **Stage B (Target-Native Design)**: Design idiomatic Go or Rust implementations following Pragmatic SOLID (`references/pragmatic-solid.md`) and the target's native skills. Record which target `.agents/skills/` apply to each feature.
+3. **Generate deterministic plan & package compatibility matrix**
+   ```bash
+   python3 <plugin-root>/engine/migration-planner/planner.py \
+     --audit-dir .laravel-migrate/audit \
+     --framework-intel .laravel-migrate/framework-intelligence/<go|rust> \
+     --contracts-dir .laravel-migrate/contracts \
+     --target <go|rust> \
+     --target-path <target_path> \
+     --output .laravel-migrate/plans/<go|rust>
+   ```
+   Review `.laravel-migrate/plans/<go|rust>/plan.json` and `migration-plan.md`, refining Stage B target-native designs with `laravel-go-specialist` / `laravel-rust-specialist` and `database-analyst`.
 
-4. **Database continuity & package compatibility**
-   - Enforce database continuity (`references/database-equivalence.md`): preserve existing schema, keys, constraints, precision, and records.
-   - Flag PHP packages without direct framework equivalents (`package-compatibility-analyst`) and plan explicit native replacements or sidecar integrations.
-
-5. **Persist the migration plan**
-   Write `.laravel-migrate/plans/<go|rust>/migration-plan.md` and `plan.json` containing:
-   - Exact source and target paths + detected framework version
-   - Dependency-ordered feature backlog with `behaviour_contract` IDs, required parity checks, and mapped target skills
-   - Deployment & cutover considerations
-   Update `.laravel-migrate/state.json` via `state_manager.py`.
+4. **Confirm database continuity & package decisions**
+   Ensure existing tables, columns, keys, and precision are preserved (`references/database-equivalence.md`), and obtain explicit decisions for any `needs_review_or_unsupported` Composer packages.

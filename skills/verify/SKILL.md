@@ -18,26 +18,28 @@ Validate that the migrated target application compiles cleanly, passes native ch
 
 ## Verification Gates
 
-1. **Runtime & Dependency Independence**
-   - Verify the target compiles and runs without depending on `php` or `composer` at runtime (unless explicitly exempted in the plan).
-   - Confirm lockfiles (`go.sum` / `Cargo.lock`) match `.laravel-migrate/framework-intelligence/<target>/version.json`.
+1. **Native Build, Format, Lint, Tests & PHP Independence**
+   ```bash
+   python3 <plugin-root>/engine/target-adapters/adapter.py run-gates --target <target_path> --kind <go|rust> > .laravel-migrate/verification/native-gates.json
+   python3 <plugin-root>/engine/target-adapters/adapter.py check-php-independence --target <target_path>
+   ```
 
-2. **Native Build, Format, Lint & Tests**
-   Run the target's exact commands from `targets/<go|rust>/verification.md` and `<target_path>/AGENTS.md`:
-   - Go: `gofmt -l .`, `go vet ./...`, `go test ./...`
-   - Rust: `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`
-   - Frontend (if present): `npm run types:check`, `npm run check`, `npm run build`
+2. **Behavioural Contract Differential Replay** (against isolated local target server)
+   ```bash
+   python3 <plugin-root>/engine/differential-runner/runner.py --contracts-dir .laravel-migrate/contracts --target-url <target_url> --output .laravel-migrate/verification/differential-results.json
+   ```
 
-3. **Behavioural & Workflow Parity** (`references/behavioural-equivalence.md`)
-   - Compare HTTP status codes, JSON/HTML payload shapes, validation error structures, auth/403/401 boundaries, redirects, headers, and side effects (queued jobs, emails, events) against captured contracts in `.laravel-migrate/contracts/`.
+3. **Database Continuity & Delta Parity** (isolated clones only)
+   - Capture baseline & post-action snapshots with `scripts/snapshot-database.sh` or `scripts/capture-database.py`.
+   - Compare schemas and transitions with `scripts/compare-database.py compare-schemas` and `scripts/compare-database.py compare-deltas`, saving summary to `.laravel-migrate/verification/database-parity.json`.
 
-4. **Database Continuity & Delta Parity** (`references/database-equivalence.md`)
-   - Verify target schema compatibility with the source schema (tables, columns, types, nullability, defaults, keys, constraints, indexes).
-   - Compare post-action database state transitions on isolated test databases.
+4. **Deployment Readiness & Cutover Audit**
+   ```bash
+   python3 <plugin-root>/engine/deployment-generator/generator.py verify --target <target_path> > .laravel-migrate/verification/deployment-check.json
+   ```
 
-5. **Security & Deployment Readiness** (`references/security-rules.md`, `references/deployment-requirements.md`)
-   - Verify auth, authorization policies, tenant scoping, CSRF/session handling, mass-assignment/validation, and secret hygiene.
-   - Verify `deployment/` artifacts (Dockerfile/systemd, workers, scheduler, health checks, rollback runbook, cutover checklist).
-
-6. **Persist Parity Report**
-   Write `.laravel-migrate/reports/parity-report.md` and update `.laravel-migrate/state.json`. Require explicit user approval before any production cutover or deployment.
+5. **Aggregate Final Parity Report**
+   ```bash
+   python3 <plugin-root>/engine/reporting/parity_report.py --workspace .
+   ```
+   Review `.laravel-migrate/reports/parity-report.md` and require explicit developer approval before any production cutover or deployment.
