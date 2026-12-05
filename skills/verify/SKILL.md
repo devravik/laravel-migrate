@@ -20,26 +20,32 @@ Validate that the migrated target application compiles cleanly, passes native ch
 
 1. **Native Build, Format, Lint, Tests & PHP Independence**
    ```bash
-   python3 <plugin-root>/engine/target-adapters/adapter.py run-gates --target <target_path> --kind <go|rust> > .laravel-migrate/verification/native-gates.json
+   python3 <plugin-root>/engine/target-adapters/adapter.py run-gates --target <target_path> --kind <go|rust> --output .laravel-migrate/verification/native-gates.json
    python3 <plugin-root>/engine/target-adapters/adapter.py check-php-independence --target <target_path>
    ```
 
-2. **Behavioural Contract Differential Replay** (against isolated local target server)
+2. **Behavioural Contract Differential Replay** (against isolated local target server / CLI)
    ```bash
    python3 <plugin-root>/engine/differential-runner/runner.py --contracts-dir .laravel-migrate/contracts --target-url <target_url> --output .laravel-migrate/verification/differential-results.json
    ```
 
 3. **Database Continuity & Delta Parity** (isolated clones only)
    - Capture baseline & post-action snapshots with `scripts/snapshot-database.sh` or `scripts/capture-database.py`.
-   - Compare schemas and transitions with `scripts/compare-database.py compare-schemas` and `scripts/compare-database.py compare-deltas`, saving summary to `.laravel-migrate/verification/database-parity.json`.
+   - Compare schemas and transitions in one step:
+     ```bash
+     python3 <plugin-root>/scripts/compare-database.py compare-all \
+       --source-before <src_before.json> --source-after <src_after.json> \
+       --target-before <tgt_before.json> --target-after <tgt_after.json> \
+       --output .laravel-migrate/verification/database-parity.json
+     ```
 
 4. **Deployment Readiness & Cutover Audit**
    ```bash
-   python3 <plugin-root>/engine/deployment-generator/generator.py verify --target <target_path> > .laravel-migrate/verification/deployment-check.json
+   python3 <plugin-root>/engine/deployment-generator/generator.py verify --target <target_path> --output .laravel-migrate/verification/deployment-check.json
    ```
 
-5. **Aggregate Final Parity Report**
+5. **Aggregate Final Parity Report & Reconcile State**
    ```bash
-   python3 <plugin-root>/engine/reporting/parity_report.py --workspace .
+   python3 <plugin-root>/engine/reporting/parity_report.py --workspace . --update-state
    ```
    Review `.laravel-migrate/reports/parity-report.md` and require explicit developer approval before any production cutover or deployment.

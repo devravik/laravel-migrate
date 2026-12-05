@@ -172,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     p_gates = sub.add_parser("run-gates", help="Run native Go/Rust format, lint, and test gates.")
     p_gates.add_argument("--target", required=True)
     p_gates.add_argument("--kind", required=True, choices=["go", "rust"])
+    p_gates.add_argument("--output", help="Optional JSON output file path.")
 
     args = parser.parse_args(argv)
     if args.command == "inspect":
@@ -184,7 +185,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["independent"] else 1
 
     res = run_native_quality_gates(Path(args.target), args.kind)
-    print(json.dumps(res, indent=2))
+    encoded = json.dumps(res, indent=2) + "\n"
+    if args.output:
+        out_p = Path(args.output)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(encoded, encoding="utf-8")
+    print(encoded.strip())
     return 0 if res["overall_status"] == "passed" else 1
 
 

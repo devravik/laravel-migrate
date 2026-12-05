@@ -133,16 +133,38 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertEqual(gen2["written"], [])
             self.assertIn("Dockerfile", gen2["skipped_existing"])
 
-            dep_check = deploy_mod.verify_deployment(go_app)
-            self.assertTrue(dep_check["ready"])
-            (mig / "verification" / "deployment-check.json").write_text(
-                json.dumps(dep_check), encoding="utf-8"
+            dep_out = mig / "verification" / "deployment-check.json"
+            rc_dep = deploy_mod.main(["verify", "--target", str(go_app), "--output", str(dep_out)])
+            self.assertEqual(rc_dep, 0)
+            self.assertTrue(json.loads(dep_out.read_text(encoding="utf-8"))["ready"])
+
+            # Simulate native gates + differential contract results and verify --update-state reconciliation
+            (mig / "verification" / "native-gates.json").write_text(
+                json.dumps({"overall_status": "passed"}), encoding="utf-8"
+            )
+            (mig / "verification" / "differential-results.json").write_text(
+                json.dumps(
+                    {
+                        "overall_status": "verified",
+                        "results": [
+                            {"contract_id": "auth.1", "feature": "auth", "status": "verified"},
+                            {"contract_id": "orders.1", "feature": "orders", "status": "failed"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (mig / "verification" / "database-parity.json").write_text(
+                json.dumps({"compatible": True, "parity": True}), encoding="utf-8"
             )
 
-            # Parity report aggregation
-            state_mod.update_feature(ws, "auth", "verified", target="go")
-            report = report_mod.build_parity_report(ws)
+            report = report_mod.build_parity_report(ws, update_state=True)
             self.assertEqual(report["gates"]["deployment_readiness"], "verified")
+            self.assertEqual(report["reconciled_from_contracts"]["auth"], "verified")
+            self.assertEqual(report["reconciled_from_contracts"]["orders"], "failed")
+            reloaded_state = state_mod.load_state(ws)
+            self.assertEqual(reloaded_state["features"]["auth"]["status"], "verified")
+            self.assertEqual(reloaded_state["features"]["orders"]["status"], "failed")
             self.assertTrue((mig / "reports" / "parity-report.md").is_file())
 
 

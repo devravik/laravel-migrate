@@ -246,6 +246,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ver = sub.add_parser("verify", help="Verify deployment readiness & PHP independence.")
     p_ver.add_argument("--target", required=True)
+    p_ver.add_argument("--output", help="Optional JSON output file path.")
 
     args = parser.parse_args(argv)
     if args.command == "generate":
@@ -260,7 +261,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     res = verify_deployment(Path(args.target))
-    print(json.dumps(res, indent=2))
+    encoded = json.dumps(res, indent=2) + "\n"
+    if args.output:
+        out_p = Path(args.output)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(encoded, encoding="utf-8")
+    print(encoded.strip())
     return 0 if res["ready"] else 1
 
 

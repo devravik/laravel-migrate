@@ -514,6 +514,13 @@ def main(argv: list[str] | None = None) -> int:
     p_delta.add_argument("--target-after", required=True)
     p_delta.add_argument("--output")
 
+    p_all = sub.add_parser("compare-all", help="Compare both schema continuity and before/after deltas.")
+    p_all.add_argument("--source-before", required=True)
+    p_all.add_argument("--source-after", required=True)
+    p_all.add_argument("--target-before", required=True)
+    p_all.add_argument("--target-after", required=True)
+    p_all.add_argument("--output")
+
     args = parser.parse_args(argv)
     if args.command == "snapshot-sqlite":
         snap = snapshot_sqlite(Path(args.db), Path(args.output))
@@ -559,14 +566,28 @@ def main(argv: list[str] | None = None) -> int:
     ta = json.loads(Path(args.target_after).read_text(encoding="utf-8"))
     s_delta = compute_delta(sb, sa)
     t_delta = compute_delta(tb, ta)
-    res = compare_deltas(s_delta, t_delta)
+    delta_res = compare_deltas(s_delta, t_delta)
+
+    if args.command == "compare-all":
+        schema_res = compare_schemas(sa.get("schema", {}), ta.get("schema", {}))
+        res: dict[str, Any] = {
+            "compatible": schema_res["compatible"],
+            "parity": delta_res["parity"],
+            "schema": schema_res,
+            "deltas": delta_res,
+        }
+        ok = schema_res["compatible"] and delta_res["parity"]
+    else:
+        res = delta_res
+        ok = delta_res["parity"]
+
     encoded = json.dumps(res, indent=2) + "\n"
     if args.output:
         out_p = Path(args.output)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(encoded, encoding="utf-8")
     print(encoded.strip())
-    return 0 if res["parity"] else 1
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

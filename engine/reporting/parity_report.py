@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M6 Final Parity Report Aggregator."""
+"""M6 Final Parity Report Aggregator & State Reconciler."""
 
 from __future__ import annotations
 
@@ -8,6 +8,11 @@ import json
 import sys
 from pathlib import Path
 from typing import Any
+
+ENGINE_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ENGINE_DIR / "checkpoint-manager"))
+
+from state_manager import update_feature  # noqa: E402
 
 
 def _load_optional(path: Path) -> dict[str, Any] | None:
@@ -19,7 +24,45 @@ def _load_optional(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def build_parity_report(workspace: Path, output_dir: Path | None = None) -> dict[str, Any]:
+def _reconcile_feature_statuses(
+    diff: dict[str, Any] | None,
+    component_statuses: dict[str, str],
+) -> dict[str, str]:
+    """Derive honest per-feature verification statuses from contract & global gates."""
+    if not diff or not diff.get("results"):
+        return {}
+
+    by_feature: dict[str, set[str]] = {}
+    for item in diff.get("results", []):
+        feat = str(item.get("feature") or "core")
+        by_feature.setdefault(feat, set()).add(str(item.get("status") or "unverified"))
+
+    global_failed = (
+        component_statuses["native_gates"] == "failed"
+        or component_statuses["database_parity"] == "failed"
+    )
+    global_blocked = component_statuses["native_gates"] == "blocked"
+
+    reconciled: dict[str, str] = {}
+    for feat, statuses in sorted(by_feature.items()):
+        if "failed" in statuses or global_failed:
+            reconciled[feat] = "failed"
+        elif "blocked" in statuses or global_blocked:
+            reconciled[feat] = "blocked"
+        elif statuses == {"verified"} and component_statuses["native_gates"] in ("passed", "verified"):
+            reconciled[feat] = "verified"
+        elif "verified" in statuses or "partially_verified" in statuses:
+            reconciled[feat] = "partially_verified"
+        else:
+            reconciled[feat] = "unverified"
+    return reconciled
+
+
+def build_parity_report(
+    workspace: Path,
+    output_dir: Path | None = None,
+    update_state: bool = False,
+) -> dict[str, Any]:
     """Aggregate audit, framework intelligence, gates, contracts, and deployment into a parity report."""
     ws = workspace.resolve()
     mig = ws / ".laravel-migrate"
@@ -40,6 +83,16 @@ def build_parity_report(workspace: Path, output_dir: Path | None = None) -> dict
         "deployment_readiness": (dep or {}).get("status", "unverified"),
     }
 
+    reconciled = _reconcile_feature_statuses(diff, component_statuses)
+    if update_state and (mig / "state.json").is_file():
+        for feat_id, st in reconciled.items():
+            state = update_feature(
+                ws,
+                feat_id,
+                st,
+                notes="Reconciled by parity_report.py",
+            )
+
     vals = set(component_statuses.values())
     if "failed" in vals:
         overall = "failed"
@@ -59,6 +112,7 @@ def build_parity_report(workspace: Path, output_dir: Path | None = None) -> dict
         "overall_status": overall,
         "gates": component_statuses,
         "features": state.get("features", {}),
+        "reconciled_from_contracts": reconciled,
     }
 
     md_lines = [
@@ -99,11 +153,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build final parity and readiness report.")
     parser.add_argument("--workspace", default=".")
     parser.add_argument("--output")
+    parser.add_argument(
+        "--update-state",
+        action="store_true",
+        help="Reconcile per-feature verification statuses back into .laravel-migrate/state.json.",
+    )
     args = parser.parse_args(argv)
 
     rep = build_parity_report(
         Path(args.workspace),
         Path(args.output) if args.output else None,
+        update_state=args.update_state,
     )
     print(json.dumps({"overall_status": rep["overall_status"], "gates": rep["gates"]}, indent=2))
     return 0

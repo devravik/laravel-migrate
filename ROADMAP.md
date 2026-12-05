@@ -75,6 +75,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - End-to-end test verifies multi-step authenticated flow (`login -> protected endpoint -> logout`) and CLI parity against mock/local servers.
 
 ### 5. CLI Consistency & Seamless `/laravel-migrate:verify` Aggregation
+- **Status**: `[x]` Completed — added `--output` flags to `adapter.py run-gates` and `generator.py verify`, added `compare-all` in `compare_database.py`, added `--update-state` reconciliation in `parity_report.py`, and updated `skills/verify/SKILL.md`.
 - **Priority**: Medium
 - **Target Files**:
   - `engine/target-adapters/adapter.py`
