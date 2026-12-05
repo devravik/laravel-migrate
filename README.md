@@ -6,7 +6,7 @@
 
 **Local, agent-driven migration toolkit for porting existing Laravel PHP applications to native Laravel Go or Laravel Rust with deterministic analysis, gated planning, and multi-layer verification.**
 
-[![CI](https://github.com/devravik/laravel-migration/actions/workflows/ci.yml/badge.svg)](https://github.com/devravik/laravel-migration/actions/workflows/ci.yml)
+[![CI](https://github.com/devravik/laravel-migrate/actions/workflows/ci.yml/badge.svg)](https://github.com/devravik/laravel-migrate/actions/workflows/ci.yml)
 [![skills.sh](https://img.shields.io/badge/skills.sh-npx%20skills%20add-black?logo=npm)](https://skills.sh/)
 [![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Antigravity%20%7C%20Gemini%20%7C%20Hermes%20%7C%20Codex%20%7C%20Cursor-blue)](#install-on-any-coding-agent)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -39,7 +39,7 @@ Asking an AI coding assistant to *"rewrite my Laravel app in Go or Rust"* looks 
 
 ```bash
 # Universal install via skills.sh (Claude Code, Cursor, Codex, OpenCode, etc.)
-npx skills add devravik/laravel-migration
+npx skills add devravik/laravel-migrate
 ```
 
 <details>
@@ -138,7 +138,7 @@ Enforced at the workflow hook layer by [safety-guard.py](hooks/scripts/safety-gu
 
 | Runtime | Discovery & Hooks | Setup |
 | :--- | :--- | :--- |
-| **`skills.sh` CLI** | `skills/{audit,plan,migrate,verify}/SKILL.md` | `npx skills add devravik/laravel-migration` |
+| **`skills.sh` CLI** | `skills/{audit,plan,migrate,verify}/SKILL.md` | `npx skills add devravik/laravel-migrate` |
 | **Claude Code** | `.claude-plugin/plugin.json`, `skills/`, `agents/`, `hooks/hooks.json` | `claude plugin install /path/to/laravel-migrate` |
 | **Antigravity (AGY)** | `plugin.json`, `skills/`, `agents/`, `rules/AGENTS.md`, `hooks.json` | `agy plugin install /path/to/laravel-migrate` |
 | **Gemini CLI** | `gemini-extension.json`, `GEMINI.md`, `skills/`, `commands/` | `gemini extensions install /path/to/laravel-migrate` |
@@ -214,6 +214,6 @@ agy plugin validate .
 
 - **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, PR requirements, and required checks.
 - **Code of Conduct**: All contributors must follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
-- **Security Policy**: Report vulnerabilities privately via [SECURITY.md](SECURITY.md) / [GitHub Security Advisories](https://github.com/devravik/laravel-migration/security/advisories/new).
+- **Security Policy**: Report vulnerabilities privately via [SECURITY.md](SECURITY.md) / [GitHub Security Advisories](https://github.com/devravik/laravel-migrate/security/advisories/new).
 - **Changelog**: See [CHANGELOG.md](CHANGELOG.md) for release notes (`v0.1.0`).
 - **License**: MIT — see [LICENSE](LICENSE).

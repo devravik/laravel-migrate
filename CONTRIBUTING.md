@@ -28,8 +28,8 @@ Thank you for contributing to **Laravel Migrate**! This project provides a deter
 ### Clone & Branch
 
 ```bash
-git clone https://github.com/devravik/laravel-migration.git
-cd laravel-migration
+git clone https://github.com/devravik/laravel-migrate.git
+cd laravel-migrate
 git checkout -b feat/your-change
 ```
 

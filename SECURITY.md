@@ -17,7 +17,7 @@ Only the latest state on the `main` branch receives security updates and fixes:
 
 Instead, use GitHub's private Security Advisory channel:
 
-- https://github.com/devravik/laravel-migration/security/advisories/new
+- https://github.com/devravik/laravel-migrate/security/advisories/new
 
 Include as much detail as possible:
 

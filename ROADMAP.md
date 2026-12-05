@@ -95,20 +95,20 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - `skills/{audit,plan,migrate,verify}/SKILL.md`
   - `scripts/` / `README.md`
 - **Scope**:
-  - Ensure skills installed standalone via `npx skills add devravik/laravel-migration` gracefully locate or bootstrap the `laravel-migrate` engine/scripts if `<plugin-root>/engine` is not adjacent to the copied `SKILL.md` directory.
+  - Ensure skills installed standalone via `npx skills add devravik/laravel-migrate` gracefully locate or bootstrap the `laravel-migrate` engine/scripts if `<plugin-root>/engine` is not adjacent to the copied `SKILL.md` directory.
   - Document both plugin installation and `npx skills add` workflow clearly.
 - **Acceptance Criteria**:
   - Skills provide deterministic fallback instructions when invoked outside a full plugin directory.
 
 ### 7. GitHub Actions CI & Remote Release
-- **Status**: `[x]` Completed - added `.github/workflows/ci.yml` (`bash -n` + `unittest`), pushed `main` to `origin`, and verified `npx skills add devravik/laravel-migration --list`.
+- **Status**: `[x]` Completed - added `.github/workflows/ci.yml` (`bash -n` + `unittest`), pushed `main` to `origin`, and verified `npx skills add devravik/laravel-migrate --list`.
 - **Priority**: Medium
 - **Target Files**:
   - `.github/workflows/ci.yml`
   - `README.md`
 - **Scope**:
   - Add CI workflow running `python3 -m unittest discover -s tests -p "test_*.py" -v`, JSON/TOML validation, and shell script syntax checks (`bash -n`).
-  - Push local commits (`main`) to `git@github.com:devravik/laravel-migration.git` and verify public `skills.sh` discovery (`npx skills add devravik/laravel-migration --list`).
+  - Push local commits (`main`) to `git@github.com:devravik/laravel-migrate.git` and verify public `skills.sh` discovery (`npx skills add devravik/laravel-migrate --list`).
 - **Acceptance Criteria**:
   - CI passes on `main`, and `skills.sh` / `npx skills add` resolves all skills cleanly.
 
