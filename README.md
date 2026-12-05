@@ -98,7 +98,7 @@ flowchart LR
 
 ## Implemented Toolkit Capabilities
 
-Structured analysis, planning, safety enforcement, and verification components wired directly to deterministic Python CLI modules (`58` automated unit, integration, and real-toolchain E2E tests across Python, Go, and Rust CI jobs):
+Structured analysis, planning, safety enforcement, and verification components wired directly to deterministic Python CLI modules (`61` automated unit, integration, live Postgres/Docker, live PHP interop, and real-toolchain E2E tests across 4 CI jobs):
 
 - **Deep PHP Subsystem Extraction & Route Coverage**
   - Scans `routes/**/*.php` recursively (plus nested route folders, grouped/prefixed/middleware routes, `Route::resource` / `apiResource`, and optional `--run-artisan` live `route:list`/`about`/`schedule:list`/`event:list`/`composer show` reconciliation tagging `discovered_from_source` vs `registered_at_runtime` vs `not_resolved`), FormRequest rules, Policies, Gates (`Gate::define`, `Gate::before`), Spatie RBAC (`HasRoles`), Artisan commands, scheduled tasks, Mailables, Notifications, Blade views, Observers, Event-Listener bindings, queues, Broadcast channels, Flysystem/S3 disks, and external payment/email/SMS/OAuth integration sandbox metadata.
@@ -187,6 +187,7 @@ laravel-migrate/
 ├── CONTRIBUTING.md                          # Contributor workflow & local validation checklist
 ├── CODE_OF_CONDUCT.md                       # Contributor Covenant v2.1
 ├── SECURITY.md                              # Vulnerability disclosure & safety boundaries
+├── CHANGELOG.md                             # Version history and milestone release notes
 └── tests/                                   # Automated unit, integration & E2E tests
 ```
 
@@ -213,4 +214,5 @@ agy plugin validate .
 - **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, PR requirements, and required checks.
 - **Code of Conduct**: All contributors must follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 - **Security Policy**: Report vulnerabilities privately via [SECURITY.md](SECURITY.md) / [GitHub Security Advisories](https://github.com/devravik/laravel-migration/security/advisories/new).
+- **Changelog**: See [CHANGELOG.md](CHANGELOG.md) for release notes (`v0.1.0`).
 - **License**: MIT — see [LICENSE](LICENSE).
