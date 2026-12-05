@@ -179,7 +179,7 @@ laravel-migrate/
 │   ├── database-comparator/compare_database.py # SQLite/Postgres/MySQL schema, delta & migrations
 │   ├── differential-runner/runner.py        # Strict HTTP/JSON/header/CLI parity runner
 │   ├── migration-planner/planner.py         # Dependency-ordered planner & compatibility matrix
-│   ├── target-adapters/{adapter,security_scan}.py # Native quality gates, PHP scan & security scan
+│   ├── target-adapters/{adapter,scaffold_target,security_scan}.py # Code/migration generator, native gates & security scan
 │   ├── deployment-generator/generator.py    # Docker, Compose, systemd, workers, cron & cutover docs
 │   └── reporting/parity_report.py           # Parity report & Compatibility Ledger aggregator
 ├── scripts/                                 # CLI wrappers, DB snapshotting & install-agents.sh
