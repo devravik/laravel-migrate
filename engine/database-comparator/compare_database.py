@@ -35,23 +35,30 @@ def snapshot_sqlite(db_path: Path, output_path: Path | None = None) -> dict[str,
 
         schema: dict[str, Any] = {}
         data: dict[str, list[dict[str, Any]]] = {}
+        db_objects: dict[str, Any] = {"views": {}, "triggers": {}, "procedures": {}, "unsupported": []}
         for tbl in table_names:
-            cols_raw = conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()
+            cols_raw = conn.execute(f'PRAGMA table_xinfo("{tbl}")').fetchall()
+            # hidden == 1 are hidden rowid pseudocolumns; 0 = normal, 2 = virtual generated, 3 = stored generated
+            visible_cols = [c for c in cols_raw if int(c["hidden"] if "hidden" in c.keys() else 0) != 1]
             fks_raw = conn.execute(f'PRAGMA foreign_key_list("{tbl}")').fetchall()
             idx_raw = conn.execute(f'PRAGMA index_list("{tbl}")').fetchall()
 
-            columns = {
-                c["name"]: {
+            columns: dict[str, Any] = {}
+            for c in visible_cols:
+                hidden_flag = int(c["hidden"] if "hidden" in c.keys() else 0)
+                col_entry: dict[str, Any] = {
                     "type": str(c["type"] or "").upper(),
                     "notnull": bool(c["notnull"]),
                     "default": c["dflt_value"],
                     "pk": int(c["pk"]),
                 }
-                for c in cols_raw
-            }
+                if hidden_flag in (2, 3):
+                    col_entry["generated"] = True
+                columns[c["name"]] = col_entry
+
             pks = [
                 c["name"]
-                for c in sorted((c for c in cols_raw if c["pk"] > 0), key=lambda x: x["pk"])
+                for c in sorted((c for c in visible_cols if c["pk"] > 0), key=lambda x: x["pk"])
             ]
             fks = sorted(
                 [
@@ -88,6 +95,8 @@ def snapshot_sqlite(db_path: Path, output_path: Path | None = None) -> dict[str,
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
             ).fetchone()
             tbl_sql = str(tbl_sql_row["sql"] or "") if tbl_sql_row else ""
+            if re.match(r"^\s*CREATE\s+VIRTUAL\s+TABLE\b", tbl_sql, re.IGNORECASE):
+                db_objects["unsupported"].append({"kind": "virtual_table", "name": tbl})
             checks = sorted(
                 re.sub(r"\s+", " ", c.strip())
                 for c in re.findall(r"CHECK\s*\(([^)]+)\)", tbl_sql, re.IGNORECASE)
@@ -110,7 +119,6 @@ def snapshot_sqlite(db_path: Path, output_path: Path | None = None) -> dict[str,
             ).fetchall()
             data[tbl] = [dict(r) for r in rows]
 
-        db_objects = {"views": {}, "triggers": {}, "procedures": {}, "unsupported": []}
         for obj_row in conn.execute(
             "SELECT type, name, sql FROM sqlite_master WHERE type IN ('view', 'trigger') ORDER BY name"
         ).fetchall():
@@ -159,13 +167,16 @@ def _normalize_default(val: Any) -> str | None:
 def compare_schemas(
     source_schema: dict[str, Any],
     target_schema: dict[str, Any],
+    allowed_extra_tables: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Compare source and target schemas strictly (columns, defaults, indexes, checks, views, triggers)."""
+    """Compare source and target schemas strictly (tables, columns, defaults, indexes, checks, views, triggers)."""
     src_tables = {k for k in source_schema.keys() if not k.startswith("__")}
     tgt_tables = {k for k in target_schema.keys() if not k.startswith("__")}
 
     missing_tables = sorted(src_tables - tgt_tables)
     extra_tables = sorted(tgt_tables - src_tables)
+    allowed_extra = set(allowed_extra_tables or [])
+    unexpected_extra_tables = sorted(set(extra_tables) - allowed_extra)
     table_diffs: dict[str, Any] = {}
 
     for tbl in sorted(src_tables & tgt_tables):
@@ -182,6 +193,11 @@ def compare_schemas(
             for prop in ("type", "notnull", "pk"):
                 if s_c.get(prop) != t_c.get(prop):
                     diffs[prop] = {"source": s_c.get(prop), "target": t_c.get(prop)}
+            if bool(s_c.get("generated", False)) != bool(t_c.get("generated", False)):
+                diffs["generated"] = {
+                    "source": bool(s_c.get("generated", False)),
+                    "target": bool(t_c.get("generated", False)),
+                }
             s_def = _normalize_default(s_c.get("default"))
             t_def = _normalize_default(t_c.get("default"))
             if s_def != t_def:
@@ -230,7 +246,7 @@ def compare_schemas(
         for item in obj_bag.get("unsupported") or []:
             unverified_objects.append({"side": side_label, **dict(item)})
 
-    has_diff = bool(missing_tables or table_diffs or object_diffs)
+    has_diff = bool(missing_tables or unexpected_extra_tables or table_diffs or object_diffs)
     if has_diff:
         status = "failed"
     elif unverified_objects:
@@ -243,6 +259,9 @@ def compare_schemas(
         "compatible": compatible,
         "status": status,
         "missing_tables": missing_tables,
+        "extra_tables": extra_tables,
+        "unexpected_extra_tables": unexpected_extra_tables,
+        "allowed_extra_tables": sorted(allowed_extra & set(extra_tables)),
         "extra_tables": extra_tables,
         "table_diffs": table_diffs,
         "object_diffs": object_diffs,
@@ -354,6 +373,20 @@ def _split_top_level_commas(body: str) -> list[str]:
     return items
 
 
+def _extract_fk_actions(clause: str) -> tuple[str, str]:
+    """Extract normalized (on_update, on_delete) FK actions from a SQL clause."""
+    on_update = "NO ACTION"
+    on_delete = "NO ACTION"
+    act_pat = r"(CASCADE|SET\s+NULL|SET\s+DEFAULT|RESTRICT|NO\s+ACTION)"
+    up_m = re.search(rf"\bON\s+UPDATE\s+{act_pat}", clause, re.IGNORECASE)
+    if up_m:
+        on_update = re.sub(r"\s+", " ", up_m.group(1).strip().upper())
+    del_m = re.search(rf"\bON\s+DELETE\s+{act_pat}", clause, re.IGNORECASE)
+    if del_m:
+        on_delete = re.sub(r"\s+", " ", del_m.group(1).strip().upper())
+    return on_update, on_delete
+
+
 def _normalize_sql_type(raw_type: str) -> str:
     t = re.sub(r"\s+", " ", raw_type.strip()).upper()
     aliases = {
@@ -416,7 +449,7 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
                 if pk_m:
                     pks.extend(_strip_ident(c) for c in pk_m.group(1).split(","))
                 fk_m = re.search(
-                    r"FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+([^\s(]+)\s*\(([^)]+)\)",
+                    r"FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+([^\s(]+)\s*\(([^)]+)\)(.*)$",
                     entry,
                     re.IGNORECASE,
                 )
@@ -424,13 +457,14 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
                     from_col = _strip_ident(fk_m.group(1))
                     ref_tbl = _strip_ident(fk_m.group(2))
                     to_col = _strip_ident(fk_m.group(3))
+                    on_update, on_delete = _extract_fk_actions(fk_m.group(4))
                     fks.append(
                         {
                             "from": from_col,
                             "table": ref_tbl,
                             "to": to_col,
-                            "on_update": "NO ACTION",
-                            "on_delete": "NO ACTION",
+                            "on_update": on_update,
+                            "on_delete": on_delete,
                         }
                     )
                 uq_m = re.search(r"\bUNIQUE\s+(?:KEY\s+|INDEX\s+)?(?:[`\"]?[A-Za-z0-9_]+[`\"]?\s*)?\(([^)]+)\)", entry, re.IGNORECASE)
@@ -468,6 +502,22 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
             }
             if columns[col_name]["pk"] and col_name not in pks:
                 pks.append(col_name)
+            inline_fk_m = re.search(
+                r"\bREFERENCES\s+([^\s(]+)\s*\(([^)]+)\)(.*)$",
+                rest,
+                re.IGNORECASE,
+            )
+            if inline_fk_m:
+                on_update, on_delete = _extract_fk_actions(inline_fk_m.group(3))
+                fks.append(
+                    {
+                        "from": col_name,
+                        "table": _strip_ident(inline_fk_m.group(1)),
+                        "to": _strip_ident(inline_fk_m.group(2)),
+                        "on_update": on_update,
+                        "on_delete": on_delete,
+                    }
+                )
 
         for idx, pk_col in enumerate(pks, start=1):
             if pk_col in columns:
@@ -524,19 +574,20 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
                     schema[tbl]["columns"][pk_col]["notnull"] = True
 
     alter_fk_re = re.compile(
-        r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)\s+ADD\s+CONSTRAINT\s+[^\s]+\s+FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+([^\s(]+)\s*\(([^)]+)\)",
+        r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)\s+ADD\s+CONSTRAINT\s+[^\s]+\s+FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+([^\s(]+)\s*\(([^)]+)\)([^;]*)",
         re.IGNORECASE,
     )
     for m in alter_fk_re.finditer(sql_text):
         tbl = _strip_ident(m.group(1))
         if tbl in schema:
+            on_update, on_delete = _extract_fk_actions(m.group(5))
             schema[tbl]["foreign_keys"].append(
                 {
                     "from": _strip_ident(m.group(2)),
                     "table": _strip_ident(m.group(3)),
                     "to": _strip_ident(m.group(4)),
-                    "on_update": "NO ACTION",
-                    "on_delete": "NO ACTION",
+                    "on_update": on_update,
+                    "on_delete": on_delete,
                 }
             )
             schema[tbl]["foreign_keys"].sort(key=lambda x: (x["from"], x["table"], x["to"]))
@@ -544,31 +595,284 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
     return schema
 
 
+POSTGRES_CATALOG_SQL = """
+SELECT json_build_object(
+  'tables', (
+    SELECT COALESCE(json_object_agg(t.table_name, json_build_object(
+      'columns', (
+        SELECT COALESCE(json_object_agg(c.column_name, json_build_object(
+          'type', UPPER(c.data_type || CASE WHEN c.character_maximum_length IS NOT NULL THEN '(' || c.character_maximum_length || ')' ELSE '' END),
+          'notnull', (c.is_nullable = 'NO'),
+          'default', c.column_default,
+          'pk', COALESCE((SELECT kcu.ordinal_position FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = t.table_schema AND tc.table_name = t.table_name AND kcu.column_name = c.column_name LIMIT 1), 0),
+          'generated', (c.is_generated = 'ALWAYS')
+        ) ORDER BY c.ordinal_position), '{}'::json)
+        FROM information_schema.columns c
+        WHERE c.table_schema = t.table_schema AND c.table_name = t.table_name
+      ),
+      'foreign_keys', (
+        SELECT COALESCE(json_agg(json_build_object(
+          'from', kcu.column_name,
+          'table', ccu.table_name,
+          'to', ccu.column_name,
+          'on_update', rc.update_rule,
+          'on_delete', rc.delete_rule
+        ) ORDER BY kcu.column_name, ccu.table_name), '[]'::json)
+        FROM information_schema.table_constraints tc
+        JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+        JOIN information_schema.referential_constraints rc ON tc.constraint_name = rc.constraint_name AND tc.table_schema = rc.constraint_schema
+        JOIN information_schema.constraint_column_usage ccu ON rc.unique_constraint_name = ccu.constraint_name AND rc.unique_constraint_schema = ccu.constraint_schema
+        WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = t.table_schema AND tc.table_name = t.table_name
+      ),
+      'indexes', (
+        SELECT COALESCE(json_agg(json_build_object(
+          'name', idx_cls.relname,
+          'unique', ix.indisunique,
+          'columns', ARRAY(SELECT a.attname FROM unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) JOIN pg_attribute a ON a.attrelid = tbl_cls.oid AND a.attnum = k.attnum ORDER BY k.ord)
+        ) ORDER BY idx_cls.relname), '[]'::json)
+        FROM pg_class tbl_cls
+        JOIN pg_namespace ns ON ns.oid = tbl_cls.relnamespace
+        JOIN pg_index ix ON ix.indrelid = tbl_cls.oid AND NOT ix.indisprimary
+        JOIN pg_class idx_cls ON idx_cls.oid = ix.indexrelid
+        WHERE ns.nspname = t.table_schema AND tbl_cls.relname = t.table_name
+      ),
+      'check_constraints', (
+        SELECT COALESCE(json_agg(cc.check_clause ORDER BY cc.constraint_name), '[]'::json)
+        FROM information_schema.table_constraints tc
+        JOIN information_schema.check_constraints cc ON tc.constraint_name = cc.constraint_name AND tc.constraint_schema = cc.constraint_schema
+        WHERE tc.constraint_type = 'CHECK' AND tc.table_schema = t.table_schema AND tc.table_name = t.table_name AND cc.check_clause NOT LIKE '%IS NOT NULL'
+      )
+    )), '{}'::json)
+    FROM information_schema.tables t
+    WHERE t.table_schema = 'public' AND t.table_type = 'BASE TABLE'
+  ),
+  'views', (
+    SELECT COALESCE(json_object_agg(viewname, regexp_replace(trim(definition), '\\s+', ' ', 'g')), '{}'::json)
+    FROM pg_views WHERE schemaname = 'public'
+  ),
+  'triggers', (
+    SELECT COALESCE(json_object_agg(trigger_name, regexp_replace(trim(action_statement), '\\s+', ' ', 'g')), '{}'::json)
+    FROM information_schema.triggers WHERE trigger_schema = 'public'
+  ),
+  'procedures', (
+    SELECT COALESCE(json_object_agg(routine_name, routine_type), '{}'::json)
+    FROM information_schema.routines WHERE routine_schema = 'public'
+  ),
+  'extensions', (
+    SELECT COALESCE(json_agg(extname ORDER BY extname), '[]'::json)
+    FROM pg_extension WHERE extname != 'plpgsql'
+  )
+);
+""".strip()
+
+
+MYSQL_CATALOG_SQL = """
+SELECT JSON_OBJECT(
+  'tables', (
+    SELECT COALESCE(JSON_OBJECTAGG(t.TABLE_NAME, JSON_OBJECT(
+      'columns', (
+        SELECT COALESCE(JSON_OBJECTAGG(c.COLUMN_NAME, JSON_OBJECT(
+          'type', UPPER(c.COLUMN_TYPE),
+          'notnull', (c.IS_NULLABLE = 'NO'),
+          'default', c.COLUMN_DEFAULT,
+          'pk', IF(c.COLUMN_KEY = 'PRI', 1, 0),
+          'generated', (c.EXTRA LIKE '%GENERATED%')
+        )), JSON_OBJECT())
+        FROM information_schema.COLUMNS c
+        WHERE c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
+      ),
+      'views', (SELECT COUNT(*) FROM information_schema.VIEWS v WHERE v.TABLE_SCHEMA = t.TABLE_SCHEMA)
+    )), JSON_OBJECT())
+    FROM information_schema.TABLES t
+    WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE'
+  )
+);
+""".strip()
+
+
+def _normalize_catalog_columns(raw_cols: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    columns: dict[str, Any] = {}
+    pk_pairs: list[tuple[int, str]] = []
+    for col_name, col_meta in (raw_cols or {}).items():
+        if not isinstance(col_meta, dict):
+            continue
+        pk_ord = int(col_meta.get("pk") or 0)
+        entry: dict[str, Any] = {
+            "type": _normalize_sql_type(str(col_meta.get("type") or "")),
+            "notnull": bool(col_meta.get("notnull")),
+            "default": col_meta.get("default"),
+            "pk": pk_ord,
+        }
+        if col_meta.get("generated"):
+            entry["generated"] = True
+        columns[col_name] = entry
+        if pk_ord > 0:
+            pk_pairs.append((pk_ord, col_name))
+    pks = [name for _, name in sorted(pk_pairs)]
+    return columns, pks
+
+
+def parse_postgres_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Normalize JSON catalog introspection output from PostgreSQL into canonical schema."""
+    schema: dict[str, Any] = {}
+    for tbl, meta in sorted((catalog.get("tables") or {}).items()):
+        if not isinstance(meta, dict):
+            continue
+        columns, pks = _normalize_catalog_columns(meta.get("columns") or {})
+        fks = sorted(
+            [
+                {
+                    "from": str(f["from"]),
+                    "table": _strip_ident(str(f["table"])),
+                    "to": str(f["to"]),
+                    "on_update": str(f.get("on_update") or "NO ACTION").upper(),
+                    "on_delete": str(f.get("on_delete") or "NO ACTION").upper(),
+                }
+                for f in (meta.get("foreign_keys") or [])
+                if isinstance(f, dict)
+            ],
+            key=lambda x: (x["from"], x["table"], x["to"]),
+        )
+        indexes = sorted(
+            [
+                {
+                    "name": str(ix.get("name") or ""),
+                    "columns": [str(c) for c in (ix.get("columns") or [])],
+                    "unique": bool(ix.get("unique")),
+                }
+                for ix in (meta.get("indexes") or [])
+                if isinstance(ix, dict)
+            ],
+            key=lambda x: (x["unique"], tuple(x["columns"]), x["name"]),
+        )
+        checks = sorted(re.sub(r"\s+", " ", str(c).strip()) for c in (meta.get("check_constraints") or []))
+        schema[tbl] = {
+            "columns": columns,
+            "primary_key": pks,
+            "foreign_keys": fks,
+            "indexes": indexes,
+            "check_constraints": checks,
+            "dialect": "pgsql",
+        }
+
+    db_objects = {
+        "views": {str(k): re.sub(r"\s+", " ", str(v).strip()) for k, v in (catalog.get("views") or {}).items()},
+        "triggers": {str(k): re.sub(r"\s+", " ", str(v).strip()) for k, v in (catalog.get("triggers") or {}).items()},
+        "procedures": dict(catalog.get("procedures") or {}),
+        "unsupported": [{"kind": "extension", "name": str(ext)} for ext in (catalog.get("extensions") or [])],
+    }
+    if any(db_objects.values()):
+        schema["__objects__"] = db_objects
+    return schema
+
+
+def parse_mysql_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Normalize JSON catalog introspection output from MySQL/MariaDB into canonical schema."""
+    schema: dict[str, Any] = {}
+    for tbl, meta in sorted((catalog.get("tables") or {}).items()):
+        if not isinstance(meta, dict):
+            continue
+        columns, pks = _normalize_catalog_columns(meta.get("columns") or {})
+        fks = sorted(
+            [
+                {
+                    "from": str(f["from"]),
+                    "table": _strip_ident(str(f["table"])),
+                    "to": str(f["to"]),
+                    "on_update": str(f.get("on_update") or "NO ACTION").upper(),
+                    "on_delete": str(f.get("on_delete") or "NO ACTION").upper(),
+                }
+                for f in (meta.get("foreign_keys") or [])
+                if isinstance(f, dict)
+            ],
+            key=lambda x: (x["from"], x["table"], x["to"]),
+        )
+        indexes = sorted(
+            [
+                {
+                    "name": str(ix.get("name") or ""),
+                    "columns": [str(c) for c in (ix.get("columns") or [])],
+                    "unique": bool(ix.get("unique")),
+                }
+                for ix in (meta.get("indexes") or [])
+                if isinstance(ix, dict)
+            ],
+            key=lambda x: (x["unique"], tuple(x["columns"]), x["name"]),
+        )
+        checks = sorted(re.sub(r"\s+", " ", str(c).strip()) for c in (meta.get("check_constraints") or []))
+        schema[tbl] = {
+            "columns": columns,
+            "primary_key": pks,
+            "foreign_keys": fks,
+            "indexes": indexes,
+            "check_constraints": checks,
+            "dialect": "mysql",
+        }
+    db_objects = {
+        "views": {str(k): re.sub(r"\s+", " ", str(v).strip()) for k, v in (catalog.get("views") or {}).items()},
+        "triggers": {str(k): re.sub(r"\s+", " ", str(v).strip()) for k, v in (catalog.get("triggers") or {}).items()},
+        "procedures": dict(catalog.get("procedures") or {}),
+        "unsupported": list(catalog.get("unsupported") or []),
+    }
+    if any(db_objects.values()):
+        schema["__objects__"] = db_objects
+    return schema
+
+
 def snapshot_postgres(dsn: str, output_path: Path | None = None) -> dict[str, Any]:
-    """Capture schema and row JSON snapshot from an isolated PostgreSQL DB via pg_dump & psql."""
+    """Capture consistent repeatable-read catalog schema and row JSON snapshot from PostgreSQL."""
     for tool in ("pg_dump", "psql"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"Required PostgreSQL CLI '{tool}' not installed")
 
-    ddl = subprocess.run(
-        ["pg_dump", "--schema-only", "--no-owner", "--no-privileges", dsn],
+    cat_raw = subprocess.run(
+        ["psql", dsn, "-X", "-t", "-A", "-c", POSTGRES_CATALOG_SQL],
         capture_output=True,
         text=True,
-        check=True,
-    ).stdout
-    schema = parse_sql_ddl_schema(ddl, dialect="pgsql")
-    data: dict[str, list[dict[str, Any]]] = {}
-    for tbl, meta in sorted(schema.items()):
-        pks = meta.get("primary_key") or []
-        order_by = f" ORDER BY {', '.join(pks)}" if pks else ""
-        sql = f"SELECT COALESCE(json_agg(t), '[]'::json) FROM (SELECT * FROM {tbl}{order_by}) t;"
-        out = subprocess.run(
-            ["psql", dsn, "-t", "-A", "-c", sql],
+        check=False,
+    )
+    schema: dict[str, Any] = {}
+    if cat_raw.returncode == 0 and cat_raw.stdout.strip():
+        try:
+            schema = parse_postgres_catalog(json.loads(cat_raw.stdout.strip()))
+        except json.JSONDecodeError:
+            schema = {}
+
+    if not schema:
+        ddl = subprocess.run(
+            ["pg_dump", "--schema-only", "--no-owner", "--no-privileges", dsn],
             capture_output=True,
             text=True,
             check=True,
-        ).stdout.strip()
-        data[tbl] = json.loads(out or "[]")
+        ).stdout
+        schema = parse_sql_ddl_schema(ddl, dialect="pgsql")
+
+    tables_sorted = sorted(k for k in schema.keys() if not k.startswith("__"))
+    data: dict[str, list[dict[str, Any]]] = {tbl: [] for tbl in tables_sorted}
+    if tables_sorted:
+        sql_lines = ["BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;"]
+        for tbl in tables_sorted:
+            meta = schema[tbl]
+            pks = meta.get("primary_key") or []
+            order_by = f" ORDER BY {', '.join(pks)}" if pks else ""
+            sql_lines.append(f"SELECT '__LARAVEL_MIGRATE_TBL__:{tbl}';")
+            sql_lines.append(f"SELECT row_to_json(t) FROM (SELECT * FROM \"{tbl}\"{order_by}) t;")
+        sql_lines.append("COMMIT;")
+        out = subprocess.run(
+            ["psql", dsn, "-X", "-t", "-A", "-c", "\n".join(sql_lines)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        cur_tbl: str | None = None
+        for line in out.splitlines():
+            line_s = line.strip()
+            if not line_s:
+                continue
+            if line_s.startswith("__LARAVEL_MIGRATE_TBL__:"):
+                cur_tbl = line_s.split(":", 1)[1]
+            elif cur_tbl is not None and line_s.startswith("{"):
+                data.setdefault(cur_tbl, []).append(json.loads(line_s))
 
     snap = {"schema_version": 1, "driver": "pgsql", "schema": schema, "data": data}
     if output_path:
@@ -578,39 +882,69 @@ def snapshot_postgres(dsn: str, output_path: Path | None = None) -> dict[str, An
 
 
 def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None) -> dict[str, Any]:
-    """Capture schema and row snapshot from an isolated MySQL/MariaDB database via mysqldump & mysql."""
+    """Capture consistent snapshot schema and JSON-encoded row data from MySQL/MariaDB."""
     for tool in ("mysqldump", "mysql"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"Required MySQL CLI '{tool}' not installed")
 
     ddl = subprocess.run(
-        ["mysqldump", "--no-data", "--skip-comments", dsn_or_db],
+        ["mysqldump", "--single-transaction", "--no-data", "--skip-comments", dsn_or_db],
         capture_output=True,
         text=True,
         check=True,
     ).stdout
     schema = parse_sql_ddl_schema(ddl, dialect="mysql")
-    data: dict[str, list[dict[str, Any]]] = {}
-    for tbl, meta in sorted(schema.items()):
-        cols = list((meta.get("columns") or {}).keys())
-        pks = meta.get("primary_key") or []
-        order_by = f" ORDER BY {', '.join(pks)}" if pks else ""
+
+    # Enrich/override columns & generated flags from live information_schema when available
+    cat_raw = subprocess.run(
+        ["mysql", "--batch", "--raw", "-N", dsn_or_db, "-e", MYSQL_CATALOG_SQL],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if cat_raw.returncode == 0 and cat_raw.stdout.strip():
+        try:
+            live_schema = parse_mysql_catalog(json.loads(cat_raw.stdout.strip()))
+            for tbl, live_meta in live_schema.items():
+                if tbl in schema:
+                    schema[tbl]["columns"] = live_meta["columns"] or schema[tbl]["columns"]
+                else:
+                    schema[tbl] = live_meta
+        except json.JSONDecodeError:
+            pass
+
+    tables_sorted = sorted(k for k in schema.keys() if not k.startswith("__"))
+    data: dict[str, list[dict[str, Any]]] = {tbl: [] for tbl in tables_sorted}
+    if tables_sorted:
+        sql_parts = [
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;",
+            "START TRANSACTION;",
+        ]
+        for tbl in tables_sorted:
+            meta = schema[tbl]
+            cols = list((meta.get("columns") or {}).keys())
+            pks = meta.get("primary_key") or []
+            order_by = f" ORDER BY {', '.join(f'`{pk}`' for pk in pks)}" if pks else ""
+            kv_args = ", ".join(f"'{c}', `{c}`" for c in cols)
+            sql_parts.append(f"SELECT '__LARAVEL_MIGRATE_TBL__:{tbl}';")
+            if kv_args:
+                sql_parts.append(f"SELECT JSON_OBJECT({kv_args}) FROM `{tbl}`{order_by};")
+        sql_parts.append("COMMIT;")
         out = subprocess.run(
-            ["mysql", "--batch", "--raw", dsn_or_db, "-e", f"SELECT * FROM `{tbl}`{order_by}"],
+            ["mysql", "--batch", "--raw", "-N", dsn_or_db, "-e", " ".join(sql_parts)],
             capture_output=True,
             text=True,
             check=True,
         ).stdout
-        lines = out.splitlines()
-        if len(lines) <= 1:
-            data[tbl] = []
-        else:
-            headers = lines[0].split("\t") if lines else cols
-            rows = []
-            for line in lines[1:]:
-                vals = [None if v == "NULL" else v for v in line.split("\t")]
-                rows.append(dict(zip(headers, vals)))
-            data[tbl] = rows
+        cur_tbl = None
+        for line in out.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith("__LARAVEL_MIGRATE_TBL__:"):
+                cur_tbl = s.split(":", 1)[1]
+            elif cur_tbl is not None and s.startswith("{"):
+                data.setdefault(cur_tbl, []).append(json.loads(s))
 
     snap = {"schema_version": 1, "driver": "mysql", "schema": schema, "data": data}
     if output_path:
@@ -722,8 +1056,9 @@ def compare_applied_migrations(
     target_snapshot: dict[str, Any],
     source_file_ids: list[str] | None = None,
     table_name: str = "migrations",
+    ignore_batch: bool = False,
 ) -> dict[str, Any]:
-    """Compare applied rows in `migrations` table between source PHP DB and target DB."""
+    """Compare applied rows in `migrations` table (identity, ordering, extra rows, batch parity)."""
     src_rows = extract_applied_migrations(source_snapshot, table_name=table_name)
     tgt_rows = extract_applied_migrations(target_snapshot, table_name=table_name)
     src_ids = [r["migration"] for r in src_rows]
@@ -735,6 +1070,16 @@ def compare_applied_migrations(
     extra_in_target_db = [m for m in tgt_ids if m not in src_set]
     order_preserved = [m for m in src_ids if m in tgt_set] == [m for m in tgt_ids if m in src_set]
 
+    src_batches = {r["migration"]: r.get("batch") for r in src_rows}
+    tgt_batches = {r["migration"]: r.get("batch") for r in tgt_rows}
+    batch_mismatches: list[dict[str, Any]] = []
+    for mig in src_ids:
+        if mig in tgt_set:
+            sb = src_batches.get(mig)
+            tb = tgt_batches.get(mig)
+            if (sb is not None or tb is not None) and sb != tb:
+                batch_mismatches.append({"migration": mig, "source_batch": sb, "target_batch": tb})
+
     unrecorded_source_files: list[str] = []
     if source_file_ids:
         unrecorded_source_files = [m for m in source_file_ids if m not in tgt_set]
@@ -742,8 +1087,10 @@ def compare_applied_migrations(
     compatible = (
         bool(src_ids)
         and not missing_in_target_db
+        and not extra_in_target_db
         and order_preserved
         and not unrecorded_source_files
+        and (ignore_batch or not batch_mismatches)
     )
     return {
         "compatible": compatible,
@@ -752,6 +1099,7 @@ def compare_applied_migrations(
         "target_applied": tgt_ids,
         "missing_in_target_db": missing_in_target_db,
         "extra_in_target_db": extra_in_target_db,
+        "batch_mismatches": batch_mismatches,
         "unrecorded_source_files": unrecorded_source_files,
         "order_preserved": order_preserved,
     }
@@ -781,6 +1129,7 @@ def main(argv: list[str] | None = None) -> int:
     p_schema = sub.add_parser("compare-schemas", help="Compare source vs target schema snapshots.")
     p_schema.add_argument("--source", required=True)
     p_schema.add_argument("--target", required=True)
+    p_schema.add_argument("--allow-extra-table", action="append", default=[], help="Explicitly permitted target-only table name.")
     p_schema.add_argument("--output")
 
     p_delta = sub.add_parser("compare-deltas", help="Compare source vs target before/after transitions.")
@@ -795,6 +1144,7 @@ def main(argv: list[str] | None = None) -> int:
     p_all.add_argument("--source-after", required=True)
     p_all.add_argument("--target-before", required=True)
     p_all.add_argument("--target-after", required=True)
+    p_all.add_argument("--allow-extra-table", action="append", default=[], help="Explicitly permitted target-only table name.")
     p_all.add_argument("--output")
 
     p_mig = sub.add_parser("compare-migrations", help="Compare chronological migration history between PHP and Go/Rust.")
@@ -809,6 +1159,7 @@ def main(argv: list[str] | None = None) -> int:
     p_app.add_argument("--target", required=True)
     p_app.add_argument("--source-dir")
     p_app.add_argument("--table", default="migrations")
+    p_app.add_argument("--ignore-batch", action="store_true", help="Do not fail on migration batch number drift.")
     p_app.add_argument("--output")
 
     args = parser.parse_args(argv)
@@ -841,7 +1192,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "compare-schemas":
         s = json.loads(Path(args.source).read_text(encoding="utf-8"))
         t = json.loads(Path(args.target).read_text(encoding="utf-8"))
-        res = compare_schemas(s.get("schema", s), t.get("schema", t))
+        res = compare_schemas(
+            s.get("schema", s),
+            t.get("schema", t),
+            allowed_extra_tables=args.allow_extra_table,
+        )
         encoded = json.dumps(res, indent=2) + "\n"
         if args.output:
             out_p = Path(args.output)
@@ -878,6 +1233,7 @@ def main(argv: list[str] | None = None) -> int:
             t_snap,
             source_file_ids=src_file_ids,
             table_name=args.table,
+            ignore_batch=args.ignore_batch,
         )
         encoded = json.dumps(res, indent=2) + "\n"
         if args.output:
@@ -896,7 +1252,11 @@ def main(argv: list[str] | None = None) -> int:
     delta_res = compare_deltas(s_delta, t_delta)
 
     if args.command == "compare-all":
-        schema_res = compare_schemas(sa.get("schema", {}), ta.get("schema", {}))
+        schema_res = compare_schemas(
+            sa.get("schema", {}),
+            ta.get("schema", {}),
+            allowed_extra_tables=args.allow_extra_table,
+        )
         res: dict[str, Any] = {
             "compatible": schema_res["compatible"],
             "parity": delta_res["parity"],

@@ -55,11 +55,48 @@ def _detect_toolchain_and_assets(target_dir: Path, kind: str) -> dict[str, Any]:
                 rust_version = m.group(1)
 
     has_package_json = (target_dir / "package.json").is_file()
+    if (target_dir / "pnpm-lock.yaml").is_file():
+        pkg_manager = "pnpm"
+        pkg_copy = "COPY package.json pnpm-lock.yaml ./\n"
+        pkg_install = "RUN corepack enable && pnpm install --frozen-lockfile\n"
+        pkg_build = "RUN pnpm run build\n"
+    elif (target_dir / "yarn.lock").is_file():
+        pkg_manager = "yarn"
+        pkg_copy = "COPY package.json yarn.lock ./\n"
+        pkg_install = "RUN corepack enable && yarn install --frozen-lockfile\n"
+        pkg_build = "RUN yarn build\n"
+    elif (target_dir / "bun.lockb").is_file() or (target_dir / "bun.lock").is_file():
+        pkg_manager = "bun"
+        pkg_copy = "COPY package.json bun.lock* ./\n"
+        pkg_install = "RUN npm install -g bun && bun install --frozen-lockfile\n"
+        pkg_build = "RUN bun run build\n"
+    elif (target_dir / "package-lock.json").is_file():
+        pkg_manager = "npm"
+        pkg_copy = "COPY package.json package-lock.json ./\n"
+        pkg_install = "RUN npm ci\n"
+        pkg_build = "RUN npm run build\n"
+    else:
+        pkg_manager = "npm"
+        pkg_copy = "COPY package.json ./\n"
+        pkg_install = "RUN npm install\n"
+        pkg_build = "RUN npm run build\n"
+
+    cgo_enabled = "0"
+    if kind == "go" and (target_dir / "go.mod").is_file():
+        gomod_text = (target_dir / "go.mod").read_text(encoding="utf-8", errors="replace")
+        if "mattn/go-sqlite3" in gomod_text or "CGO_ENABLED=1" in gomod_text:
+            cgo_enabled = "1"
+
     runtime_dirs = [d for d in ("resources", "database", "config", "public") if (target_dir / d).is_dir()]
     return {
         "go_version": go_version,
         "rust_version": rust_version,
         "has_package_json": has_package_json,
+        "pkg_manager": pkg_manager,
+        "pkg_copy": pkg_copy,
+        "pkg_install": pkg_install,
+        "pkg_build": pkg_build,
+        "cgo_enabled": cgo_enabled,
         "runtime_dirs": runtime_dirs,
     }
 
@@ -70,31 +107,55 @@ def _render_dockerfile(
     toolchain: dict[str, Any] | None = None,
     has_vite: bool = False,
 ) -> str:
-    tc = toolchain or {"go_version": "1.25", "rust_version": "1.85", "has_package_json": False, "runtime_dirs": []}
+    tc = toolchain or {
+        "go_version": "1.25",
+        "rust_version": "1.85",
+        "has_package_json": False,
+        "pkg_manager": "npm",
+        "pkg_copy": "COPY package.json package-lock.json* ./\n",
+        "pkg_install": "RUN npm ci\n",
+        "pkg_build": "RUN npm run build\n",
+        "cgo_enabled": "0",
+        "runtime_dirs": [],
+    }
     asset_stage = ""
     copy_vite = ""
     if has_vite and tc.get("has_package_json"):
         asset_stage = (
             "FROM node:22-bookworm-slim AS frontend\n"
             "WORKDIR /app\n"
-            "COPY package.json package-lock.json* ./\n"
-            "RUN npm ci\n"
-            "COPY . .\n"
-            "RUN npm run build\n\n"
+            + tc.get("pkg_copy", "COPY package.json ./\n")
+            + tc.get("pkg_install", "RUN npm install\n")
+            + "COPY . .\n"
+            + tc.get("pkg_build", "RUN npm run build\n")
+            + "\n"
         )
         copy_vite = "COPY --from=frontend /app/public/build ./public/build\n"
 
     if kind == "go":
+        cgo = tc.get("cgo_enabled", "0")
+        cgo_builder_setup = (
+            "RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && rm -rf /var/lib/apt/lists/*\n"
+            if cgo == "1"
+            else ""
+        )
+        runtime_base = (
+            "FROM debian:bookworm-slim\n"
+            "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*\n"
+            if cgo == "1"
+            else "FROM gcr.io/distroless/base-debian12\n"
+        )
         return (
             asset_stage
             + f"FROM golang:{tc['go_version']}-bookworm AS builder\n"
             "WORKDIR /app\n"
-            "COPY go.mod go.sum* ./\n"
+            + cgo_builder_setup
+            + "COPY go.mod go.sum* ./\n"
             "RUN go mod download\n"
             "COPY . .\n"
-            f"RUN CGO_ENABLED=0 go build -o /out/{app_name} .\n\n"
-            "FROM gcr.io/distroless/base-debian12\n"
-            "WORKDIR /app\n"
+            f"RUN CGO_ENABLED={cgo} go build -o /out/{app_name} .\n\n"
+            + runtime_base
+            + "WORKDIR /app\n"
             f"COPY --from=builder /out/{app_name} /usr/local/bin/{app_name}\n"
             + copy_vite
             + "EXPOSE 8080\n"
@@ -203,16 +264,43 @@ def _render_env_example(
     return "\n".join(lines) + "\n"
 
 
-def _render_ci_workflow(kind: str, app_name: str) -> str:
+def _render_ci_workflow(
+    kind: str,
+    app_name: str,
+    toolchain: dict[str, Any] | None = None,
+    has_vite: bool = False,
+) -> str:
+    tc = toolchain or {"go_version": "1.25", "has_package_json": False, "pkg_manager": "npm"}
+    frontend_job = ""
+    if has_vite and tc.get("has_package_json"):
+        pm = tc.get("pkg_manager", "npm")
+        if pm == "pnpm":
+            install_step = "      - run: corepack enable && pnpm install --frozen-lockfile\n      - run: pnpm run build\n"
+        elif pm == "yarn":
+            install_step = "      - run: corepack enable && yarn install --frozen-lockfile\n      - run: yarn build\n"
+        elif pm == "bun":
+            install_step = "      - uses: oven-sh/setup-bun@v2\n      - run: bun install --frozen-lockfile\n      - run: bun run build\n"
+        elif Path("package-lock.json").is_file() or "npm ci" in tc.get("pkg_install", ""):
+            install_step = "      - run: npm ci\n      - run: npm run build\n"
+        else:
+            install_step = "      - run: npm install\n      - run: npm run build\n"
+        frontend_job = (
+            "  frontend:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "      - uses: actions/setup-node@v4\n        with:\n          node-version: '22'\n"
+            + install_step
+        )
+
     if kind == "go":
         return (
             f"name: {app_name}-ci\n\n"
             "on:\n  push:\n    branches: [main]\n  pull_request:\n\n"
             "jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n"
             "      - uses: actions/checkout@v4\n"
-            "      - uses: actions/setup-go@v5\n        with:\n          go-version: '1.26'\n"
+            f"      - uses: actions/setup-go@v5\n        with:\n          go-version: '{tc['go_version']}'\n"
             "      - run: go vet ./...\n"
             "      - run: go test -race ./...\n"
+            + frontend_job
         )
     return (
         f"name: {app_name}-ci\n\n"
@@ -223,6 +311,7 @@ def _render_ci_workflow(kind: str, app_name: str) -> str:
         "      - run: cargo fmt --all -- --check\n"
         "      - run: cargo clippy --all-targets -- -D warnings\n"
         "      - run: cargo test\n"
+        + frontend_job
     )
 
 
@@ -374,7 +463,7 @@ def generate_deployment_artifacts(
             'URL="${1:-http://127.0.0.1:8080/up}"\n'
             'curl -fsS --max-time 5 "${URL}"\n'
         ),
-        "ci/ci.yml": _render_ci_workflow(kind, app_name),
+        "ci/ci.yml": _render_ci_workflow(kind, app_name, toolchain=toolchain, has_vite=has_vite),
         "cutover-checklist.md": _render_cutover_checklist(
             app_name=app_name,
             kind=kind,
@@ -484,6 +573,7 @@ def verify_deployment(
 
     missing_required_env_keys: list[str] = []
     expected_subcommands: dict[str, bool] = {}
+    has_audit_routes = False
     if audit_inventory_json and audit_inventory_json.is_file() and env_ex.is_file():
         inv = json.loads(audit_inventory_json.read_text(encoding="utf-8"))
         enc = ((inv.get("data_compatibility") or {}).get("encryption")) or {}
@@ -492,8 +582,18 @@ def verify_deployment(
                 missing_required_env_keys.append("APP_KEY")
         expected_subcommands["queues_expected"] = bool(inv.get("job_details"))
         expected_subcommands["schedules_expected"] = bool(inv.get("schedules"))
+        has_audit_routes = bool(inv.get("routes"))
 
     observability = _scan_observability(root, dep_dir)
+    missing_entrypoints: list[str] = []
+    if audit_inventory_json and audit_inventory_json.is_file():
+        if has_audit_routes and not observability["target_health_route_detected"]:
+            missing_entrypoints.append("health_route (/up or /health)")
+        if expected_subcommands.get("queues_expected") and not observability["queue_work_subcommand_detected"]:
+            missing_entrypoints.append("queue:work")
+        if expected_subcommands.get("schedules_expected") and not observability["schedule_run_subcommand_detected"]:
+            missing_entrypoints.append("schedule:run")
+
     ready = (
         not missing
         and php_check["independent"]
@@ -501,6 +601,7 @@ def verify_deployment(
         and not missing_required_env_keys
         and not compose_uses_example_env
         and observability["health_check_script_configured"]
+        and not missing_entrypoints
     )
     return {
         "ready": ready,
@@ -512,6 +613,7 @@ def verify_deployment(
         "missing_required_env_keys": missing_required_env_keys,
         "compose_uses_example_env": compose_uses_example_env,
         "expected_subcommands": expected_subcommands,
+        "missing_entrypoints": missing_entrypoints,
         "observability": observability,
     }
 

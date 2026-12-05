@@ -444,3 +444,85 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Ensure unit tests skip gracefully with an explicit skip reason when external binaries (`laravel`, `go`, `cargo`) are absent (e.g., minimal CI containers), while running full live E2E when toolchains are installed locally!
 - **Acceptance Criteria**:
   - Full E2E test builds & runs live PHP-contract + DB-delta verification against official Go/Rust scaffolds when `laravel`/`go`/`cargo` exist on PATH, and reports clearly without false-positives.
+
+---
+
+## Phase 6 — Critical Verification Correctness, Catalog Introspection, Compatibility Ledger & Framework E2E Proof (M12–M17)
+
+### 30. M12 — Critical Comparator & Runner Correctness Hotfixes
+- **Status**: `[x]` Completed — included `extra_tables` (with `--allow-extra-table`), `extra_in_target_db`, and per-migration `batch` equality in `compare_database.py`; parsed real `ON DELETE` / `ON UPDATE` FK actions in DDL; enforced missing `Content-Type` header and download `byte_length` checks in `runner.py`.
+- **Priority**: Critical
+- **Target Files**:
+  - `engine/database-comparator/compare_database.py`
+  - `engine/differential-runner/runner.py`
+  - `tests/test_m3_contracts_db_and_replay.py`
+- **Scope**:
+  - Include `extra_tables` in `compare_schemas()` failure detection (with optional explicit `allowed_extra_tables` policy override rather than silent acceptance).
+  - Include `extra_in_target_db` and per-migration `batch` assignment equality in `compare_applied_migrations()`.
+  - Parse real `ON DELETE <action>` and `ON UPDATE <action>` foreign-key clauses in `parse_sql_ddl_schema()` instead of hardcoding `NO ACTION`.
+  - Fail when `content_type_prefix` is expected in `evaluate_response()` and the response omits `Content-Type`; enforce exact/mismatch checks on `expected_download.byte_length` instead of only rejecting `0` bytes.
+- **Acceptance Criteria**:
+  - Extra tables, unexpected `migrations` rows, batch mismatches, FK action diffs, omitted `Content-Type`, and mismatched download byte lengths all fail verification in unit tests.
+
+### 31. M13 — Native DB Catalog Introspection & Consistent Snapshots
+- **Status**: `[x]` Completed — upgraded SQLite snapshots to `PRAGMA table_xinfo` (virtual/generated columns + virtual table tracking), added `parse_postgres_catalog` / `parse_mysql_catalog`, and wrapped PostgreSQL & MySQL row exports in repeatable-read transactions with JSON row encoding.
+- **Priority**: Critical
+- **Target Files**:
+  - `engine/database-comparator/compare_database.py`
+  - `tests/test_m3_contracts_db_and_replay.py`
+- **Scope**:
+  - Upgrade SQLite snapshot to inspect `pragma_table_xinfo`, virtual/generated columns (`hidden`), `sqlite_master` (`view`, `trigger`), and index column metadata cleanly.
+  - Upgrade `snapshot_postgres()` and `snapshot_mysql()` to inspect live catalog metadata (`pg_catalog`/`information_schema` tables, column defaults, `update_rule`/`delete_rule` FKs, indexes/uniqueness, check constraints, views, triggers, procedures/extensions) and dump rows transactionally (`--single-transaction` for `mysqldump` / consistent snapshot options / JSON-safe MySQL row encoding without `\t`/`\n` splitting corruption).
+- **Acceptance Criteria**:
+  - Live Postgres/MySQL catalog helpers and SQLite `table_xinfo` inspection parse/compare defaults, FK actions, views, triggers, and generated/unsupported objects accurately under unit tests.
+
+### 32. M14 — Fail-Closed Safety Guard, Complete Fingerprinting & Recursive Route Audit
+- **Status**: `[x]` Completed — made `safety-guard.py` fail closed on malformed hook JSON & corrupt `state.json`, expanded mutator patterns (`perl -pi`, `find -exec`, `xargs`, `dd`, `git apply`, `awk`), expanded `FINGERPRINT_PATTERNS` (`resources/`, `public/`, `bootstrap/`, `lang/`, `tests/`, lockfiles), and added recursive `routes/**/*.php` + bootstrap custom route file discovery in `audit_laravel.py`.
+- **Priority**: High
+- **Target Files**:
+  - `hooks/scripts/safety-guard.py`
+  - `engine/checkpoint-manager/state_manager.py`
+  - `engine/source-analysis/audit_laravel.py`
+  - `tests/test_framework_intelligence_and_state.py`
+  - `tests/test_discovery_and_audit.py`
+- **Scope**:
+  - Make `safety-guard.py` fail closed (`deny` / exit `2`) on malformed hook JSON and unreadable/corrupt `.laravel-migrate/state.json`, and expand mutator detection (`perl -pi`, `find -exec`, `xargs`, `dd`, `git apply`, `awk`).
+  - Expand `FINGERPRINT_PATTERNS` in `state_manager.py` to include `resources/**/*`, `public/**/*`, `bootstrap/**/*.php`, `lang/**/*`, `tests/**/*.php`, `package.json`, and `.env.example`.
+  - Expand `inspect_routes_static` in `audit_laravel.py` to scan `routes/**/*.php` recursively and detect custom route registrations in `bootstrap/app.php` / `app/Providers/RouteServiceProvider.php`.
+- **Acceptance Criteria**:
+  - Malformed hook payloads and additional shell mutators are denied; changes to `resources/`, `bootstrap/`, `lang/`, or nested `routes/api/v1.php` trigger source drift and route inventory updates cleanly.
+
+### 33. M15 — Semantic Laravel Parity Checks & Target-Aware CI/Deployment Gates
+- **Status**: `[x]` Completed — added `allowed_statuses`, `middleware_order`, localized `validation_error_messages`, and `sorted_by` checks in `runner.py`; derived Go versions & lockfile-aware JS package manager commands + CGO flags in `generator.py`, added frontend CI stages, and enforced missing health/queue/schedule entrypoint failures in `verify_deployment`.
+- **Priority**: High
+- **Target Files**:
+  - `engine/differential-runner/runner.py`
+  - `engine/deployment-generator/generator.py`
+  - `tests/test_m3_contracts_db_and_replay.py`
+  - `tests/test_m4_m6_planner_adapters_and_deployment.py`
+- **Scope**:
+  - Support semantic parity assertions in `runner.py` for auth guard status enforcement (`401`/`403` vs `200`/`302`), middleware-order markers, pagination/sort stability checks, and validation message/locale parity.
+  - Remove hardcoded `go-version: '1.26'` and unconditional `npm ci` / `CGO_ENABLED=0` in `generator.py`: derive Go version from `go.mod`, handle `package-lock.json` / `pnpm-lock.yaml` / `yarn.lock` / `bun.lock` cleanly in Dockerfile & CI, include frontend asset build stages in CI when `uses_vite`, and fail `verify_deployment()` when target health routes or detected `queue:work`/`schedule:run` subcommands are missing.
+- **Acceptance Criteria**:
+  - Deployment templates adapt dynamically to target Go/Rust toolchains + package managers, and `verify_deployment` fails when required worker/scheduler/health entrypoints are absent.
+
+### 34. M16 — Migration Compatibility Ledger (`parity_report.py`, `state_manager.py`)
+- **Status**: `[x]` Completed — implemented `build_compatibility_ledger()` emitting `.laravel-migrate/reports/compatibility-ledger.json` and embedding ledger summaries into `parity-report.{json,md}`.
+- **Priority**: High
+- **Target Files**:
+  - `engine/reporting/parity_report.py`
+  - `tests/test_m4_m6_planner_adapters_and_deployment.py`
+- **Scope**:
+  - Generate `.laravel-migrate/reports/compatibility-ledger.json` (and embed summary in `parity-report.{json,md}`) mapping every discovered PHP route, table/constraint, command/schedule, queue job, source test, contract, target artifact, verification `evidence_tier`, status, and explicit blocker note.
+- **Acceptance Criteria**:
+  - `parity_report.py` emits deterministic Compatibility Ledger rows tying audit inventory, plan features, database tables, contracts, and target verification evidence without orphan claims.
+
+### 35. M17 — Genuine `laravel new --go` & `laravel new --rust` Framework Integration Tests
+- **Status**: `[x]` Completed — added `TestScaffoldedLaravelFrameworkE2E` running end-to-end discovery, framework intelligence, Go build/vet/fmt/JS checks, Rust security/independence checks, deployment checks, and Compatibility Ledger generation against live `laravel new --go` and `laravel new --rust` scaffolds.
+- **Priority**: High
+- **Target Files**:
+  - `tests/test_e2e_real_laravel_migration.py`
+- **Scope**:
+  - Separate minimal PHP/Go/Rust protocol harness tests from real scaffolded `laravel new --go` and `laravel new --rust` integration tests (running whenever `laravel`, `go`, `cargo`, `php` exist on PATH, cleanly skipped with reason otherwise) verifying real `AGENTS.md`/`.agents/skills/` discovery, native compilation (`go build`/`cargo check`), native tests, HTTP replay, SQLite parity, and Compatibility Ledger output.
+- **Acceptance Criteria**:
+  - Real `laravel new --go` / `--rust` integration tests pass end-to-end locally with installed toolchains and skip transparently on minimal CI runners.

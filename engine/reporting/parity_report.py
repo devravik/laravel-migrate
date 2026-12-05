@@ -77,6 +77,170 @@ def _compute_test_translation_coverage(
     }
 
 
+def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
+    """Build deterministic Migration Compatibility Ledger linking audit, plan, DB, contracts, and evidence."""
+    ws = workspace.resolve()
+    mig = ws / ".laravel-migrate"
+    state = _load_optional(mig / "state.json") or {}
+    active_target = state.get("active_target")
+    plan = _load_optional(mig / "plans" / str(active_target or "go") / "plan.json") or {}
+    audit_inv = _load_optional(mig / "audit" / "inventory.json") or {}
+    audit_db = _load_optional(mig / "audit" / "database.json") or {}
+    diff = _load_optional(mig / "verification" / "differential-results.json") or {}
+    db_cmp = _load_optional(mig / "verification" / "database-parity.json") or {}
+    dep = _load_optional(mig / "verification" / "deployment-check.json") or {}
+
+    diff_results = list(diff.get("results") or [])
+    by_route: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    by_feature: dict[str, list[dict[str, Any]]] = {}
+    for res in diff_results:
+        m = str(res.get("method") or "GET").upper()
+        u = str(res.get("uri") or "/")
+        by_route.setdefault((m, u), []).append(res)
+        by_feature.setdefault(str(res.get("feature") or "core"), []).append(res)
+
+    entries: list[dict[str, Any]] = []
+
+    for r in audit_inv.get("routes") or []:
+        method = str(r.get("method") or "GET").upper()
+        uri = str(r.get("uri") or "/")
+        matched = by_route.get((method, uri), [])
+        statuses = {c.get("status", "unverified") for c in matched}
+        tiers = sorted({str(c.get("evidence_tier") or "target_replay") for c in matched})
+        blockers = [m_msg for c in matched for m_msg in (c.get("mismatches") or [])]
+        if "failed" in statuses:
+            st = "failed"
+        elif "blocked" in statuses:
+            st = "blocked"
+        elif "verified" in statuses and tiers != ["static_discovery"]:
+            st = "verified"
+        elif matched:
+            st = "partially_verified"
+        else:
+            st = "unverified"
+        entries.append(
+            {
+                "kind": "route",
+                "id": f"{method} {uri}",
+                "source_ref": r.get("file"),
+                "contract_ids": [c.get("contract_id") for c in matched if c.get("contract_id")],
+                "verification_status": st,
+                "evidence_tiers": tiers,
+                "blocker_reason": "; ".join(blockers) if blockers else None,
+            }
+        )
+
+    src_tables = sorted(
+        {
+            *(audit_db.get("created_tables") or []),
+            *(((audit_db.get("effective_schema") or {}).get("tables") or {}).keys()),
+        }
+    )
+    missing_tables = set(db_cmp.get("missing_tables") or [])
+    table_diffs = db_cmp.get("table_diffs") or {}
+    for tbl in src_tables:
+        if tbl in missing_tables:
+            st = "failed"
+            blocker: str | None = "missing table in target schema"
+        elif tbl in table_diffs:
+            st = "failed"
+            blocker = f"schema diff: {sorted(k for k, v in table_diffs[tbl].items() if v)}"
+        elif db_cmp.get("status") == "verified" and db_cmp.get("parity") is True:
+            st = "verified"
+            blocker = None
+        elif db_cmp:
+            st = str(db_cmp.get("status") or "partially_verified")
+            blocker = "schema or row-delta not fully verified"
+        else:
+            st = "unverified"
+            blocker = "no database-parity.json recorded"
+        entries.append(
+            {
+                "kind": "table",
+                "id": tbl,
+                "source_ref": "database/migrations",
+                "contract_ids": [],
+                "verification_status": st,
+                "evidence_tiers": ["database_delta"] if db_cmp else [],
+                "blocker_reason": blocker,
+            }
+        )
+
+    obs = (dep.get("observability") or {}) if isinstance(dep, dict) else {}
+    for j in audit_inv.get("job_details") or []:
+        j_id = str(j.get("file") or j.get("name") or "job")
+        q_ok = bool(obs.get("queue_work_subcommand_detected"))
+        entries.append(
+            {
+                "kind": "queue_job",
+                "id": j_id,
+                "source_ref": j.get("file"),
+                "contract_ids": [],
+                "verification_status": "partially_verified" if q_ok else "unverified",
+                "evidence_tiers": ["target_deployment_scan"] if dep else [],
+                "blocker_reason": None if q_ok else "queue:work entrypoint not detected in target",
+            }
+        )
+
+    for s in audit_inv.get("schedules") or []:
+        s_id = str(s.get("target") or "schedule")
+        s_ok = bool(obs.get("schedule_run_subcommand_detected"))
+        entries.append(
+            {
+                "kind": "schedule",
+                "id": s_id,
+                "source_ref": s.get("file") or "routes/console.php",
+                "contract_ids": [],
+                "verification_status": "partially_verified" if s_ok else "unverified",
+                "evidence_tiers": ["target_deployment_scan"] if dep else [],
+                "blocker_reason": None if s_ok else "schedule:run entrypoint not detected in target",
+            }
+        )
+
+    state_feats = state.get("features") or {}
+    for feat in plan.get("features") or []:
+        fname = str(feat.get("feature") or "")
+        st_meta = state_feats.get(fname) or {}
+        matched = by_feature.get(fname, [])
+        tiers = sorted({str(c.get("evidence_tier") or "target_replay") for c in matched})
+        entries.append(
+            {
+                "kind": "feature",
+                "id": fname,
+                "source_ref": "plan.json",
+                "target_artifacts": feat.get("target_artifacts") or [],
+                "contract_ids": [c.get("contract_id") for c in matched if c.get("contract_id")],
+                "verification_status": str(st_meta.get("status") or "unverified"),
+                "evidence_tiers": tiers,
+                "framework_evidence": st_meta.get("framework_evidence"),
+                "blocker_reason": None,
+            }
+        )
+
+    counts_by_status: dict[str, int] = {}
+    counts_by_kind: dict[str, int] = {}
+    for e in entries:
+        counts_by_status[e["verification_status"]] = counts_by_status.get(e["verification_status"], 0) + 1
+        counts_by_kind[e["kind"]] = counts_by_kind.get(e["kind"], 0) + 1
+
+    return {
+        "schema_version": 1,
+        "workspace_root": str(ws),
+        "active_target": active_target,
+        "summary": {
+            "total_entries": len(entries),
+            "by_status": counts_by_status,
+            "by_kind": counts_by_kind,
+            "verified_count": counts_by_status.get("verified", 0),
+            "partially_verified_count": counts_by_status.get("partially_verified", 0),
+            "unverified_count": counts_by_status.get("unverified", 0),
+            "failed_count": counts_by_status.get("failed", 0),
+            "blocked_count": counts_by_status.get("blocked", 0),
+        },
+        "entries": entries,
+    }
+
+
 def _reconcile_feature_statuses(
     diff: dict[str, Any] | None,
     component_statuses: dict[str, str],
@@ -185,6 +349,7 @@ def build_parity_report(
         overall = "unverified"
 
     test_cov = _compute_test_translation_coverage(audit_inv, state)
+    ledger = build_compatibility_ledger(ws)
 
     report = {
         "schema_version": 1,
@@ -195,6 +360,7 @@ def build_parity_report(
         "cutover_checks": cutover_checks,
         "evidence_tiers": evidence_tiers,
         **({"test_translation_coverage": test_cov} if test_cov is not None else {}),
+        "compatibility_ledger_summary": ledger["summary"],
         "features": state.get("features", {}),
         "reconciled_from_contracts": reconciled,
     }
@@ -230,6 +396,16 @@ def build_parity_report(
             ]
         )
 
+    md_lines.extend(
+        [
+            "",
+            "## Migration Compatibility Ledger",
+            "",
+            f"- Total entries: `{ledger['summary']['total_entries']}` | Verified: `{ledger['summary']['verified_count']}` | Partially Verified: `{ledger['summary']['partially_verified_count']}` | Unverified: `{ledger['summary']['unverified_count']}` | Failed: `{ledger['summary']['failed_count']}` | Blocked: `{ledger['summary']['blocked_count']}`",
+            "- Detailed traceability artifact: `compatibility-ledger.json`",
+        ]
+    )
+
     md_lines.extend(["", "## Feature Statuses", ""])
     features = state.get("features") or {}
     if features:
@@ -244,6 +420,7 @@ def build_parity_report(
     md_text = "\n".join(md_lines) + "\n"
     target_out = output_dir.resolve() if output_dir else (mig / "reports")
     target_out.mkdir(parents=True, exist_ok=True)
+    (target_out / "compatibility-ledger.json").write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
     (target_out / "parity-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (target_out / "parity-report.md").write_text(md_text, encoding="utf-8")
     return report

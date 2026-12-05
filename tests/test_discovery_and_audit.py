@@ -681,6 +681,30 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             self.assertEqual(tc["matched_count"], 1)
             self.assertEqual(tc["unmatched_source_cases"], ["rejects_empty_cart", "refunds invoice"])
 
+    def test_m14_recursive_route_directory_and_bootstrap_route_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            php_app = Path(tmp) / "nested-routes"
+            _create_sample_laravel_php(php_app)
+            (php_app / "routes" / "api" / "v1").mkdir(parents=True)
+            (php_app / "routes" / "api" / "v1" / "orders.php").write_text(
+                "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::get('/orders', [OrderCtrl::class, 'index']);\n",
+                encoding="utf-8",
+            )
+            (php_app / "bootstrap").mkdir(parents=True, exist_ok=True)
+            (php_app / "routes" / "custom").mkdir(parents=True)
+            (php_app / "routes" / "custom" / "billing.php").write_text(
+                "<?php\nRoute::post('/webhooks/stripe', [HookCtrl::class, 'handle']);\n",
+                encoding="utf-8",
+            )
+            (php_app / "bootstrap" / "app.php").write_text(
+                "<?php\nreturn Application::configure()->withRouting(using: function () { Route::group([], base_path('routes/custom/billing.php')); });\n",
+                encoding="utf-8",
+            )
+            report = audit_mod.audit_laravel_app(php_app)
+            uris = {(r["method"], r["uri"]) for r in report["inventory"]["routes"]}
+            self.assertIn(("get", "/api/orders"), uris)
+            self.assertIn(("post", "/webhooks/stripe"), uris)
+
 
 if __name__ == "__main__":
     unittest.main()

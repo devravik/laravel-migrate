@@ -22,7 +22,7 @@ PROD_DB_MUTATION_RE = re.compile(
     re.IGNORECASE,
 )
 MUTATING_SHELL_VERB_RE = re.compile(
-    r"(?:>>?|\btee\b|\bsed\s+[^\n;|&]*-i|\bcp\b|\bmv\b|\brm\b|\btouch\b|\binstall\b|\bchmod\b|\btruncate\b|\bgit\s+(?:reset\s+--hard|clean|checkout\s+--))",
+    r"(?:>>?|\btee\b|\bsed\s+[^\n;|&]*-i|\bperl\s+[^\n;|&]*-[ip]|\bruby\s+[^\n;|&]*-i|\bfind\b[^\n;|&]*-exec|\bxargs\b|\bdd\b|\bgit\s+(?:apply|reset\s+--hard|clean|checkout\s+--)|\bpatch\b|\b[g]?awk\b[^\n;|&]*inplace|\bunlink\b|\bcp\b|\bmv\b|\brm\b|\btouch\b|\binstall\b|\bchmod\b|\btruncate\b)",
     re.IGNORECASE,
 )
 INLINE_SCRIPT_WRITE_RE = re.compile(
@@ -30,16 +30,27 @@ INLINE_SCRIPT_WRITE_RE = re.compile(
 )
 
 
-def find_migration_state(start_dir: Path) -> tuple[Path, dict[str, Any]] | tuple[None, None]:
+def _find_migration_state_checked(start_dir: Path) -> tuple[Path | None, dict[str, Any] | None, str | None]:
     cur = start_dir.resolve()
     for candidate in (cur, *cur.parents):
         state_file = candidate / ".laravel-migrate" / "state.json"
         if state_file.is_file():
             try:
-                return candidate, json.loads(state_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                return None, None
-    return None, None
+                return candidate, json.loads(state_file.read_text(encoding="utf-8")), None
+            except (OSError, json.JSONDecodeError) as err:
+                return (
+                    candidate,
+                    None,
+                    f"Blocked by laravel-migrate safety guard: unreadable or corrupt state file '{state_file}' ({err}).",
+                )
+    return None, None, None
+
+
+def find_migration_state(start_dir: Path) -> tuple[Path, dict[str, Any]] | tuple[None, None]:
+    ws_root, state, err = _find_migration_state_checked(start_dir)
+    if err or state is None or ws_root is None:
+        return None, None
+    return ws_root, state
 
 
 def _resolve_candidate(raw_path: str, base_dir: Path) -> Path:
@@ -126,7 +137,14 @@ def _extract_shell_write_paths(cmd: str, cwd: Path) -> list[Path]:
         except ValueError:
             tokens = cmd.split()
         for tok in tokens:
-            if tok.startswith("-") or "://" in tok or tok in ("cat", "echo", "printf", "sed", "cp", "mv", "rm", "tee", "python3", "python", "php"):
+            if tok.startswith("-") or "://" in tok or tok in (
+                "cat", "echo", "printf", "sed", "perl", "ruby", "find", "xargs", "dd",
+                "git", "patch", "awk", "gawk", "unlink", "cp", "mv", "rm", "tee",
+                "python3", "python", "php", "node",
+            ):
+                continue
+            if tok.startswith("of=") and len(tok) > 3:
+                candidates.append(_resolve_candidate(tok[3:], effective_cwd))
                 continue
             if "/" in tok or "." in tok:
                 candidates.append(_resolve_candidate(tok, effective_cwd))
@@ -144,8 +162,10 @@ def evaluate_tool_call(
     tool_args: dict[str, Any],
     cwd: Path,
 ) -> tuple[bool, str]:
-    """Return (allowed, reason). Only enforces migration guards when state.json exists."""
-    ws_root, state = find_migration_state(cwd)
+    """Return (allowed, reason). Enforces migration guards fail-closed when state.json exists or is corrupt."""
+    ws_root, state, corrupt_reason = _find_migration_state_checked(cwd)
+    if corrupt_reason:
+        return False, corrupt_reason
     if not state or ws_root is None:
         return True, ""
 
@@ -195,16 +215,22 @@ def main(argv: list[str] | None = None) -> int:
 
     raw = sys.stdin.read().strip()
     if not raw:
+        reason = "Blocked by laravel-migrate safety guard: empty hook payload (fail-closed)."
         if args.runtime == "antigravity":
-            print(json.dumps({"decision": "allow"}))
-        return 0
+            print(json.dumps({"decision": "deny", "reason": reason}))
+            return 0
+        print(reason, file=sys.stderr)
+        return 2
 
     try:
         payload = json.loads(raw)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as err:
+        reason = f"Blocked by laravel-migrate safety guard: malformed JSON hook payload ({err})."
         if args.runtime == "antigravity":
-            print(json.dumps({"decision": "allow"}))
-        return 0
+            print(json.dumps({"decision": "deny", "reason": reason}))
+            return 0
+        print(reason, file=sys.stderr)
+        return 2
 
     cwd = Path(payload.get("cwd") or ".")
 

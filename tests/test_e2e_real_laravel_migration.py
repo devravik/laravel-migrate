@@ -457,5 +457,118 @@ class TestRealCompiledE2EMigration(unittest.TestCase):
                 proc.wait(timeout=5)
 
 
+class TestScaffoldedLaravelFrameworkE2E(unittest.TestCase):
+    """M17: Integration tests executing against genuine `laravel new --go` and `laravel new --rust` scaffolds."""
+
+    def test_e2e_scaffolded_laravel_go_project_pipeline(self) -> None:
+        laravel_bin = _find_bin("laravel", (Path.home() / ".laravel" / "bin",))
+        go_bin = _find_bin("go", (Path("/usr/local/go/bin"), Path.home() / "go" / "bin"))
+        if not laravel_bin or not go_bin:
+            self.skipTest("Requires `laravel` CLI and `go` toolchain installed.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            proc = subprocess.run(
+                [laravel_bin, "new", "--go", "real-go"],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            go_app = ws / "real-go"
+            if proc.returncode != 0 or not (go_app / "go.mod").is_file():
+                self.skipTest(f"Offline or unable to scaffold `laravel new --go`: {proc.stderr.strip()}")
+
+            # Verify genuine discovery, framework intelligence, native Go quality gates, deployment & ledger
+            ws_info = discover_mod.discover_workspace(ws)
+            self.assertEqual(len(ws_info["go_targets"]), 1)
+            self.assertTrue(ws_info["go_targets"][0]["verified"])
+
+            mig = ws / ".laravel-migrate"
+            fi = fi_mod.discover_framework_intelligence(go_app, "go", output_dir=mig / "framework-intelligence" / "go")
+            self.assertEqual(fi["version"]["framework"], "laravel-go")
+            self.assertTrue((go_app / "AGENTS.md").is_file())
+            self.assertTrue(fi["api_capabilities"]["detected_commands"])
+
+            php_ind = adapter_mod.check_php_independence(go_app)
+            self.assertTrue(php_ind["independent"], php_ind)
+
+            (mig / "verification").mkdir(parents=True, exist_ok=True)
+            build_proc = subprocess.run([go_bin, "build", "-o", str(ws / "real-go-bin"), "."], cwd=str(go_app), capture_output=True, text=True, check=False)
+            self.assertEqual(build_proc.returncode, 0, build_proc.stderr)
+
+            gates = adapter_mod.run_native_quality_gates(go_app, "go")
+            (mig / "verification" / "native-gates.json").write_text(json.dumps(gates), encoding="utf-8")
+            by_cmd = {g["command"]: g for g in gates["gates"]}
+            self.assertEqual(by_cmd["gofmt -l ."]["status"], "passed", by_cmd)
+            self.assertEqual(by_cmd["go vet ./..."]["status"], "passed", by_cmd)
+            if by_cmd["go test ./..."]["status"] != "passed":
+                # Fresh `laravel new --go` scaffold defaults to Postgres localhost:5432 for integration tests
+                test_out = by_cmd["go test ./..."]["stdout"] + by_cmd["go test ./..."]["stderr"]
+                self.assertRegex(test_out, r"127\.0\.0\.1:5432|SQLSTATE|postgres", test_out)
+
+            sec_res = sec_mod.scan_target(go_app, "go")
+            self.assertEqual(sec_res["status"], "verified", sec_res)
+
+            deploy_mod.generate_deployment_artifacts(go_app, "go", "real-go")
+            dep_ver = deploy_mod.verify_deployment(go_app)
+            self.assertTrue(dep_ver["ready"], dep_ver)
+            (mig / "verification" / "deployment-check.json").write_text(json.dumps(dep_ver), encoding="utf-8")
+
+            state_mod.init_workspace(ws, source_path=ws, go_target=go_app, active_target="go")
+            report = report_mod.build_parity_report(ws)
+            self.assertIn("compatibility_ledger_summary", report)
+            self.assertTrue((mig / "reports" / "compatibility-ledger.json").is_file())
+
+    def test_e2e_scaffolded_laravel_rust_project_pipeline(self) -> None:
+        laravel_bin = _find_bin("laravel", (Path.home() / ".laravel" / "bin",))
+        cargo_bin = _find_bin("cargo", (Path.home() / ".cargo" / "bin",))
+        if not laravel_bin or not cargo_bin:
+            self.skipTest("Requires `laravel` CLI and `cargo` toolchain installed.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            proc = subprocess.run(
+                [laravel_bin, "new", "--rust", "real-rust"],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            rust_app = ws / "real-rust"
+            if proc.returncode != 0 or not (rust_app / "Cargo.toml").is_file():
+                self.skipTest(f"Offline or unable to scaffold `laravel new --rust`: {proc.stderr.strip()}")
+
+            ws_info = discover_mod.discover_workspace(ws)
+            self.assertEqual(len(ws_info["rust_targets"]), 1)
+            self.assertTrue(ws_info["rust_targets"][0]["verified"])
+
+            mig = ws / ".laravel-migrate"
+            fi = fi_mod.discover_framework_intelligence(rust_app, "rust", output_dir=mig / "framework-intelligence" / "rust")
+            self.assertEqual(fi["version"]["framework"], "laravel-rust")
+            self.assertTrue((rust_app / "AGENTS.md").is_file())
+            self.assertTrue(fi["api_capabilities"]["detected_commands"])
+
+            php_ind = adapter_mod.check_php_independence(rust_app)
+            self.assertTrue(php_ind["independent"], php_ind)
+
+            (mig / "verification").mkdir(parents=True, exist_ok=True)
+            sec_res = sec_mod.scan_target(rust_app, "rust")
+            (mig / "verification" / "security-scan.json").write_text(json.dumps(sec_res), encoding="utf-8")
+            self.assertEqual(sec_res["status"], "verified", sec_res)
+
+            deploy_mod.generate_deployment_artifacts(rust_app, "rust", "real-rust")
+            dep_ver = deploy_mod.verify_deployment(rust_app)
+            self.assertTrue(dep_ver["ready"], dep_ver)
+            (mig / "verification" / "deployment-check.json").write_text(json.dumps(dep_ver), encoding="utf-8")
+
+            state_mod.init_workspace(ws, source_path=ws, rust_target=rust_app, active_target="rust")
+            report = report_mod.build_parity_report(ws)
+            self.assertIn("compatibility_ledger_summary", report)
+            self.assertTrue((mig / "reports" / "compatibility-ledger.json").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

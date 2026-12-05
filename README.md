@@ -29,7 +29,7 @@ Asking an AI coding assistant to *"rewrite my Laravel app in Go or Rust"* looks 
 | **Subsystems** | Only translates HTTP routes; forgets schedulers & webhooks | Audits & plans Console commands, schedulers, mails, notifications, queues, RBAC gates/policies, HMAC webhooks, broadcasting & S3 |
 | **Third-Party Packages** | Quietly swaps or stubs out Composer packages mid-build | Suggests verified Go/Rust crates/modules + live registry versions (`proxy.golang.org` / `crates.io`) & fallbacks **before** coding |
 | **Scope Drift** | AI makes unapproved architectural/package changes silently | Hard **approval & scope-change gates** block target writes if `plan.json` drifts or new packages/features lack user confirmation |
-| **Parity Proof** | *"It compiles"* with subtle JSON `null` vs `[]` or float bugs | Replays HTTP, workflow, HMAC & CLI contracts catching `null` vs `[]`, `"19.90"` vs `19.9`, `422` envelopes, headers & cookies |
+| **Workflow Auditability** | *"It compiles"* with subtle JSON `null` vs `[]` or float bugs | Replays HTTP, workflow, HMAC & CLI contracts, reconciles applied `migrations` + batches, and emits a **Migration Compatibility Ledger** with explicit evidence tiers |
 
 ---
 
@@ -92,42 +92,44 @@ flowchart LR
 | **Audit** | `audit` | Inventories routes, FormRequests, models, chronological migrations, subsystems, third-party packages + live Go/Rust versions, frontend stack (Inertia/Livewire/Blade/Vite), and data/crypto hazards-without touching PHP files. | `state.json`, `source-fingerprint.json`, `audit/{inventory,packages,package-recommendations,database}.json`, `audit/audit-report.md` |
 | **Plan** | `plan` | Verifies or initializes sibling `*-go` / `*-rust` app, reads its live `AGENTS.md` + `.agents/skills/`, builds a dependency-ordered backlog starting with historical `database_migrations`, and requires explicit developer sign-off (`approve-plan`). | `framework-intelligence/{go,rust}/`, `contracts/`, `plans/{go,rust}/{plan.json,migration-plan.md}` |
 | **Migrate** | `migrate` | Implements vertical slices following target framework skills and Pragmatic SOLID. Lifecycle hooks halt target edits if any unapproved package, feature, or schema deviation is needed (`propose-scope-change`). | Native target code + tests, updated `state.json` checkpoints |
-| **Verify** | `verify` | Runs native build/fmt/lint/tests, static security scan (raw SQL, hardcoded secrets, non-constant-time webhook HMACs, tenant filters), PHP-independence check, differential HTTP/CLI replay (explicit per-field normalization policies + evidence tiers), strict schema + row-delta + applied `migrations` checks, and target-aware deployment verification. | `verification/{native-gates,security-scan,differential-results,database-parity,migration-history,applied-migrations,deployment-check}.json`, `reports/parity-report.{json,md}` |
+| **Verify** | `verify` | Runs native build/fmt/lint/tests, static security scan (raw SQL, hardcoded secrets, non-constant-time webhook HMACs, tenant filters), PHP-independence check, differential HTTP/CLI replay (explicit per-field normalization policies + evidence tiers), strict schema + row-delta + applied `migrations` + batch checks, Compatibility Ledger generation, and target-aware deployment verification. | `verification/{native-gates,security-scan,differential-results,database-parity,migration-history,applied-migrations,deployment-check}.json`, `reports/{compatibility-ledger,parity-report}.{json,md}` |
 
 ---
 
 ## Implemented Toolkit Capabilities
 
-Structured analysis, planning, safety enforcement, and verification components wired directly to deterministic Python CLI modules (`43` automated tests, including compiled PHP/Go/Rust E2E checks when local toolchains are installed):
+Structured analysis, planning, safety enforcement, and verification components wired directly to deterministic Python CLI modules (`49` automated unit, integration, and real-toolchain E2E tests):
 
-- **Deep PHP Subsystem Extraction**
-  - Routes (including grouped/prefixed/middleware & `Route::resource` / `apiResource`, plus optional `--run-artisan`), FormRequest rules, Policies, Gates (`Gate::define`, `Gate::before`), Spatie RBAC (`HasRoles`), Artisan commands (`$signature`, `$description`), scheduled tasks & closures (`routes/console.php`, `Kernel.php`), Mailables, multi-channel Notifications, Blade views, Observers, Event-Listener bindings, queue details, Broadcast channels, and Flysystem/S3 disks.
-- **Database History, Strict Schema Fingerprinting & `migrations` Continuity**
+- **Deep PHP Subsystem Extraction & Route Coverage**
+  - Scans `routes/**/*.php` recursively (plus nested route folders, grouped/prefixed/middleware routes, and `Route::resource` / `apiResource`, with optional live `--run-artisan`), FormRequest rules, Policies, Gates (`Gate::define`, `Gate::before`), Spatie RBAC (`HasRoles`), Artisan commands (`$signature`, `$description`), scheduled tasks & closures (`routes/console.php`, `Kernel.php`), Mailables, multi-channel Notifications, Blade views, Observers, Event-Listener bindings, queue details, Broadcast channels, and Flysystem/S3 disks.
+- **Database History, Native Catalog Introspection & `migrations` Continuity**
   - Reconstructs exact cumulative DDL history (`create`, `table`, `drop`, `rename`, `morphs`, `softDeletes`, constraints, FKs) into `effective_schema`.
-  - Compares columns, types, nullability, PKs, column `default` values, `indexes`/uniqueness, `check_constraints`, views, triggers, and row-level transitions across **SQLite**, **PostgreSQL**, and **MySQL**, marking unsupported DDL objects (`procedures`, `extensions`, etc.) explicitly as `unverified` rather than silently `compatible`.
-  - Verifies historical migration ordering (`compare-migrations`) and reconciles applied `migrations` table rows (`compare-applied-migrations`).
+  - Compares tables (failing on unapproved `extra_tables`), columns, types, nullability, PKs, column `default` values, `indexes`/uniqueness, foreign keys including `ON DELETE`/`ON UPDATE` actions, `check_constraints`, views, triggers, and row-level deltas across **SQLite** (via `sqlite_master` + `table_xinfo`), **PostgreSQL** (`pg_catalog` / `information_schema` + repeatable-read snapshots), and **MySQL** (`information_schema` + `--single-transaction` snapshots), marking unsupported DDL objects (`procedures`, `extensions`, etc.) explicitly as `unverified`.
+  - Verifies historical migration ordering (`compare-migrations`) and reconciles applied `migrations` rows including unexpected extra rows and `batch` parity (`compare-applied-migrations`).
 - **Third-Party Package Advisor & Informed Approval Gate**
   - Maps Composer dependencies to Go/Rust replacements, optionally queries **`proxy.golang.org` & `crates.io`** for latest versions (`--check-versions`), and emits concrete fallback strategies (custom native build, ecosystem library, sidecar service, or defer) when no 1:1 equivalent exists.
-  - Enforces explicit plan + package sign-off (`approve-plan`) and out-of-plan confirmation (`propose-scope-change --confirm`) directly via lifecycle hooks.
+  - Enforces explicit plan + package sign-off (`approve-plan`) and out-of-plan confirmation (`propose-scope-change --confirm`) via hook enforcement.
 - **Data-Format, Crypto, Multi-Tenancy & API Serialization Awareness**
   - Audits polymorphic `*_type` FQCN risks vs `Relation::enforceMorphMap`, `encrypted` model casts & `Crypt`, `$2y$` bcrypt / Argon2id / Sanctum / Passport tokens, signed URLs (`URL::temporarySignedRoute`), `SoftDeletes`, PHP `serialize()` queue/session surfaces, Inertia/Livewire/Vite protocols, `RateLimiter::for`, reference seeders, `lang/`, `DB::raw` / trigger / view hazards, Eloquent API Resources (`JsonResource` / `whenLoaded`), model `$hidden`/`$appends`/`$with`, `HasUuids`/`HasUlids`, multi-DB read/write splits, and multi-tenancy scoping (`tenant_scope_missing`).
-- **Strict Differential Parity, Explicit Evidence Tiers & Cutover Readiness**
+- **Artifact-Backed Differential Parity, Compatibility Ledger & Deployment Gates**
   - Enforces explicit per-field normalization policies (`exact`, `deterministic`, `format`, `ignored` with documented `reason`) instead of silently skipping `id`, `token`, or timestamps.
-  - Catches subtle Go/Rust regressions: `null` slices vs `[]`, decimal string scale truncation (`"19.90"` vs `19.9`), `422` `{message, errors}` validation envelopes, pagination envelopes, CORS / `Cache-Control` / rate-limit headers, `Set-Cookie` flags (`HttpOnly`, `SameSite`, `Secure`), multipart uploads, binary/CSV downloads, and `/broadcasting/auth`.
-  - Separates `static_discovery` from observed `source_live_capture` / `target_replay` / `workflow_verification` / `database_delta` so static routes never receive `verified` status on compilation alone.
-  - Supports read-only `shadow-replay`, 1:1 PHPUnit/Pest -> Go/Rust test-case coverage tracking, `crates.io` license/yanked inspection, and target-aware `Dockerfile` (reading `go.mod`/`Cargo.toml` toolchain + Vite stages), `docker-compose.yml` (`.env` runtime), `systemd`, workers, cron, health checks (`/up`), native `ci/ci.yml`, `rollback.md`, and `cutover-checklist.md`.
+  - Catches subtle Go/Rust regressions: `null` slices vs `[]`, decimal string scale truncation (`"19.90"` vs `19.9`), missing `Content-Type` headers, download byte-length mismatches, `422` `{message, errors}` validation envelopes, pagination envelopes, CORS / `Cache-Control` / rate-limit headers, `Set-Cookie` flags (`HttpOnly`, `SameSite`, `Secure`), multipart uploads, binary/CSV downloads, and `/broadcasting/auth`.
+  - Separates `static_discovery` from observed `source_live_capture` / `target_replay` / `workflow_verification` / `database_delta`, and outputs a unified **Migration Compatibility Ledger** (`compatibility-ledger.json`) linking routes, tables, jobs, schedules, contracts, target handlers/tests, and evidence tiers (with complex domain logic and staging cutover still requiring human sign-off).
+  - Supports read-only `shadow-replay`, 1:1 PHPUnit/Pest -> Go/Rust test-case coverage tracking, `crates.io` license/yanked inspection, lockfile-aware Docker/CI generation (reading `go.mod`/`Cargo.toml`, `package-lock.json`/`pnpm-lock.yaml`/`yarn.lock`/`bun.lock`), health/worker/scheduler entrypoint verification, `systemd`, `rollback.md`, and `cutover-checklist.md`.
 
 ---
 
-## Non-Negotiable Safety Guardrails
+## Non-Negotiable Safety Guardrails & Boundaries
 
-Enforced deterministically by [safety-guard.py](hooks/scripts/safety-guard.py) across Claude Code (`hooks/hooks.json`) and Antigravity (`hooks.json`):
+Enforced at the workflow hook layer by [safety-guard.py](hooks/scripts/safety-guard.py) across Claude Code (`hooks/hooks.json`) and Antigravity (`hooks.json`):
 
-1. **Source PHP Directory is Strictly Read-Only** - Both file-edit tools (`write_file`/`edit_file`) and shell write commands (`>`, `tee`, `sed -i`, `cp`, `mv`, `rm`, inline Python/PHP writers, resolved across symlinks) targeting the PHP app are blocked.
-2. **Plan Sign-Off Lock** - Writes inside Go/Rust target directories are blocked until `approve-plan` succeeds (and blocked again if `plan.json` SHA-256 changes after approval).
+> **Scope note:** `safety-guard.py` provides fail-closed workflow hook enforcement for supported agent runtimes—not OS-level container/filesystem isolation. Always run target builds and parity tests against isolated clones or containers rather than production hosts.
+
+1. **Source PHP Directory is Protected** - File-edit tools (`write_file`/`edit_file`) and common shell writers (`>`, `tee`, `sed -i`, `perl -pi`, `cp`, `mv`, `rm`, `dd`, `find -exec`, `xargs`, `git apply`, inline Python/PHP writers, resolved across symlinks) targeting the PHP app are blocked.
+2. **Plan Sign-Off Lock** - Writes inside Go/Rust target directories are blocked until `approve-plan` succeeds (and blocked again if `plan.json` SHA-256 changes after approval). Source fingerprinting also tracks `resources/`, `public/`, `bootstrap/`, `lang/`, `tests/`, `.env.example`, and `package.json` alongside `app/`, `routes/`, `config/`, and `database/migrations/`.
 3. **Out-of-Plan Scope Lock** - Discovering an unapproved package, feature, or schema change pauses target writes until the developer is informed and confirms (`propose-scope-change --confirm`).
 4. **Production Database Protection** - Destructive and production-targeted database commands (`migrate:fresh`, `migrate:reset`, `db:wipe`, `DROP DATABASE`, `TRUNCATE`, `APP_ENV=production` mutations) are blocked; parity checks require isolated database clones.
-5. **Honest Evidence & Status Reporting** - Every gate reports strictly as `verified`, `partially_verified`, `unverified`, `blocked`, or `failed`, paired with explicit `evidence_tiers` and per-feature `framework_evidence`.
+5. **Fail-Closed Validation & Honest Reporting** - Malformed hook payloads fail closed, and every gate reports strictly as `verified`, `partially_verified`, `unverified`, `blocked`, or `failed` with explicit `evidence_tiers` and per-feature `framework_evidence`.
 
 ---
 
@@ -178,17 +180,17 @@ laravel-migrate/
 │   ├── migration-planner/planner.py         # Dependency-ordered planner & compatibility matrix
 │   ├── target-adapters/{adapter,security_scan}.py # Native quality gates, PHP scan & security scan
 │   ├── deployment-generator/generator.py    # Docker, Compose, systemd, workers, cron & cutover docs
-│   └── reporting/parity_report.py           # Parity report aggregator & state reconciler
+│   └── reporting/parity_report.py           # Parity report & Compatibility Ledger aggregator
 ├── scripts/                                 # CLI wrappers, DB snapshotting & install-agents.sh
 ├── references/                              # Continuity, Pragmatic SOLID, parity & security specs
-├── ROADMAP.md                               # Completed Phase 1–5 implementation roadmap
-└── tests/                                   # 43 automated unit, integration & E2E tests
+├── ROADMAP.md                               # Phase 1–6 implementation & hardening roadmap
+└── tests/                                   # Automated unit, integration & E2E tests
 ```
 
 ### Local Validation Commands
 
 ```bash
-# Run full automated test suite (43 unit, integration & E2E tests)
+# Run full automated test suite (unit, integration & toolchain-gated E2E tests)
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # Check shell script syntax

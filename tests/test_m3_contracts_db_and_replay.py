@@ -999,6 +999,188 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
         self.assertEqual(pass_policy["status"], "verified")
         self.assertEqual(pass_policy["evidence_tier"], "target_replay")
 
+    def test_m12_extra_tables_applied_batches_fk_actions_and_runner_strictness(self) -> None:
+        # 1. Extra tables must fail compare_schemas unless explicitly allowlisted
+        base_schema = {
+            "users": {
+                "columns": {"id": {"type": "INTEGER", "notnull": True, "default": None, "pk": 1}},
+                "primary_key": ["id"],
+                "foreign_keys": [],
+                "indexes": [],
+                "check_constraints": [],
+            }
+        }
+        tgt_extra = {
+            **base_schema,
+            "shadow_cache": base_schema["users"],
+        }
+        extra_fail = db_mod.compare_schemas(base_schema, tgt_extra)
+        self.assertFalse(extra_fail["compatible"])
+        self.assertEqual(extra_fail["status"], "failed")
+        self.assertEqual(extra_fail["unexpected_extra_tables"], ["shadow_cache"])
+
+        extra_allowed = db_mod.compare_schemas(base_schema, tgt_extra, allowed_extra_tables=["shadow_cache"])
+        self.assertTrue(extra_allowed["compatible"])
+        self.assertEqual(extra_allowed["allowed_extra_tables"], ["shadow_cache"])
+
+        # 2. compare_applied_migrations must fail on extra_in_target_db and batch mismatch
+        src_snap = {
+            "data": {
+                "migrations": [
+                    {"id": 1, "migration": "2021_01_01_000000_create_users_table", "batch": 1},
+                    {"id": 2, "migration": "2021_01_02_000000_create_orders_table", "batch": 2},
+                ]
+            }
+        }
+        tgt_extra_row = {
+            "data": {
+                "migrations": [
+                    {"id": 1, "migration": "2021_01_01_000000_create_users_table", "batch": 1},
+                    {"id": 2, "migration": "2021_01_02_000000_create_orders_table", "batch": 2},
+                    {"id": 3, "migration": "2026_01_01_000000_extra_target_only", "batch": 3},
+                ]
+            }
+        }
+        res_extra_row = db_mod.compare_applied_migrations(src_snap, tgt_extra_row)
+        self.assertFalse(res_extra_row["compatible"])
+        self.assertEqual(res_extra_row["extra_in_target_db"], ["2026_01_01_000000_extra_target_only"])
+
+        tgt_bad_batch = {
+            "data": {
+                "migrations": [
+                    {"id": 1, "migration": "2021_01_01_000000_create_users_table", "batch": 1},
+                    {"id": 2, "migration": "2021_01_02_000000_create_orders_table", "batch": 1},
+                ]
+            }
+        }
+        res_bad_batch = db_mod.compare_applied_migrations(src_snap, tgt_bad_batch)
+        self.assertFalse(res_bad_batch["compatible"])
+        self.assertEqual(len(res_bad_batch["batch_mismatches"]), 1)
+        self.assertTrue(db_mod.compare_applied_migrations(src_snap, tgt_bad_batch, ignore_batch=True)["compatible"])
+
+        # 3. parse_sql_ddl_schema preserves ON DELETE / ON UPDATE FK actions
+        ddl = """
+        CREATE TABLE users (id BIGINT PRIMARY KEY);
+        CREATE TABLE orders (
+            id BIGINT PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            CONSTRAINT fk_orders_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE ON UPDATE SET NULL
+        );
+        CREATE TABLE items (
+            id BIGINT PRIMARY KEY,
+            order_id BIGINT NOT NULL
+        );
+        ALTER TABLE items ADD CONSTRAINT fk_items_order FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE RESTRICT ON UPDATE CASCADE;
+        """
+        parsed = db_mod.parse_sql_ddl_schema(ddl, dialect="pgsql")
+        self.assertEqual(parsed["orders"]["foreign_keys"][0]["on_delete"], "CASCADE")
+        self.assertEqual(parsed["orders"]["foreign_keys"][0]["on_update"], "SET NULL")
+        self.assertEqual(parsed["items"]["foreign_keys"][0]["on_delete"], "RESTRICT")
+        self.assertEqual(parsed["items"]["foreign_keys"][0]["on_update"], "CASCADE")
+
+        # 4. Native DB catalog parsers (PostgreSQL + MySQL) & SQLite table_xinfo generated column capture
+        pg_schema = db_mod.parse_postgres_catalog(
+            {
+                "tables": {
+                    "invoices": {
+                        "columns": {
+                            "id": {"type": "bigint", "notnull": True, "default": None, "pk": 1, "generated": False},
+                            "gross": {"type": "numeric(10,2)", "notnull": True, "default": None, "pk": 0, "generated": True},
+                        },
+                        "foreign_keys": [{"from": "user_id", "table": "users", "to": "id", "on_update": "NO ACTION", "on_delete": "CASCADE"}],
+                        "indexes": [{"name": "idx_invoices_user", "columns": ["user_id"], "unique": False}],
+                        "check_constraints": ["gross >= 0"],
+                    }
+                },
+                "extensions": ["uuid-ossp"],
+            }
+        )
+        self.assertTrue(pg_schema["invoices"]["columns"]["gross"]["generated"])
+        self.assertEqual(pg_schema["invoices"]["foreign_keys"][0]["on_delete"], "CASCADE")
+        self.assertEqual(pg_schema["__objects__"]["unsupported"], [{"kind": "extension", "name": "uuid-ossp"}])
+
+        my_schema = db_mod.parse_mysql_catalog(
+            {
+                "tables": {
+                    "invoices": {
+                        "columns": {
+                            "id": {"type": "bigint", "notnull": True, "default": None, "pk": 1, "generated": False},
+                            "gross": {"type": "decimal(10,2)", "notnull": True, "default": None, "pk": 0, "generated": True},
+                        }
+                    }
+                }
+            }
+        )
+        self.assertTrue(my_schema["invoices"]["columns"]["gross"]["generated"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sq = Path(tmp) / "gen.sqlite"
+            conn = sqlite3.connect(sq)
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, price INTEGER NOT NULL, total INTEGER GENERATED ALWAYS AS (price * 2) VIRTUAL)")
+            conn.commit()
+            conn.close()
+            sq_snap = db_mod.snapshot_sqlite(sq)
+            self.assertIn("total", sq_snap["schema"]["items"]["columns"])
+            self.assertTrue(sq_snap["schema"]["items"]["columns"]["total"]["generated"])
+
+        # 5. evaluate_response catches missing Content-Type, download byte_length drift & M15 semantic invariants
+        missing_ct = runner_mod.evaluate_response(
+            {
+                "contract_id": "ct.v1",
+                "feature": "api",
+                "method": "GET",
+                "uri": "/api/ping",
+                "capture_mode": "live_http",
+                "expected_response": {"status": 200, "content_type_prefix": "application/json"},
+            },
+            200,
+            {},
+            "{}",
+        )
+        self.assertEqual(missing_ct["status"], "failed")
+        self.assertIn("missing Content-Type", missing_ct["mismatches"][0])
+
+        bad_dl_size = runner_mod.evaluate_response(
+            {
+                "contract_id": "dl.v1",
+                "feature": "exports",
+                "method": "GET",
+                "uri": "/export.csv",
+                "capture_mode": "live_http",
+                "expected_response": {"status": 200, "expected_download": {"byte_length": 16}},
+            },
+            200,
+            {"content-type": "text/csv"},
+            "short",
+            actual_byte_length=5,
+        )
+        self.assertEqual(bad_dl_size["status"], "failed")
+        self.assertIn("byte_length mismatch", bad_dl_size["mismatches"][0])
+
+        semantic_fail = runner_mod.evaluate_response(
+            {
+                "contract_id": "sem.v1",
+                "feature": "orders",
+                "method": "GET",
+                "uri": "/api/orders",
+                "capture_mode": "live_http",
+                "expected_response": {
+                    "allowed_statuses": [401, 403],
+                    "middleware_order": ["auth", "throttle"],
+                    "sorted_by": {"path": "data", "key": "id", "direction": "asc"},
+                    "json_schema": {"data": [{"id": "integer"}]},
+                },
+            },
+            200,
+            {"content-type": "application/json", "x-middleware-order": "throttle,auth"},
+            json.dumps({"data": [{"id": 5}, {"id": 2}]}),
+        )
+        self.assertEqual(semantic_fail["status"], "failed")
+        joined_sem = "\n".join(semantic_fail["mismatches"])
+        self.assertIn("expected one of [401, 403]", joined_sem)
+        self.assertIn("middleware order mismatch", joined_sem)
+        self.assertIn("sort order mismatch", joined_sem)
+
 
 if __name__ == "__main__":
     unittest.main()

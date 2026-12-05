@@ -146,11 +146,15 @@ def evaluate_response(
     """Evaluate a target HTTP response against an ActionContract or workflow step."""
     expected_resp = contract.get("expected_response") or {}
     expected_status = int(expected_resp.get("status", contract.get("expected_status", 200)))
+    allowed_statuses = [int(s) for s in (expected_resp.get("allowed_statuses") or [])]
     volatile = set(expected_resp.get("volatile_fields") or [])
     lowered_headers = {k.lower(): v for k, v in (actual_headers or {}).items()}
     mismatches: list[str] = []
 
-    if actual_status != expected_status:
+    if allowed_statuses:
+        if actual_status not in allowed_statuses:
+            mismatches.append(f"status mismatch: expected one of {allowed_statuses}, got {actual_status}")
+    elif actual_status != expected_status:
         mismatches.append(f"status mismatch: expected {expected_status}, got {actual_status}")
 
     expected_redirect = expected_resp.get("redirect_location")
@@ -164,8 +168,17 @@ def evaluate_response(
     expected_ct = expected_resp.get("content_type_prefix")
     if expected_ct:
         actual_ct = lowered_headers.get("content-type", "").split(";")[0].strip()
-        if actual_ct and actual_ct != expected_ct:
+        if not actual_ct:
+            mismatches.append(f"content-type mismatch: expected {expected_ct}, got missing Content-Type header")
+        elif actual_ct != expected_ct:
             mismatches.append(f"content-type mismatch: expected {expected_ct}, got {actual_ct}")
+
+    exp_mw_order = expected_resp.get("middleware_order")
+    if exp_mw_order:
+        act_mw_raw = lowered_headers.get("x-middleware-order", "")
+        act_mw = [x.strip() for x in act_mw_raw.split(",") if x.strip()]
+        if act_mw != list(exp_mw_order):
+            mismatches.append(f"middleware order mismatch: expected {list(exp_mw_order)}, got {act_mw}")
 
     for req_hdr in expected_resp.get("required_headers") or []:
         if str(req_hdr).lower() not in lowered_headers:
@@ -197,8 +210,10 @@ def evaluate_response(
         expected_resp.get("json_schema") is not None
         or expected_resp.get("json_body") is not None
         or bool(expected_resp.get("validation_error_keys"))
+        or bool(expected_resp.get("validation_error_messages"))
         or bool(expected_resp.get("require_validation_envelope"))
         or bool(expected_resp.get("pagination_keys"))
+        or bool(expected_resp.get("sorted_by"))
         or bool(expected_resp.get("side_effects"))
     )
     if needs_json:
@@ -220,14 +235,25 @@ def evaluate_response(
             mismatches.extend(_diff_laravel_values(norm_exp, norm_act, field_policies=field_policies))
 
         exp_val_keys = sorted(expected_resp.get("validation_error_keys") or [])
-        if (exp_val_keys or expected_resp.get("require_validation_envelope")) and actual_status == 422:
+        exp_val_msgs = expected_resp.get("validation_error_messages") or {}
+        if (exp_val_keys or exp_val_msgs or expected_resp.get("require_validation_envelope")) and actual_status == 422:
             if not isinstance(parsed_actual, dict) or not isinstance(parsed_actual.get("message"), str) or not isinstance(parsed_actual.get("errors"), dict):
                 mismatches.append("422 response missing Laravel {message, errors} validation envelope")
-            elif exp_val_keys:
-                act_val_keys = sorted(parsed_actual["errors"].keys())
-                missing_keys = sorted(set(exp_val_keys) - set(act_val_keys))
-                if missing_keys:
-                    mismatches.append(f"missing validation error keys: {missing_keys}")
+            else:
+                if exp_val_keys:
+                    act_val_keys = sorted(parsed_actual["errors"].keys())
+                    missing_keys = sorted(set(exp_val_keys) - set(act_val_keys))
+                    if missing_keys:
+                        mismatches.append(f"missing validation error keys: {missing_keys}")
+                for f_key, exp_msg in sorted(exp_val_msgs.items()):
+                    act_msgs = parsed_actual["errors"].get(f_key)
+                    if not isinstance(act_msgs, list):
+                        mismatches.append(f"validation error '{f_key}' missing message array")
+                        continue
+                    exp_list = list(exp_msg) if isinstance(exp_msg, (list, tuple)) else [str(exp_msg)]
+                    for msg in exp_list:
+                        if msg not in act_msgs:
+                            mismatches.append(f"validation error '{f_key}' missing localized message {msg!r}")
 
         exp_page_keys = expected_resp.get("pagination_keys") or []
         if exp_page_keys:
@@ -239,6 +265,16 @@ def evaluate_response(
                     mismatches.append(f"missing pagination envelope keys: {missing_p}")
                 if not isinstance(parsed_actual.get("data"), list):
                     mismatches.append("pagination 'data' field must be an array (got non-list)")
+
+        sort_spec = expected_resp.get("sorted_by")
+        if isinstance(sort_spec, dict):
+            seq = parsed_actual.get(sort_spec.get("path", "data")) if isinstance(parsed_actual, dict) else parsed_actual
+            sort_key = sort_spec.get("key")
+            direction = str(sort_spec.get("direction", "asc")).lower()
+            if isinstance(seq, list) and sort_key:
+                extracted = [item.get(sort_key) for item in seq if isinstance(item, dict) and sort_key in item]
+                if extracted != sorted(extracted, reverse=(direction == "desc")):
+                    mismatches.append(f"sort order mismatch on '{sort_key}' ({direction}): got {extracted}")
 
     expected_effects = sorted(expected_resp.get("side_effects") or [])
     if expected_effects:
@@ -254,8 +290,22 @@ def evaluate_response(
                 f"content-disposition mismatch: expected {exp_dl['content_disposition']!r}, got {lowered_headers.get('content-disposition')!r}"
             )
         act_len = actual_byte_length if actual_byte_length is not None else len(actual_body.encode("utf-8", errors="replace"))
-        if exp_dl.get("byte_length") and act_len == 0:
-            mismatches.append("expected non-empty binary/download payload, got 0 bytes")
+        if exp_dl.get("byte_length") is not None:
+            exp_len = int(exp_dl["byte_length"])
+            tol = exp_dl.get("byte_length_tolerance")
+            if exp_len > 0 and act_len == 0:
+                mismatches.append("expected non-empty binary/download payload, got 0 bytes")
+            elif exp_dl.get("non_empty_only"):
+                pass
+            elif tol is not None:
+                if abs(act_len - exp_len) > int(tol):
+                    mismatches.append(
+                        f"download byte_length mismatch: expected {exp_len} +/- {int(tol)}, got {act_len}"
+                    )
+            elif act_len != exp_len:
+                mismatches.append(
+                    f"download byte_length mismatch: expected {exp_len} bytes, got {act_len}"
+                )
         if exp_dl.get("sha256"):
             act_hash = actual_sha256 or hashlib.sha256(actual_body.encode("utf-8", errors="replace")).hexdigest()
             if act_hash != exp_dl["sha256"]:

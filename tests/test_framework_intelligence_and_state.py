@@ -191,6 +191,63 @@ class TestFrameworkIntelligenceStateAndHooks(unittest.TestCase):
             self.assertFalse(ok_sym)
             self.assertIn("read-only", sym_reason)
 
+    def test_m14_fail_closed_guard_additional_mutators_and_expanded_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_src = ws / "app-php"
+            (php_src / "resources" / "views").mkdir(parents=True)
+            (php_src / "bootstrap").mkdir(parents=True)
+            (php_src / "lang" / "en").mkdir(parents=True)
+            (php_src / "tests" / "Feature").mkdir(parents=True)
+            (php_src / "routes").mkdir(parents=True)
+            (php_src / "resources" / "views" / "home.blade.php").write_text("<h1>v1</h1>", encoding="utf-8")
+            (php_src / "bootstrap" / "app.php").write_text("<?php // v1\n", encoding="utf-8")
+            (php_src / "lang" / "en" / "messages.php").write_text("<?php return ['ok' => 'OK'];\n", encoding="utf-8")
+            (php_src / "tests" / "Feature" / "HomeTest.php").write_text("<?php\n", encoding="utf-8")
+
+            state_mod.init_workspace(ws, source_path=php_src)
+            fp1 = state_mod.compute_source_fingerprint(php_src)
+            self.assertIn("resources/views/home.blade.php", fp1["files"])
+            self.assertIn("bootstrap/app.php", fp1["files"])
+            self.assertIn("lang/en/messages.php", fp1["files"])
+            self.assertIn("tests/Feature/HomeTest.php", fp1["files"])
+
+            # Mutating Blade view must trigger drift
+            (php_src / "resources" / "views" / "home.blade.php").write_text("<h1>v2</h1>", encoding="utf-8")
+            drift = state_mod.check_source_drift(ws)
+            self.assertTrue(drift["has_drift"])
+            self.assertIn("resources/views/home.blade.php", drift["modified_files"])
+
+            # Additional mutator vectors against PHP source must be denied
+            for bypass in (
+                f"perl -pi -e 's/v2/v3/' {php_src / 'resources' / 'views' / 'home.blade.php'}",
+                f"dd if=/dev/zero of={php_src / 'bootstrap' / 'app.php'} bs=1 count=1",
+                f"find {php_src / 'routes'} -exec rm {{}} +",
+            ):
+                ok_b, _ = guard_mod.evaluate_tool_call("bash", {"command": bypass}, ws)
+                self.assertFalse(ok_b, f"Bypass allowed: {bypass}")
+
+            # Corrupt state.json must fail closed
+            (ws / ".laravel-migrate" / "state.json").write_text("{corrupt", encoding="utf-8")
+            ok_corrupt, corrupt_reason = guard_mod.evaluate_tool_call("write_file", {"Path": str(ws / "foo.go")}, ws)
+            self.assertFalse(ok_corrupt)
+            self.assertIn("corrupt", corrupt_reason.lower())
+
+        # Empty or malformed JSON stdin to CLI must fail closed
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+
+        buf = io.StringIO()
+        with patch("sys.stdin", io.StringIO("{bad-json")), redirect_stdout(buf):
+            rc = guard_mod.main(["--runtime", "antigravity"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(buf.getvalue())["decision"], "deny")
+
+        with patch("sys.stdin", io.StringIO("")):
+            rc_claude = guard_mod.main(["--runtime", "claude"])
+        self.assertEqual(rc_claude, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

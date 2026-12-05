@@ -150,23 +150,54 @@ def _extract_group_blocks(text: str) -> list[tuple[int, int, str, list[str]]]:
     return blocks
 
 
+def _collect_route_files(source_dir: Path) -> list[Path]:
+    """Collect route PHP files recursively under routes/ plus custom route files registered in bootstrap/providers."""
+    files: dict[Path, None] = {}
+    routes_dir = source_dir / "routes"
+    if routes_dir.is_dir():
+        for p in sorted(routes_dir.rglob("*.php")):
+            if p.is_file():
+                files[p.resolve()] = None
+
+    for reg in (source_dir / "bootstrap" / "app.php", source_dir / "app" / "Providers" / "RouteServiceProvider.php"):
+        if reg.is_file():
+            reg_text = _read_text(reg)
+            for m in re.finditer(r"(?:base_path|__DIR__\s*\.\s*['\"][^'\"]*)['\"]([^'\"]+\.php)['\"]", reg_text):
+                cand = (source_dir / m.group(1).lstrip("/")).resolve()
+                if cand.is_file():
+                    files[cand] = None
+            for m in re.finditer(r"['\"](routes/[^'\"]+\.php)['\"]", reg_text):
+                cand = (source_dir / m.group(1)).resolve()
+                if cand.is_file():
+                    files[cand] = None
+
+    return sorted(files.keys())
+
+
 def inspect_routes_static(source_dir: Path) -> list[dict[str, Any]]:
     routes_dir = source_dir / "routes"
-    if not routes_dir.is_dir():
+    route_files = _collect_route_files(source_dir)
+    if not route_files:
         return []
 
     discovered: list[dict[str, Any]] = []
-    for route_file in sorted(routes_dir.glob("*.php")):
+    for route_file in route_files:
         text = _read_text(route_file)
-        rel = route_file.relative_to(source_dir).as_posix()
-        base_prefix = "/api" if route_file.name == "api.php" else ""
+        try:
+            rel = route_file.relative_to(source_dir.resolve()).as_posix()
+        except ValueError:
+            rel = route_file.name
+        is_api = route_file.name == "api.php" or (
+            routes_dir.is_dir() and "api" in rel.split("/")
+        )
+        base_prefix = "/api" if is_api else ""
         groups = _extract_group_blocks(text)
 
         for match in ROUTE_CALL_RE.finditer(text):
             pos = match.start()
             method, raw_uri = match.groups()
             active_prefixes = [base_prefix] if base_prefix else []
-            active_mw: list[str] = ["api"] if route_file.name == "api.php" else ["web"]
+            active_mw: list[str] = ["api"] if is_api else ["web"]
             for g_start, g_end, g_prefix, g_mw in groups:
                 if g_start <= pos <= g_end:
                     if g_prefix:

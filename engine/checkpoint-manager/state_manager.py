@@ -31,11 +31,23 @@ FINGERPRINT_PATTERNS = (
     "composer.json",
     "composer.lock",
     "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    ".env.example",
     "artisan",
+    "bootstrap/**/*.php",
     "routes/**/*.php",
     "database/migrations/**/*.php",
+    "database/seeders/**/*.php",
     "app/**/*.php",
     "config/**/*.php",
+    "lang/**/*",
+    "resources/**/*",
+    "public/**/*",
+    "tests/**/*.php",
 )
 
 

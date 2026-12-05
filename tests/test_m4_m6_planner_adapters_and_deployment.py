@@ -372,6 +372,106 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertEqual(rep["cutover_checks"]["applied_migrations"], "failed")
             self.assertEqual(rep["overall_status"], "failed")
 
+    def test_m15_m16_lockfile_toolchain_entrypoint_gates_and_compatibility_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            go_app = ws / "ledger-go"
+            (go_app / "handlers").mkdir(parents=True)
+            (go_app / "go.mod").write_text(
+                "module ledger\n\ngo 1.24.2\n\nrequire github.com/mattn/go-sqlite3 v1.14.24\n",
+                encoding="utf-8",
+            )
+            (go_app / "package.json").write_text('{"name":"ledger"}\n', encoding="utf-8")
+            (go_app / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+            (go_app / "handlers" / "orders.go").write_text("package handlers\n", encoding="utf-8")
+
+            mig = ws / ".laravel-migrate"
+            (mig / "audit").mkdir(parents=True)
+            (mig / "plans" / "go").mkdir(parents=True)
+            (mig / "verification").mkdir(parents=True)
+
+            inv_path = mig / "audit" / "inventory.json"
+            inv_path.write_text(
+                json.dumps(
+                    {
+                        "routes": [{"file": "routes/api.php", "method": "get", "uri": "/api/orders"}],
+                        "job_details": [{"file": "app/Jobs/SyncJob.php", "queued": True, "queue": "default"}],
+                        "schedules": [{"file": "routes/console.php", "target": "cleanup", "frequencies": ["daily"]}],
+                        "frontend_stack": {"uses_vite": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (mig / "audit" / "database.json").write_text(
+                json.dumps({"created_tables": ["orders"], "env_metadata": {"DB_CONNECTION": "sqlite"}}),
+                encoding="utf-8",
+            )
+            (mig / "plans" / "go" / "plan.json").write_text(
+                json.dumps({"features": [{"feature": "orders", "target_artifacts": ["handlers/orders.go"]}]}),
+                encoding="utf-8",
+            )
+            (mig / "verification" / "differential-results.json").write_text(
+                json.dumps(
+                    {
+                        "overall_status": "verified",
+                        "results": [
+                            {
+                                "contract_id": "orders.index.v1",
+                                "feature": "orders",
+                                "method": "GET",
+                                "uri": "/api/orders",
+                                "status": "verified",
+                                "evidence_tier": "target_replay",
+                                "mismatches": [],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (mig / "verification" / "database-parity.json").write_text(
+                json.dumps({"compatible": True, "status": "verified", "parity": True, "missing_tables": [], "table_diffs": {}}),
+                encoding="utf-8",
+            )
+
+            deploy_mod.generate_deployment_artifacts(
+                go_app, "go", "ledger-go", audit_database_json=mig / "audit" / "database.json", audit_inventory_json=inv_path
+            )
+            df_text = (go_app / "deployment" / "Dockerfile").read_text(encoding="utf-8")
+            ci_text = (go_app / "deployment" / "ci" / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn("FROM golang:1.24-bookworm AS builder", df_text)
+            self.assertIn("pnpm install --frozen-lockfile", df_text)
+            self.assertIn("CGO_ENABLED=1 go build", df_text)
+            self.assertIn("go-version: '1.24'", ci_text)
+            self.assertIn("pnpm install --frozen-lockfile", ci_text)
+
+            # verify_deployment MUST fail when /up route, queue:work, or schedule:run are missing
+            dep_fail = deploy_mod.verify_deployment(go_app, audit_inventory_json=inv_path)
+            self.assertFalse(dep_fail["ready"])
+            self.assertIn("queue:work", dep_fail["missing_entrypoints"])
+            self.assertIn("schedule:run", dep_fail["missing_entrypoints"])
+            self.assertIn("health_route (/up or /health)", dep_fail["missing_entrypoints"])
+
+            (go_app / "handlers" / "orders.go").write_text(
+                'package handlers\nconst h = "/up"\nconst q = "queue:work"\nconst s = "schedule:run"\n',
+                encoding="utf-8",
+            )
+            dep_ok = deploy_mod.verify_deployment(go_app, audit_inventory_json=inv_path)
+            self.assertTrue(dep_ok["ready"])
+            (mig / "verification" / "deployment-check.json").write_text(json.dumps(dep_ok), encoding="utf-8")
+
+            state_mod.init_workspace(ws, source_path=ws, go_target=go_app, active_target="go")
+            rep = report_mod.build_parity_report(ws)
+            self.assertTrue((mig / "reports" / "compatibility-ledger.json").is_file())
+            ledger = json.loads((mig / "reports" / "compatibility-ledger.json").read_text(encoding="utf-8"))
+            kinds = {e["kind"]: e for e in ledger["entries"]}
+            self.assertEqual(kinds["route"]["verification_status"], "verified")
+            self.assertEqual(kinds["table"]["verification_status"], "verified")
+            self.assertEqual(kinds["queue_job"]["verification_status"], "partially_verified")
+            self.assertEqual(kinds["schedule"]["verification_status"], "partially_verified")
+            self.assertIn("Compatibility Ledger", (mig / "reports" / "parity-report.md").read_text(encoding="utf-8"))
+            self.assertEqual(rep["compatibility_ledger_summary"]["total_entries"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()
