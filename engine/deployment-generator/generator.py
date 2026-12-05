@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -1161,36 +1162,8 @@ def verify_deployment_runtime(
     }
 
 
-def verify_cutover_rehearsal(
-    target_dir: Path,
-    pending_php_jobs: int = 0,
-    queue_bridge_enabled: bool = False,
-    sequence_check_passed: bool = True,
-    backup_verified: bool = True,
-    workspace: Path | None = None,
-) -> dict[str, Any]:
-    """M29/M37.6: Validate rolling cutover readiness, queue drain/bridge safety, sequence sync & schema-v1 rollback proof."""
-    root = target_dir.resolve()
-    dep_dir = root / "deployment"
-    has_rollback = (dep_dir / "rollback.md").is_file()
-    has_checklist = (dep_dir / "cutover-checklist.md").is_file()
-    queue_safe = (pending_php_jobs == 0) or queue_bridge_enabled
-
-    blockers: list[str] = []
-    if not has_rollback:
-        blockers.append("missing deployment/rollback.md runbook")
-    if not has_checklist:
-        blockers.append("missing deployment/cutover-checklist.md")
-    if not backup_verified:
-        blockers.append("backup restoration not verified on staging")
-    if not sequence_check_passed:
-        blockers.append("target auto-increment/sequence state lags behind source database")
-    if not queue_safe:
-        blockers.append(
-            f"{pending_php_jobs} pending PHP-serialized queue jobs remain without drain or bridge"
-        )
-
-    ready = len(blockers) == 0
+def _workspace_artifact_context(workspace: Path | None, target_dir: Path | None = None) -> tuple[str, str, str, str]:
+    """Return (target_kind, audit_fp, source_fp, plan_fp) bound to workspace state and plans."""
     ws_target = "go"
     audit_fp = ""
     source_fp = ""
@@ -1210,8 +1183,359 @@ def verify_cutover_rehearsal(
         pl_p = mig / "plans" / ws_target / "plan.json"
         if pl_p.is_file():
             plan_fp = hashlib.sha256(pl_p.read_bytes()).hexdigest()
-    elif (root / "Cargo.toml").is_file():
+    elif target_dir is not None and (target_dir.resolve() / "Cargo.toml").is_file():
         ws_target = "rust"
+    return ws_target, audit_fp, source_fp, plan_fp
+
+
+def _http_json_probe(
+    opener: urllib.request.OpenerDirector,
+    url: str,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    timeout: float = 5.0,
+) -> tuple[int, Any]:
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                parsed = {"raw": raw}
+            return int(resp.status), parsed
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                parsed = {"raw": raw}
+            return int(exc.code), parsed
+        finally:
+            exc.close()
+
+
+def _redis_resp_cmd(host: str, port: int, *args: str, password: str | None = None, db: int | None = None, timeout: float = 3.0) -> str:
+    """Minimal dependency-free RESP2 TCP helper for Redis ping/get/set checks."""
+    def _encode(parts: tuple[str, ...]) -> bytes:
+        chunks = [f"*{len(parts)}\r\n".encode("ascii")]
+        for p in parts:
+            b = p.encode("utf-8")
+            chunks.append(f"${len(b)}\r\n".encode("ascii") + b + b"\r\n")
+        return b"".join(chunks)
+
+    def _read_reply(sock: socket.socket) -> str:
+        buf = b""
+        while b"\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        line = buf.split(b"\r\n", 1)[0].decode("utf-8", errors="replace")
+        if line.startswith("$"):
+            n = int(line[1:])
+            if n < 0:
+                return ""
+            rest = buf.split(b"\r\n", 1)[1]
+            while len(rest) < n + 2:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                rest += chunk
+            return rest[:n].decode("utf-8", errors="replace")
+        return line
+
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        if password:
+            sock.sendall(_encode(("AUTH", password)))
+            resp = _read_reply(sock)
+            if resp.startswith("-"):
+                raise RuntimeError(f"Redis AUTH failed: {resp}")
+        if db is not None and db > 0:
+            sock.sendall(_encode(("SELECT", str(db))))
+            resp = _read_reply(sock)
+            if resp.startswith("-"):
+                raise RuntimeError(f"Redis SELECT {db} failed: {resp}")
+        sock.sendall(_encode(tuple(args)))
+        return _read_reply(sock)
+
+
+def _probe_redis_coexistence(redis_url: str) -> dict[str, Any]:
+    parsed = urllib.parse.urlparse(redis_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 6379
+    db_num = int(parsed.path.lstrip("/") or "0") if parsed.path.lstrip("/").isdigit() else 0
+    password = urllib.parse.unquote(parsed.password) if parsed.password else None
+    key = f"lm:coexist:probe:{os.getpid()}:{int(time.time() * 1000)}"
+    val = json.dumps({"writer": "target", "ts": int(time.time())})
+    pong = _redis_resp_cmd(host, port, "PING", password=password, db=db_num)
+    if "+PONG" not in pong:
+        raise RuntimeError(f"Unexpected Redis PING response: {pong!r}")
+    set_r = _redis_resp_cmd(host, port, "SET", key, val, "EX", "30", password=password, db=db_num)
+    if not set_r.startswith("+OK"):
+        raise RuntimeError(f"Redis SET failed: {set_r!r}")
+    got = _redis_resp_cmd(host, port, "GET", key, password=password, db=db_num)
+    _redis_resp_cmd(host, port, "DEL", key, password=password, db=db_num)
+    if got != val:
+        raise RuntimeError(f"Redis coexistence GET mismatch: expected {val!r}, got {got!r}")
+    return {"checked": True, "passed": True, "host": host, "port": port, "db": db_num}
+
+
+def _extract_row_id(payload: Any) -> int | None:
+    if isinstance(payload, dict):
+        if isinstance(payload.get("id"), int):
+            return int(payload["id"])
+        for inner in payload.values():
+            if isinstance(inner, dict) and isinstance(inner.get("id"), int):
+                return int(inner["id"])
+    return None
+
+
+def _response_contains_marker(payload: Any, field: str, marker: str) -> bool:
+    if isinstance(payload, list):
+        return any(_response_contains_marker(item, field, marker) for item in payload)
+    if isinstance(payload, dict):
+        if str(payload.get(field) or "") == marker:
+            return True
+        return any(_response_contains_marker(v, field, marker) for v in payload.values())
+    return False
+
+
+def verify_coexistence_and_rollback(
+    php_url: str,
+    target_url: str,
+    *,
+    write_route: str = "/api/orders",
+    read_route: str | None = None,
+    marker_field: str = "sku",
+    php_payload_factory: Any = None,
+    target_payload_factory: Any = None,
+    concurrent_pairs: int = 2,
+    redis_url: str | None = None,
+    allow_remote_url: bool = False,
+    target_dir: Path | None = None,
+    workspace: Path | None = None,
+) -> dict[str, Any]:
+    """M41: Verify live PHP/target dual-traffic coexistence on shared DB/Redis and rollback safety after target writes."""
+    r_route = read_route or write_route
+    errors: list[str] = []
+    for label, u in (("php_url", php_url), ("target_url", target_url)):
+        err = _validate_probe_url(u, allow_remote=allow_remote_url)
+        if err:
+            errors.append(f"{label}: {err}")
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    base_ts = int(time.time() * 1000)
+
+    def _mk_php(tag: str) -> dict[str, Any]:
+        if php_payload_factory is not None:
+            return dict(php_payload_factory(tag))
+        return {marker_field: f"COEX-PHP-{base_ts}-{tag}", "quantity": 1, "unit_price": "15.00"}
+
+    def _mk_tgt(tag: str) -> dict[str, Any]:
+        if target_payload_factory is not None:
+            return dict(target_payload_factory(tag))
+        return {marker_field: f"COEX-TGT-{base_ts}-{tag}", "quantity": 2, "unit_price": "25.50"}
+
+    php_write_ok = False
+    target_reads_php = False
+    concurrent_writes_ok = False
+    target_write_ok = False
+    php_reads_target = False
+    php_post_rollback_ok = False
+    sequence_monotonic = False
+    redis_info: dict[str, Any] = {"checked": False, "passed": True}
+    all_ids: list[int] = []
+    target_cutover_id: int | None = None
+    php_rollback_id: int | None = None
+
+    if not errors:
+        # 1. PHP write -> Target reads from shared DB
+        p1 = _mk_php("pre")
+        p1_marker = str(p1.get(marker_field) or "")
+        st, body = _http_json_probe(opener, f"{php_url.rstrip('/')}{write_route}", method="POST", payload=p1)
+        if st in (200, 201):
+            php_write_ok = True
+            rid = _extract_row_id(body)
+            if rid is not None:
+                all_ids.append(rid)
+        else:
+            errors.append(f"PHP pre-coexistence write returned status {st}: {body}")
+
+        if php_write_ok:
+            st_r, body_r = _http_json_probe(opener, f"{target_url.rstrip('/')}{r_route}")
+            if st_r == 200 and _response_contains_marker(body_r, marker_field, p1_marker):
+                target_reads_php = True
+            else:
+                errors.append(f"Target failed to read PHP-written '{p1_marker}' (status={st_r})")
+
+        # 2. Concurrent interleaved writes from PHP and Target on shared DB
+        concurrent_ok_cnt = 0
+        concurrent_tasks: list[tuple[str, str, dict[str, Any]]] = []
+        for idx in range(max(1, concurrent_pairs)):
+            concurrent_tasks.append(("php", f"{php_url.rstrip('/')}{write_route}", _mk_php(f"c{idx}")))
+            concurrent_tasks.append(("target", f"{target_url.rstrip('/')}{write_route}", _mk_tgt(f"c{idx}")))
+        with ThreadPoolExecutor(max_workers=min(4, len(concurrent_tasks))) as pool:
+            futs = [
+                (who, pool.submit(_http_json_probe, opener, url, "POST", payload))
+                for who, url, payload in concurrent_tasks
+            ]
+            for who, fut in futs:
+                cst, cbody = fut.result()
+                if cst in (200, 201):
+                    concurrent_ok_cnt += 1
+                    rid = _extract_row_id(cbody)
+                    if rid is not None:
+                        all_ids.append(rid)
+                else:
+                    errors.append(f"Concurrent {who} write failed with status {cst}: {cbody}")
+        concurrent_writes_ok = concurrent_ok_cnt == len(concurrent_tasks)
+
+        # 3. Cutover phase: Target writes record -> Rollback phase: PHP reads Target-written record
+        t_cut = _mk_tgt("cutover")
+        t_marker = str(t_cut.get(marker_field) or "")
+        st_tc, body_tc = _http_json_probe(opener, f"{target_url.rstrip('/')}{write_route}", method="POST", payload=t_cut)
+        if st_tc in (200, 201):
+            target_write_ok = True
+            target_cutover_id = _extract_row_id(body_tc)
+            if target_cutover_id is not None:
+                all_ids.append(target_cutover_id)
+        else:
+            errors.append(f"Target cutover write failed with status {st_tc}: {body_tc}")
+
+        if target_write_ok:
+            st_pr, body_pr = _http_json_probe(opener, f"{php_url.rstrip('/')}{r_route}")
+            if st_pr == 200 and _response_contains_marker(body_pr, marker_field, t_marker):
+                php_reads_target = True
+            else:
+                errors.append(f"Post-rollback PHP failed to read target-written '{t_marker}' (status={st_pr})")
+
+        # 4. Post-rollback PHP write must succeed with monotonic sequence ID > target write ID
+        p_rb = _mk_php("rollback")
+        p_rb_marker = str(p_rb.get(marker_field) or "")
+        st_rb, body_rb = _http_json_probe(opener, f"{php_url.rstrip('/')}{write_route}", method="POST", payload=p_rb)
+        if st_rb in (200, 201):
+            php_post_rollback_ok = True
+            php_rollback_id = _extract_row_id(body_rb)
+            if php_rollback_id is not None:
+                all_ids.append(php_rollback_id)
+            st_chk, body_chk = _http_json_probe(opener, f"{php_url.rstrip('/')}{r_route}")
+            if st_chk != 200 or not _response_contains_marker(body_chk, marker_field, p_rb_marker):
+                php_post_rollback_ok = False
+                errors.append(f"PHP post-rollback row '{p_rb_marker}' missing on immediate readback")
+        else:
+            errors.append(f"PHP post-rollback write failed with status {st_rb}: {body_rb}")
+
+        if target_cutover_id is not None and php_rollback_id is not None:
+            sequence_monotonic = (php_rollback_id > target_cutover_id) and (len(all_ids) == len(set(all_ids)))
+            if not sequence_monotonic:
+                errors.append(
+                    f"Shared sequence regression detected: target_cutover_id={target_cutover_id}, php_rollback_id={php_rollback_id}, ids={all_ids}"
+                )
+        elif php_post_rollback_ok and target_write_ok:
+            sequence_monotonic = True
+
+        # 5. Optional shared Redis coexistence check
+        if redis_url:
+            try:
+                redis_info = _probe_redis_coexistence(redis_url)
+            except Exception as exc:
+                redis_info = {"checked": True, "passed": False, "error": str(exc)}
+                errors.append(str(exc))
+
+    checks_bools = [
+        ("php_write_shared_db", php_write_ok),
+        ("target_reads_php_write", target_reads_php),
+        ("concurrent_dual_writes", concurrent_writes_ok),
+        ("target_cutover_write", target_write_ok),
+        ("php_reads_target_write_on_rollback", php_reads_target),
+        ("php_post_rollback_write", php_post_rollback_ok),
+        ("shared_sequence_monotonic", sequence_monotonic),
+    ]
+    if redis_info.get("checked"):
+        checks_bools.append(("shared_redis_coexistence", bool(redis_info.get("passed"))))
+
+    passed_checks = [name for name, ok in checks_bools if ok]
+    total_cnt = len(checks_bools)
+    passed_cnt = len(passed_checks)
+    all_ok = (passed_cnt == total_cnt) and len(errors) == 0
+
+    ws_target, audit_fp, source_fp, plan_fp = _workspace_artifact_context(workspace, target_dir)
+    run_id = f"coexist-{hashlib.sha256(f'{php_url}|{target_url}|{base_ts}'.encode()).hexdigest()[:12]}"
+
+    return {
+        "schema_version": 1,
+        "producer": "laravel-migrate-deployment",
+        "artifact_kind": "rollback_verification",
+        "run_id": run_id,
+        "boundary_id": "state.database_records",
+        "target": ws_target,
+        "source_fingerprint": source_fp,
+        "audit_fingerprint": audit_fp,
+        "plan_fingerprint": plan_fp,
+        "command": ["verify_coexistence_and_rollback", php_url, target_url],
+        "exit_code": 0 if all_ok else 1,
+        "assertions_total": total_cnt,
+        "assertions_passed": passed_cnt,
+        "assertions_failed": total_cnt - passed_cnt,
+        "assertions_skipped": 0,
+        "checks_verified": passed_checks,
+        "rollback_tested": all_ok,
+        "coexistence_verified": all_ok,
+        "target_write_read_by_php": php_reads_target,
+        "php_post_rollback_write_ok": php_post_rollback_ok,
+        "sequence_monotonic": sequence_monotonic,
+        "shared_redis": redis_info,
+        "observed_ids": all_ids,
+        "status": "verified" if all_ok else "failed",
+        "errors": errors,
+    }
+
+
+def verify_cutover_rehearsal(
+    target_dir: Path,
+    pending_php_jobs: int = 0,
+    queue_bridge_enabled: bool = False,
+    sequence_check_passed: bool = True,
+    backup_verified: bool = True,
+    workspace: Path | None = None,
+    coexistence_verified: bool | None = None,
+) -> dict[str, Any]:
+    """M29/M37.6/M41: Validate rolling cutover readiness, queue drain/bridge safety, sequence sync & rollback proof."""
+    root = target_dir.resolve()
+    dep_dir = root / "deployment"
+    has_rollback = (dep_dir / "rollback.md").is_file()
+    has_checklist = (dep_dir / "cutover-checklist.md").is_file()
+    queue_safe = (pending_php_jobs == 0) or queue_bridge_enabled
+
+    blockers: list[str] = []
+    if not has_rollback:
+        blockers.append("missing deployment/rollback.md runbook")
+    if not has_checklist:
+        blockers.append("missing deployment/cutover-checklist.md")
+    if not backup_verified:
+        blockers.append("backup restoration not verified on staging")
+    if not sequence_check_passed:
+        blockers.append("target auto-increment/sequence state lags behind source database")
+    if not queue_safe:
+        blockers.append(
+            f"{pending_php_jobs} pending PHP-serialized queue jobs remain without drain or bridge"
+        )
+    if coexistence_verified is False:
+        blockers.append("live PHP/target dual-traffic coexistence & rollback rehearsal not verified")
+
+    ready = len(blockers) == 0
+    ws_target, audit_fp, source_fp, plan_fp = _workspace_artifact_context(workspace, root)
+
+    base_checks = ["rollback_runbook", "cutover_checklist", "sequence_sync", "backup_verified", "queue_drain_safe"]
+    total_asserts = len(base_checks) + (1 if coexistence_verified is not None else 0)
+    if coexistence_verified is True:
+        base_checks.append("coexistence_rollback")
 
     run_id = f"cutover-{hashlib.sha256(f'{root}|{audit_fp}|{ws_target}'.encode()).hexdigest()[:12]}"
     return {
@@ -1226,11 +1550,11 @@ def verify_cutover_rehearsal(
         "plan_fingerprint": plan_fp,
         "command": ["verify_cutover_rehearsal"],
         "exit_code": 0 if ready else 1,
-        "assertions_total": 5,
-        "assertions_passed": 5 - len(blockers),
+        "assertions_total": total_asserts,
+        "assertions_passed": total_asserts - len(blockers),
         "assertions_failed": len(blockers),
         "assertions_skipped": 0,
-        "checks_verified": ["rollback_runbook", "cutover_checklist", "sequence_sync", "backup_verified", "queue_drain_safe"] if ready else [],
+        "checks_verified": base_checks if ready else [],
         "rollback_tested": ready,
         "cutover_ready": ready,
         "status": "verified" if ready else "blocked",
@@ -1240,6 +1564,7 @@ def verify_cutover_rehearsal(
         "queue_bridge_enabled": queue_bridge_enabled,
         "sequence_check_passed": sequence_check_passed,
         "backup_verified": backup_verified,
+        "coexistence_verified": coexistence_verified,
         "blockers": blockers,
     }
 
@@ -1273,7 +1598,38 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--allow-remote-health-url", action="store_true", help="Allow non-loopback health/business probe URLs.")
     p_ver.add_argument("--output", help="Optional JSON output file path.")
 
+    p_coex = sub.add_parser("coexist-verify", help="Verify M41 live PHP/target coexistence & post-target-write rollback.")
+    p_coex.add_argument("--php-url", required=True)
+    p_coex.add_argument("--target-url", required=True)
+    p_coex.add_argument("--write-route", default="/api/orders")
+    p_coex.add_argument("--read-route")
+    p_coex.add_argument("--marker-field", default="sku")
+    p_coex.add_argument("--redis-url")
+    p_coex.add_argument("--workspace")
+    p_coex.add_argument("--target")
+    p_coex.add_argument("--allow-remote-url", action="store_true")
+    p_coex.add_argument("--output", help="Optional JSON output file path.")
+
     args = parser.parse_args(argv)
+    if args.command == "coexist-verify":
+        res = verify_coexistence_and_rollback(
+            args.php_url,
+            args.target_url,
+            write_route=args.write_route,
+            read_route=args.read_route,
+            marker_field=args.marker_field,
+            redis_url=args.redis_url,
+            allow_remote_url=args.allow_remote_url,
+            target_dir=Path(args.target) if args.target else None,
+            workspace=Path(args.workspace) if args.workspace else None,
+        )
+        encoded = json.dumps(res, indent=2) + "\n"
+        if args.output:
+            out_p = Path(args.output)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(encoded, encoding="utf-8")
+        print(encoded.strip())
+        return 0 if res["coexistence_verified"] else 1
     if args.command == "generate":
         res = generate_deployment_artifacts(
             Path(args.target),
