@@ -271,6 +271,30 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertEqual(pkgs["spatie/laravel-webhook-server"], "custom_port_required")
             self.assertEqual(pkgs["laravel/scout"], "custom_port_required")
 
+            # Verify schedule/queue/storage/broadcast-aware deployment generation
+            rust_app = ws / "enterprise-rust"
+            rust_app.mkdir()
+            # Add a custom queue job in inventory.json to verify worker queue flags
+            inv_path = mig / "audit" / "inventory.json"
+            inv_data = json.loads(inv_path.read_text(encoding="utf-8"))
+            inv_data["job_details"] = [{"file": "app/Jobs/SendMail.php", "queued": True, "queue": "emails"}]
+            inv_path.write_text(json.dumps(inv_data), encoding="utf-8")
+
+            deploy_mod.generate_deployment_artifacts(
+                rust_app,
+                "rust",
+                "enterprise-rust",
+                audit_database_json=mig / "audit" / "database.json",
+                audit_inventory_json=inv_path,
+            )
+            cron_text = (rust_app / "deployment" / "scheduler" / "cron").read_text(encoding="utf-8")
+            worker_text = (rust_app / "deployment" / "workers" / "worker.conf").read_text(encoding="utf-8")
+            env_text = (rust_app / "deployment" / "production.env.example").read_text(encoding="utf-8")
+            self.assertIn("billing:sync", cron_text)
+            self.assertIn("--queue=emails,default", worker_text)
+            self.assertIn("AWS_BUCKET=", env_text)
+            self.assertIn("REVERB_APP_KEY=", env_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -172,6 +172,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - End-to-end tests verify auto-synthesized CLI contracts, mail/notification/webhook side-effect assertions, and HMAC-SHA256 signed webhook capture/replay.
 
 ### 12. Schedule-Aware Deployment & Subsystem Security Checks (`generator.py` & `security_scan.py`)
+- **Status**: `[x]` Completed — enriched `generator.py` with `--audit-inventory` (`cron` schedule comments, custom `--queue=` worker flags, S3/broadcast env keys), added constant-time webhook signature verification checks in `security_scan.py`, and updated `skills/migrate/SKILL.md`.
 - **Priority**: Medium
 - **Target Files**:
   - `engine/deployment-generator/generator.py`

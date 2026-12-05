@@ -29,6 +29,10 @@ SPECULATIVE_REPO_RE = re.compile(
     r'(?:type\s+[A-Za-z0-9_]+Repository\s+interface\b|pub\s+trait\s+[A-Za-z0-9_]+Repository\b)'
 )
 
+NON_CONST_SIG_CMP_RE = re.compile(
+    r'\b(?:sig|signature|expected_sig|provided_sig|hmac_header)\b\s*(?:==|!=)\s*'
+)
+
 
 def scan_target(target_dir: Path, kind: str) -> dict[str, Any]:
     """Scan Go or Rust target source files for security anti-patterns and SOLID smells."""
@@ -81,6 +85,27 @@ def scan_target(target_dir: Path, kind: str) -> dict[str, Any]:
                                 "snippet": "<redacted>",
                             }
                         )
+                    if "webhook" in rel.lower() and NON_CONST_SIG_CMP_RE.search(line):
+                        blocking.append(
+                            {
+                                "rule": "non_constant_time_webhook_sig",
+                                "severity": "high",
+                                "file": rel,
+                                "line": idx,
+                                "snippet": line.strip()[:120],
+                            }
+                        )
+
+            if not is_test and "webhook" in rel.lower() and not re.search(
+                r"(?:hmac|ConstantTime|verify_slice|Equal|Signature)", text, re.IGNORECASE
+            ):
+                advisory.append(
+                    {
+                        "rule": "webhook_signature_check_missing",
+                        "file": rel,
+                        "note": "Verify inbound webhook handler validates cryptographic signatures.",
+                    }
+                )
 
             if SPECULATIVE_REPO_RE.search(text):
                 advisory.append(

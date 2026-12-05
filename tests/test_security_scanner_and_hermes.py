@@ -79,6 +79,26 @@ class TestSecurityScannerAndHermes(unittest.TestCase):
             self.assertIn("raw_sql_rust_format", rules)
             self.assertIn("hardcoded_secret", rules)
 
+    def test_security_scanner_detects_non_constant_time_webhook_signature(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            go_app = Path(tmp) / "go-wh"
+            (go_app / "handlers" / "webhooks").mkdir(parents=True)
+            (go_app / "handlers" / "webhooks" / "stripe.go").write_text(
+                "package webhooks\nfunc Handle(sig, expected string) bool { return sig == expected }\n",
+                encoding="utf-8",
+            )
+            bad = sec_mod.scan_target(go_app, "go")
+            self.assertFalse(bad["passed"])
+            self.assertEqual(bad["blocking_findings"][0]["rule"], "non_constant_time_webhook_sig")
+
+            (go_app / "handlers" / "webhooks" / "stripe.go").write_text(
+                'package webhooks\nimport "crypto/hmac"\nfunc Handle(sig, expected []byte) bool { return hmac.Equal(sig, expected) }\n',
+                encoding="utf-8",
+            )
+            good = sec_mod.scan_target(go_app, "go")
+            self.assertTrue(good["passed"])
+            self.assertEqual(good["advisory_warnings"], [])
+
     def test_hermes_plugin_wrapper_registers_and_runs_tools(self) -> None:
         self.assertTrue((REPO_ROOT / "hermes" / "plugin.yaml").is_file())
         ctx = _MockHermesContext()

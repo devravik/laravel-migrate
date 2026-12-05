@@ -103,8 +103,18 @@ def _render_compose(app_name: str, db_driver: str) -> str:
     )
 
 
-def _render_env_example(env_keys: list[str], db_driver: str) -> str:
-    keys = sorted(set(env_keys) | {"APP_ENV", "APP_PORT", "DB_CONNECTION", "REDIS_URL"})
+def _render_env_example(
+    env_keys: list[str],
+    db_driver: str,
+    storage_disks: list[str] | None = None,
+    has_broadcast: bool = False,
+) -> str:
+    extra_keys: set[str] = {"APP_ENV", "APP_PORT", "DB_CONNECTION", "REDIS_URL"}
+    if storage_disks and any(d != "local" for d in storage_disks):
+        extra_keys.update({"FILESYSTEM_DISK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_DEFAULT_REGION", "AWS_BUCKET"})
+    if has_broadcast:
+        extra_keys.update({"BROADCAST_CONNECTION", "REVERB_APP_KEY", "REVERB_APP_SECRET"})
+    keys = sorted(set(env_keys) | extra_keys)
     lines: list[str] = ["# Production environment contract (populate via secret manager; never commit real secrets)"]
     for k in keys:
         if k == "APP_ENV":
@@ -126,6 +136,7 @@ def generate_deployment_artifacts(
     app_name: str,
     audit_database_json: Path | None = None,
     force: bool = False,
+    audit_inventory_json: Path | None = None,
 ) -> dict[str, Any]:
     """Generate deployment/ artifacts inside target_dir without clobbering existing files."""
     if kind not in ("go", "rust"):
@@ -138,11 +149,41 @@ def generate_deployment_artifacts(
         db_driver = str((db_info.get("env_metadata") or {}).get("DB_CONNECTION", "pgsql") or "pgsql")
         env_keys = list(db_info.get("env_keys_present") or [])
 
+    schedules: list[dict[str, Any]] = []
+    queues: list[str] = []
+    storage_disks: list[str] = []
+    has_broadcast = False
+    if audit_inventory_json and audit_inventory_json.is_file():
+        inv = json.loads(audit_inventory_json.read_text(encoding="utf-8"))
+        schedules = list(inv.get("schedules") or [])
+        queues = sorted(
+            {
+                str(j["queue"])
+                for j in (inv.get("job_details") or [])
+                if j.get("queue")
+            }
+        )
+        storage_disks = list(inv.get("storage_disks") or [])
+        has_broadcast = bool(inv.get("broadcast_channels"))
+
+    queue_flag = f" --queue={','.join(queues)},default" if queues else ""
+    sched_comments = "".join(
+        f"#   - {s.get('target')} ({', '.join(s.get('frequencies') or ['unspecified'])})\n"
+        for s in schedules
+    )
+    cron_header = (
+        f"# Discovered Laravel schedules:\n{sched_comments}"
+        if sched_comments
+        else "# Schedule runner entrypoint\n"
+    )
+
     dep_dir = target_dir.resolve() / "deployment"
     files_to_write: dict[str, str] = {
         "Dockerfile": _render_dockerfile(kind, app_name),
         "docker-compose.yml": _render_compose(app_name, db_driver),
-        "production.env.example": _render_env_example(env_keys, db_driver),
+        "production.env.example": _render_env_example(
+            env_keys, db_driver, storage_disks=storage_disks, has_broadcast=has_broadcast
+        ),
         f"service/{app_name}.service": (
             "[Unit]\n"
             f"Description={app_name} (Laravel {kind.capitalize()})\n"
@@ -158,12 +199,13 @@ def generate_deployment_artifacts(
         ),
         "workers/worker.conf": (
             f"# Queue worker invocation for {app_name}\n"
-            f"command=/usr/local/bin/{app_name} queue:work\n"
+            f"command=/usr/local/bin/{app_name} queue:work{queue_flag}\n"
             "stop_signal=SIGTERM\n"
             "stop_wait_secs=60\n"
         ),
         "scheduler/cron": (
-            f"* * * * * /usr/local/bin/{app_name} schedule:run >> /var/log/{app_name}-scheduler.log 2>&1\n"
+            cron_header
+            + f"* * * * * /usr/local/bin/{app_name} schedule:run >> /var/log/{app_name}-scheduler.log 2>&1\n"
         ),
         "health-checks/verify-health.sh": (
             "#!/usr/bin/env bash\n"
@@ -242,6 +284,7 @@ def main(argv: list[str] | None = None) -> int:
     p_gen.add_argument("--kind", required=True, choices=["go", "rust"])
     p_gen.add_argument("--app-name", required=True)
     p_gen.add_argument("--audit-db")
+    p_gen.add_argument("--audit-inventory")
     p_gen.add_argument("--force", action="store_true")
 
     p_ver = sub.add_parser("verify", help="Verify deployment readiness & PHP independence.")
@@ -256,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
             args.app_name,
             Path(args.audit_db) if args.audit_db else None,
             force=args.force,
+            audit_inventory_json=Path(args.audit_inventory) if args.audit_inventory else None,
         )
         print(json.dumps(res, indent=2))
         return 0

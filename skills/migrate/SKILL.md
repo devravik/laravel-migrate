@@ -36,7 +36,7 @@ Implement planned features incrementally into the target Laravel Go or Laravel R
    ```
 6. **Generate deployment configuration** (once core features are implemented):
    ```bash
-   python3 <plugin-root>/engine/deployment-generator/generator.py generate --target <target_path> --kind <go|rust> --app-name <app_name> --audit-db .laravel-migrate/audit/database.json
+   python3 <plugin-root>/engine/deployment-generator/generator.py generate --target <target_path> --kind <go|rust> --app-name <app_name> --audit-db .laravel-migrate/audit/database.json --audit-inventory .laravel-migrate/audit/inventory.json
    ```
 7. **Checkpoint progress**:
    ```bash
