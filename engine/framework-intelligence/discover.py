@@ -69,8 +69,10 @@ def extract_version_info(target_dir: Path, kind: str) -> dict[str, Any]:
         for line in mod_text.splitlines():
             stripped = line.strip()
             if "laravel" in stripped.lower() and not stripped.startswith("module "):
+                if stripped.startswith("require "):
+                    stripped = stripped[len("require "):].strip()
                 parts = stripped.split()
-                if len(parts) >= 2:
+                if len(parts) >= 2 and not parts[0].startswith("("):
                     laravel_deps.append({"module": parts[0], "version": parts[1]})
         return {
             "framework": "laravel-go",

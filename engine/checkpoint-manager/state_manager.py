@@ -215,6 +215,47 @@ def update_feature(
     return state
 
 
+def update_milestone(workspace: Path, milestone: str, status: str) -> dict[str, Any]:
+    allowed = {"pending", "in_progress", "completed", "blocked", "failed"}
+    if status not in allowed:
+        raise ValueError(f"Invalid milestone status '{status}'. Expected one of: {sorted(allowed)}")
+
+    ws = workspace.resolve()
+    state = load_state(ws)
+    state.setdefault("milestones", {})[milestone] = status
+    state["updated_at"] = utc_now()
+    atomic_write_json(ws / ".laravel-migrate" / "state.json", state)
+    return state
+
+
+def check_source_drift(workspace: Path) -> dict[str, Any]:
+    """Compare live PHP source files against the stored source-fingerprint.json."""
+    ws = workspace.resolve()
+    fp_path = ws / ".laravel-migrate" / "source-fingerprint.json"
+    if not fp_path.is_file():
+        raise FileNotFoundError(f"Fingerprint not found: {fp_path}")
+
+    saved = json.loads(fp_path.read_text(encoding="utf-8"))
+    source_path = Path(saved["source_path"])
+    current = compute_source_fingerprint(source_path)
+
+    old_files: dict[str, str] = saved.get("files", {})
+    new_files: dict[str, str] = current.get("files", {})
+
+    added = sorted(set(new_files) - set(old_files))
+    removed = sorted(set(old_files) - set(new_files))
+    modified = sorted(k for k in (set(old_files) & set(new_files)) if old_files[k] != new_files[k])
+
+    return {
+        "has_drift": bool(added or removed or modified),
+        "saved_sha256": saved.get("aggregate_sha256"),
+        "current_sha256": current.get("aggregate_sha256"),
+        "added_files": added,
+        "removed_files": removed,
+        "modified_files": modified,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Manage .laravel-migrate persistent state.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -242,6 +283,14 @@ def main(argv: list[str] | None = None) -> int:
     p_feat.add_argument("--status", required=True)
     p_feat.add_argument("--target", choices=["go", "rust"])
     p_feat.add_argument("--notes")
+
+    p_mile = sub.add_parser("update-milestone", help="Update a milestone status.")
+    p_mile.add_argument("--workspace", default=".")
+    p_mile.add_argument("--milestone", required=True)
+    p_mile.add_argument("--status", required=True)
+
+    p_drift = sub.add_parser("check-drift", help="Check if PHP source changed since audit.")
+    p_drift.add_argument("--workspace", default=".")
 
     args = parser.parse_args(argv)
     ws = Path(args.workspace)
@@ -272,6 +321,10 @@ def main(argv: list[str] | None = None) -> int:
             target=args.target,
             notes=args.notes,
         )
+    elif args.command == "update-milestone":
+        res = update_milestone(ws, milestone=args.milestone, status=args.status)
+    elif args.command == "check-drift":
+        res = check_source_drift(ws)
     else:
         return 1
 
