@@ -193,6 +193,93 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             self.assertTrue(inv["model_details"]["app/Models/Order.php"]["soft_deletes"])
             self.assertEqual(inv["model_details"]["app/Models/Order.php"]["fillable"], ["sku", "qty"])
 
+    def test_deep_subsystem_audit_commands_schedules_mail_webhooks_roles_and_infra(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_app = ws / "full-app"
+            _create_sample_laravel_php(php_app)
+            for rel in (
+                "app/Console/Commands",
+                "app/Mail",
+                "app/Notifications",
+                "app/Observers",
+                "app/Listeners",
+                "app/Providers",
+                "app/Http/Middleware",
+                "resources/views/mail",
+            ):
+                (php_app / rel).mkdir(parents=True, exist_ok=True)
+
+            (php_app / "routes" / "web.php").write_text(
+                "<?php\nRoute::get('/admin', [AdminController::class, 'index'])->middleware('can:manage-billing');\n"
+                "Route::post('/webhooks/stripe', [WebhookController::class, 'handle']);\n",
+                encoding="utf-8",
+            )
+            (php_app / "routes" / "console.php").write_text(
+                "<?php\nSchedule::command('orders:reconcile')->hourly()->withoutOverlapping()->onOneServer();\n"
+                "Schedule::job(PruneExpiredCarts::class)->daily();\n",
+                encoding="utf-8",
+            )
+            (php_app / "routes" / "channels.php").write_text(
+                "<?php\nBroadcast::channel('orders.{orderId}', function ($u, $id) { return true; });\n",
+                encoding="utf-8",
+            )
+            (php_app / "config" / "filesystems.php").write_text(
+                "<?php return ['disks' => [\n  'local' => [],\n  's3' => [],\n]];\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Console" / "Commands" / "ReconcileOrders.php").write_text(
+                "<?php class ReconcileOrders { protected $signature = 'orders:reconcile {--dry-run}'; protected $description = 'Reconcile orders'; }\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Mail" / "OrderReceipt.php").write_text(
+                "<?php class OrderReceipt implements ShouldQueue { public function envelope() { return new Envelope(subject: 'Your Receipt'); } public function content() { return new Content(markdown: 'mail.receipt'); } }\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Notifications" / "OrderShipped.php").write_text(
+                "<?php class OrderShipped implements ShouldQueue { public function via($n) { return ['mail', 'database']; } }\n",
+                encoding="utf-8",
+            )
+            (php_app / "resources" / "views" / "mail" / "receipt.blade.php").write_text("Thanks!\n", encoding="utf-8")
+            (php_app / "app" / "Models" / "User.php").write_text(
+                "<?php class User { use HasRoles; }\n", encoding="utf-8"
+            )
+            (php_app / "app" / "Providers" / "AppServiceProvider.php").write_text(
+                "<?php Gate::before(fn($u) => null); Gate::define('manage-billing', fn($u) => true);\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Http" / "Middleware" / "VerifyStripeSignature.php").write_text(
+                "<?php hash_hmac('sha256', $payload, $secret);\n", encoding="utf-8"
+            )
+            (php_app / "app" / "Observers" / "OrderObserver.php").write_text("<?php class OrderObserver {}\n", encoding="utf-8")
+            (php_app / "app" / "Listeners" / "SendReceipt.php").write_text(
+                "<?php class SendReceipt { public function handle(OrderPlaced $event) {} }\n", encoding="utf-8"
+            )
+            (php_app / "app" / "Jobs" / "SyncInventory.php").write_text(
+                "<?php class SyncInventory implements ShouldQueue { public $tries = 5; public $queue = 'inventory'; }\n",
+                encoding="utf-8",
+            )
+
+            inv = audit_mod.audit_laravel_app(php_app)["inventory"]
+            self.assertEqual(inv["command_details"][0]["name"], "orders:reconcile")
+            self.assertEqual(len(inv["schedules"]), 2)
+            self.assertTrue(inv["schedules"][0]["without_overlapping"])
+            self.assertTrue(inv["schedules"][0]["on_one_server"])
+            self.assertEqual(inv["mail_details"][0]["subject"], "Your Receipt")
+            self.assertEqual(inv["mail_details"][0]["template"], "mail.receipt")
+            self.assertEqual(inv["notification_details"][0]["channels"], ["database", "mail"])
+            self.assertEqual(inv["blade_views"], ["resources/views/mail/receipt.blade.php"])
+            self.assertTrue(inv["model_details"]["app/Models/User.php"]["has_roles"])
+            self.assertEqual(inv["roles_permissions"]["gates"][0]["ability"], "manage-billing")
+            self.assertTrue(inv["roles_permissions"]["has_gate_before"])
+            self.assertIn("can:manage-billing", inv["roles_permissions"]["route_authorization_middleware"])
+            self.assertEqual(inv["webhooks"]["inbound_routes"][0]["uri"], "/webhooks/stripe")
+            self.assertIn("app/Http/Middleware/VerifyStripeSignature.php", inv["webhooks"]["signature_verification_files"])
+            self.assertEqual(inv["event_listener_bindings"][0]["event"], "OrderPlaced")
+            self.assertEqual(inv["job_details"][0]["queue"], "inventory")
+            self.assertEqual(inv["broadcast_channels"], ["orders.{orderId}"])
+            self.assertEqual(inv["storage_disks"], ["local", "s3"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -171,6 +171,17 @@ def inspect_routes_static(source_dir: Path) -> list[dict[str, Any]]:
                     active_mw.extend(g_mw)
 
             full_prefix = "/".join(p.strip("/") for p in active_prefixes if p.strip("/"))
+            # Capture inline ->middleware(...) chained on this route before ';'
+            stmt_end = text.find(";", match.end())
+            if stmt_end != -1:
+                tail_stmt = text[match.end() : stmt_end]
+                for mw_call in re.finditer(
+                    r"->middleware\s*\(\s*(\[[^\]]+\]|['\"][^'\"]+['\"])\s*\)",
+                    tail_stmt,
+                    re.DOTALL,
+                ):
+                    active_mw.extend(re.findall(r"['\"]([^'\"]+)['\"]", mw_call.group(1)))
+
             method_l = method.lower()
             if method_l in ("resource", "apiresource"):
                 actions = API_RESOURCE_ACTIONS if method_l == "apiresource" else RESOURCE_ACTIONS
@@ -276,9 +287,215 @@ def inspect_requests_and_policies(source_dir: Path) -> tuple[dict[str, Any], dic
             "fillable": fillable,
             "casts": casts,
             "soft_deletes": "SoftDeletes" in text,
+            "has_roles": ("HasRoles" in text or "HasPermissions" in text),
         }
 
     return request_rules, policy_abilities, model_details
+
+
+def inspect_console_and_schedules(source_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract Artisan command signatures/descriptions and scheduled task definitions."""
+    command_details: list[dict[str, Any]] = []
+    for rel in _list_php_files(source_dir, "app/Console/Commands"):
+        text = _read_text(source_dir / rel)
+        sig_m = re.search(r"\$signature\s*=\s*['\"]([^'\"]+)['\"]", text)
+        desc_m = re.search(r"\$description\s*=\s*['\"]([^'\"]+)['\"]", text)
+        command_details.append(
+            {
+                "file": rel,
+                "signature": sig_m.group(1) if sig_m else None,
+                "name": sig_m.group(1).split()[0] if sig_m else Path(rel).stem,
+                "description": desc_m.group(1) if desc_m else None,
+            }
+        )
+
+    schedules: list[dict[str, Any]] = []
+    freq_re = re.compile(
+        r"->(every[A-Za-z]+|hourly|hourlyAt|daily|dailyAt|twiceDaily|weekly|weeklyOn|monthly|monthlyOn|yearly|cron)\s*\(([^)]*)\)"
+    )
+    sched_call_re = re.compile(
+        r"(?:Schedule::|\$schedule->)(command|job|exec|call)\s*\(\s*([^)]+)\)",
+        re.DOTALL,
+    )
+    for rel_path in ("routes/console.php", "app/Console/Kernel.php"):
+        fpath = source_dir / rel_path
+        if not fpath.is_file():
+            continue
+        text = _read_text(fpath)
+        for m in sched_call_re.finditer(text):
+            kind = m.group(1).lower()
+            raw_target = m.group(2).strip()
+            target_m = re.match(r"['\"]([^'\"]+)['\"]|([A-Za-z0-9_\\]+::class)", raw_target)
+            target = (target_m.group(1) or target_m.group(2)) if target_m else raw_target.splitlines()[0][:80]
+            stmt_end = text.find(";", m.end())
+            chain = text[m.end() : stmt_end] if stmt_end != -1 else ""
+            freqs = [f"{fm.group(1)}({fm.group(2).strip()})" for fm in freq_re.finditer(chain)]
+            schedules.append(
+                {
+                    "file": rel_path,
+                    "kind": kind,
+                    "target": target,
+                    "frequencies": freqs,
+                    "without_overlapping": "withoutOverlapping" in chain,
+                    "on_one_server": "onOneServer" in chain,
+                }
+            )
+
+    return command_details, schedules
+
+
+def inspect_mail_and_notifications(
+    source_dir: Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Extract Mailable metadata, Notification channels, and Blade view templates."""
+    mails: list[dict[str, Any]] = []
+    for rel in _list_php_files(source_dir, "app/Mail"):
+        text = _read_text(source_dir / rel)
+        subj_m = re.search(r"subject\s*:\s*['\"]([^'\"]+)['\"]|->subject\s*\(\s*['\"]([^'\"]+)['\"]", text)
+        view_m = re.search(r"(?:view|markdown)\s*:\s*['\"]([^'\"]+)['\"]|->(?:view|markdown)\s*\(\s*['\"]([^'\"]+)['\"]", text)
+        mails.append(
+            {
+                "file": rel,
+                "queued": "ShouldQueue" in text,
+                "subject": (subj_m.group(1) or subj_m.group(2)) if subj_m else None,
+                "template": (view_m.group(1) or view_m.group(2)) if view_m else None,
+            }
+        )
+
+    notifications: list[dict[str, Any]] = []
+    for rel in _list_php_files(source_dir, "app/Notifications"):
+        text = _read_text(source_dir / rel)
+        via_m = re.search(r"function\s+via\s*\([^)]*\)[^{]*\{([^}]+)\}", text, re.DOTALL)
+        channels = re.findall(r"['\"](mail|database|broadcast|slack|vonage|nexmo|[a-z0-9_]+)['\"]", via_m.group(1)) if via_m else []
+        notifications.append(
+            {
+                "file": rel,
+                "queued": "ShouldQueue" in text,
+                "channels": sorted(set(channels)),
+            }
+        )
+
+    views_root = source_dir / "resources" / "views"
+    blade_views = (
+        sorted(p.relative_to(source_dir).as_posix() for p in views_root.rglob("*.blade.php") if p.is_file())
+        if views_root.is_dir()
+        else []
+    )
+    return mails, notifications, blade_views
+
+
+def inspect_gates_roles_and_webhooks(
+    source_dir: Path,
+    routes: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Extract Gate definitions, role/permission usage, and inbound/outbound webhook hints."""
+    gates_defined: list[dict[str, str]] = []
+    has_gate_before = False
+    for rel in _list_php_files(source_dir, "app/Providers"):
+        text = _read_text(source_dir / rel)
+        for gm in re.finditer(r"Gate::define\s*\(\s*['\"]([^'\"]+)['\"]", text):
+            gates_defined.append({"file": rel, "ability": gm.group(1)})
+        if "Gate::before" in text:
+            has_gate_before = True
+
+    role_files: list[str] = []
+    role_patterns = re.compile(r"\b(?:HasRoles|HasPermissions|assignRole|givePermissionTo|hasRole|hasPermissionTo|Gate::allows)\b")
+    for rel in _list_php_files(source_dir, "app"):
+        if role_patterns.search(_read_text(source_dir / rel)):
+            role_files.append(rel)
+
+    inline_can_middleware = sorted(
+        {
+            mw
+            for r in routes
+            for mw in (r.get("middleware") or [])
+            if str(mw).startswith(("can:", "role:", "permission:", "role_or_permission:"))
+        }
+    )
+
+    roles_permissions = {
+        "gates": gates_defined,
+        "has_gate_before": has_gate_before,
+        "role_permission_files": role_files,
+        "route_authorization_middleware": inline_can_middleware,
+    }
+
+    inbound_routes = [
+        {"method": r.get("method"), "uri": r.get("uri"), "file": r.get("file")}
+        for r in routes
+        if any(tok in str(r.get("uri", "")).lower() for tok in ("webhook", "stripe", "paddle", "github", "slack"))
+        or any("webhook" in str(m).lower() for m in (r.get("middleware") or []))
+    ]
+    signature_verifiers: list[str] = []
+    outbound_dispatchers: list[str] = []
+    for rel in _list_php_files(source_dir, "app"):
+        text = _read_text(source_dir / rel)
+        if re.search(r"(?:hash_hmac|VerifyWebhookSignature|WebhookSignature|X-Hub-Signature|Stripe-Signature)", text, re.IGNORECASE):
+            signature_verifiers.append(rel)
+        if re.search(r"(?:WebhookCall::|Http::(?:withHeaders|post)\s*\([^)]*webhook)", text, re.IGNORECASE):
+            outbound_dispatchers.append(rel)
+
+    webhooks = {
+        "inbound_routes": inbound_routes,
+        "signature_verification_files": signature_verifiers,
+        "outbound_dispatcher_files": outbound_dispatchers,
+    }
+    return roles_permissions, webhooks
+
+
+def inspect_events_observers_channels_storage(source_dir: Path) -> dict[str, Any]:
+    """Map observers, event-listener bindings, broadcast channels, jobs, and storage disks."""
+    observers = _list_php_files(source_dir, "app/Observers")
+    event_listener_bindings: list[dict[str, str]] = []
+    for rel in _list_php_files(source_dir, "app/Listeners"):
+        text = _read_text(source_dir / rel)
+        m = re.search(r"function\s+handle\s*\(\s*([A-Z][A-Za-z0-9_\\]+)\s+\$", text)
+        if m:
+            event_listener_bindings.append({"listener": rel, "event": m.group(1)})
+    for rel in _list_php_files(source_dir, "app/Providers"):
+        text = _read_text(source_dir / rel)
+        for em in re.finditer(r"Event::listen\s*\(\s*([A-Za-z0-9_\\]+::class)\s*,\s*([A-Za-z0-9_\\]+::class)", text):
+            event_listener_bindings.append({"event": em.group(1), "listener": em.group(2)})
+
+    job_details: list[dict[str, Any]] = []
+    for rel in _list_php_files(source_dir, "app/Jobs"):
+        text = _read_text(source_dir / rel)
+        tries_m = re.search(r"\$tries\s*=\s*(\d+)", text)
+        queue_m = re.search(r"\$queue\s*=\s*['\"]([^'\"]+)['\"]", text)
+        job_details.append(
+            {
+                "file": rel,
+                "queued": "ShouldQueue" in text,
+                "tries": int(tries_m.group(1)) if tries_m else None,
+                "queue": queue_m.group(1) if queue_m else None,
+            }
+        )
+
+    channels_file = source_dir / "routes" / "channels.php"
+    broadcast_channels: list[str] = []
+    if channels_file.is_file():
+        broadcast_channels = re.findall(
+            r"Broadcast::channel\s*\(\s*['\"]([^'\"]+)['\"]",
+            _read_text(channels_file),
+        )
+
+    fs_file = source_dir / "config" / "filesystems.php"
+    storage_disks: list[str] = []
+    if fs_file.is_file():
+        fs_text = _read_text(fs_file)
+        disks_m = re.search(r"['\"]disks['\"]\s*=>\s*\[(.*)", fs_text, re.DOTALL)
+        if disks_m:
+            storage_disks = sorted(
+                set(re.findall(r"^\s*['\"]([a-zA-Z0-9_-]+)['\"]\s*=>\s*\[", disks_m.group(1), re.MULTILINE))
+            )
+
+    return {
+        "observers": observers,
+        "event_listener_bindings": event_listener_bindings,
+        "job_details": job_details,
+        "broadcast_channels": broadcast_channels,
+        "storage_disks": storage_disks,
+    }
 
 
 def inspect_database(source_dir: Path) -> dict[str, Any]:
@@ -345,6 +562,10 @@ def audit_laravel_app(
     routes, route_source = inspect_routes(src, run_artisan=run_artisan)
     database = inspect_database(src)
     request_rules, policy_abilities, model_details = inspect_requests_and_policies(src)
+    command_details, schedules = inspect_console_and_schedules(src)
+    mail_details, notification_details, blade_views = inspect_mail_and_notifications(src)
+    roles_permissions, webhooks = inspect_gates_roles_and_webhooks(src, routes)
+    async_and_infra = inspect_events_observers_channels_storage(src)
 
     inventory = {
         "source_path": str(src),
@@ -359,14 +580,26 @@ def audit_laravel_app(
         "model_details": model_details,
         "policies": _list_php_files(src, "app/Policies"),
         "policy_abilities": policy_abilities,
+        "roles_permissions": roles_permissions,
+        "webhooks": webhooks,
         "services": _list_php_files(src, "app/Services"),
         "actions": _list_php_files(src, "app/Actions"),
         "jobs": _list_php_files(src, "app/Jobs"),
+        "job_details": async_and_infra["job_details"],
         "events": _list_php_files(src, "app/Events"),
         "listeners": _list_php_files(src, "app/Listeners"),
+        "observers": async_and_infra["observers"],
+        "event_listener_bindings": async_and_infra["event_listener_bindings"],
         "mail": _list_php_files(src, "app/Mail"),
+        "mail_details": mail_details,
         "notifications": _list_php_files(src, "app/Notifications"),
+        "notification_details": notification_details,
+        "blade_views": blade_views,
         "commands": _list_php_files(src, "app/Console/Commands"),
+        "command_details": command_details,
+        "schedules": schedules,
+        "broadcast_channels": async_and_infra["broadcast_channels"],
+        "storage_disks": async_and_infra["storage_disks"],
         "tests": {
             "feature": _list_php_files(src, "tests/Feature"),
             "unit": _list_php_files(src, "tests/Unit"),
@@ -379,8 +612,17 @@ def audit_laravel_app(
         "controllers": len(inventory["controllers"]),
         "models": len(inventory["models"]),
         "policies": len(inventory["policies"]),
+        "gates": len(roles_permissions["gates"]),
         "jobs": len(inventory["jobs"]),
         "events": len(inventory["events"]),
+        "observers": len(inventory["observers"]),
+        "mail": len(inventory["mail"]),
+        "notifications": len(inventory["notifications"]),
+        "commands": len(inventory["commands"]),
+        "schedules": len(schedules),
+        "webhooks": len(webhooks["inbound_routes"]),
+        "broadcast_channels": len(inventory["broadcast_channels"]),
+        "storage_disks": len(inventory["storage_disks"]),
         "migrations": database["migration_count"],
         "tables": len(database["created_tables"]),
         "feature_tests": len(inventory["tests"]["feature"]),
@@ -401,18 +643,19 @@ def audit_laravel_app(
         "",
         "| Component | Count |",
         "| :--- | ---: |",
-        f"| Routes (static scan) | {summary['routes_discovered']} |",
+        f"| Routes ({route_source}) | {summary['routes_discovered']} |",
         f"| Controllers | {summary['controllers']} |",
         f"| Models | {summary['models']} |",
-        f"| Policies | {summary['policies']} |",
-        f"| Jobs | {summary['jobs']} |",
-        f"| Events | {summary['events']} |",
+        f"| Policies / Gates | {summary['policies']} / {summary['gates']} |",
+        f"| Jobs / Events / Observers | {summary['jobs']} / {summary['events']} / {summary['observers']} |",
+        f"| Mails / Notifications | {summary['mail']} / {summary['notifications']} |",
+        f"| Console Commands / Schedules | {summary['commands']} / {summary['schedules']} |",
+        f"| Inbound Webhook Routes | {summary['webhooks']} |",
+        f"| Broadcast Channels / Storage Disks | {summary['broadcast_channels']} / {summary['storage_disks']} |",
         f"| Migrations | {summary['migrations']} |",
         f"| Tables (`Schema::create`) | {summary['tables']} |",
-        f"| Feature Tests | {summary['feature_tests']} |",
-        f"| Unit Tests | {summary['unit_tests']} |",
-        f"| Composer Dependencies | {summary['composer_packages']} |",
-        f"| NPM Dependencies | {summary['npm_packages']} |",
+        f"| Feature / Unit Tests | {summary['feature_tests']} / {summary['unit_tests']} |",
+        f"| Composer / NPM Dependencies | {summary['composer_packages']} / {summary['npm_packages']} |",
         "",
         "## Discovered Tables",
         "",

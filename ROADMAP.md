@@ -123,3 +123,64 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Optional Hermes native Python plugin wrapper (`plugin.yaml` + `register(ctx)`) if direct runtime tool hooks are desired beyond `AGENTS.md` + `SKILL.md`.
 - **Acceptance Criteria**:
   - Scanner catches sample Go/Rust security anti-patterns in unit tests with zero false positives on clean parameterized code.
+
+---
+
+## Phase 2 — Complete Subsystem Coverage
+
+### 9. Deep Laravel PHP Subsystem Audit (`audit_laravel.py`)
+- **Status**: `[x]` Completed — added deterministic audit extraction for console command signatures, schedules, mails, notification channels, Blade views, inbound/outbound webhooks, Gates/roles/inline route auth middleware, observers, event-listener bindings, job queues, broadcast channels, and storage disks.
+- **Priority**: High
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+  - `tests/test_discovery_and_audit.py`
+- **Scope**:
+  - **Console Commands**: Parse `$signature` and `$description` across `app/Console/Commands/*.php`.
+  - **Schedulers**: Parse `routes/console.php` and `app/Console/Kernel.php` (`Schedule::command`, `Schedule::job`, `$schedule->command`, `$schedule->job`, frequencies, `withoutOverlapping`, `onOneServer`).
+  - **Mails & Notifications**: Extract `ShouldQueue`, subjects/views from `app/Mail/*.php`, `via()` channels (`mail`, `database`, `broadcast`, `slack`) from `app/Notifications/*.php`, and inventory `resources/views/**/*.blade.php`.
+  - **Webhooks**: Detect inbound webhook routes/controllers/signature verification (`hash_hmac`, webhook middleware) and outbound webhook dispatchers.
+  - **Roles, Permissions & Gates**: Extract `Gate::define` / `Gate::before` in `app/Providers/**/*.php`, inline `->middleware('can:...')` on single routes, and `HasRoles` / `assignRole` / `givePermissionTo` usage.
+  - **Events, Listeners, Observers, Broadcast Channels & Storage**: Map event-listener bindings, `app/Observers/*.php`, `routes/channels.php` (`Broadcast::channel`), and `config/filesystems.php` disks.
+- **Acceptance Criteria**:
+  - All subsystem details are deterministically emitted into `inventory.json` and summarized in `audit-report.md` without modifying source PHP files.
+
+### 10. Subsystem-Aware Migration Planner & Expanded Package Registry (`planner.py`)
+- **Priority**: High
+- **Target Files**:
+  - `engine/migration-planner/planner.py`
+  - `tests/test_m4_m6_planner_adapters_and_deployment.py`
+- **Scope**:
+  - Include `commands`, `mail`, `notifications`, `observers`, `middleware`, `schedules`, `gates`, `channels`, and `webhooks` in `planner.py` source matching and dedicated target feature entries (`console`, `scheduler`, `notifications_mail`, `webhooks`, `roles_permissions`, `broadcasting`, `storage`).
+  - Map each subsystem to the target's discovered native skills (`queues-and-workflows`, `auth-and-authorization`, `database-and-models`, etc.) and native Go/Rust file layouts.
+  - Expand `KNOWN_PACKAGE_CAPABILITIES` for common Laravel ecosystem packages (`spatie/laravel-webhook-*`, `laravel/scout`, `laravel/socialite`, `laravel/reverb`, `spatie/laravel-activitylog`).
+- **Acceptance Criteria**:
+  - `plan.json` and `migration-plan.md` include all discovered non-HTTP subsystems with target skill mappings and layout hints.
+
+### 11. Subsystem Contracts & Side-Effect Parity (`capture.py` & `runner.py`)
+- **Priority**: High
+- **Target Files**:
+  - `engine/behaviour-capture/capture.py`
+  - `engine/differential-runner/runner.py`
+  - `tests/test_m3_contracts_db_and_replay.py`
+- **Scope**:
+  - Auto-synthesize `cli` contracts in `capture.py from-audit` for discovered Artisan commands.
+  - Extend side-effect capture & replay assertions to cover dispatched mails, notifications, and outbound webhooks (`X-Dispatched-Mails`, `X-Dispatched-Notifications`, `X-Dispatched-Webhooks`, `_meta`).
+  - Add HMAC-SHA256 webhook signature helper (`sign_hmac_sha256`) for capturing/replaying signed inbound webhook contracts cleanly.
+- **Acceptance Criteria**:
+  - End-to-end tests verify auto-synthesized CLI contracts, mail/notification/webhook side-effect assertions, and HMAC-SHA256 signed webhook capture/replay.
+
+### 12. Schedule-Aware Deployment & Subsystem Security Checks (`generator.py` & `security_scan.py`)
+- **Priority**: Medium
+- **Target Files**:
+  - `engine/deployment-generator/generator.py`
+  - `engine/target-adapters/security_scan.py`
+  - `skills/migrate/SKILL.md`
+  - `skills/verify/SKILL.md`
+  - `tests/test_m4_m6_planner_adapters_and_deployment.py`
+  - `tests/test_security_scanner_and_hermes.py`
+- **Scope**:
+  - Enrich `deployment/scheduler/cron` and `deployment/workers/worker.conf` comments/metadata with discovered schedules and queue names from `inventory.json`.
+  - Add webhook/auth security checks in `security_scan.py` (flagging constant-time signature comparison omissions or non-constant-time `==` checks in Go/Rust webhook handlers).
+  - Run full test suite, `claude plugin validate .`, `agy plugin validate .`, push to `origin/main`, and verify GitHub Actions CI passes.
+- **Acceptance Criteria**:
+  - All unit/integration tests and CI pass with complete subsystem coverage.
