@@ -340,8 +340,8 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
                 {
                     "orders": {
                         "inserted": [
-                            {"id": 1, "ext_ref": "A1"},
-                            {"id": 2, "ext_ref": "A2"},
+                            {"id": 1, "display_code": "A1"},
+                            {"id": 2, "display_code": "A2"},
                         ],
                         "updated": [],
                         "deleted": [],
@@ -350,16 +350,59 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
                 {
                     "orders": {
                         "inserted": [
-                            {"id": 1, "ext_ref": "B1"},
-                            {"id": 2, "ext_ref": "B1"},
+                            {"id": 1, "display_code": "B1"},
+                            {"id": 2, "display_code": "B1"},
                         ],
                         "updated": [],
                         "deleted": [],
                     }
                 },
-                column_policies={"orders.ext_ref": {"mode": "deterministic", "pattern": r"^[A-Z]\d+$", "reason": "re-indexed external ref"}},
+                column_policies={"orders.display_code": {"mode": "deterministic", "pattern": r"^[A-Z]\d+$", "reason": "re-indexed display code"}},
             )
             self.assertFalse(det_non_bijective["parity"])
+
+            # Semantic protected columns (merchant_reference, billing_value, account_owner) must be blocked without override
+            for p_col in ("merchant_reference", "billing_value", "account_owner"):
+                sem_fail = db_mod.compare_deltas(
+                    {"orders": {"inserted": [{"id": 1, p_col: "X1"}], "updated": [], "deleted": []}},
+                    {"orders": {"inserted": [{"id": 1, p_col: "Y1"}], "updated": [], "deleted": []}},
+                    column_policies={f"orders.{p_col}": {"mode": "ignored", "reason": "hide"}},
+                )
+                self.assertFalse(sem_fail["parity"], p_col)
+                self.assertTrue(sem_fail["policy_errors"], p_col)
+
+            # Currency mismatch (10.00 USD vs 10.01 INR) must fail tolerance even if currency column were masked, and approved currency must match rows
+            curr_fail = db_mod.compare_deltas(
+                {"orders": {"inserted": [{"id": 1, "total": "10.00", "currency": "USD"}], "updated": [], "deleted": []}},
+                {"orders": {"inserted": [{"id": 1, "total": "10.01", "currency": "INR"}], "updated": [], "deleted": []}},
+                allow_protected_overrides=True,
+                column_policies={
+                    "orders.currency": {"mode": "ignored", "approved_by": "cfo", "reason": "attempt to mask currency"},
+                    "orders.total": {
+                        "mode": "tolerance",
+                        "max_delta": "0.02",
+                        "approval_record": {"approved_by": "cfo", "reason": "rounding", "column": "orders.total", "currency": "USD"},
+                    },
+                },
+            )
+            self.assertFalse(curr_fail["parity"])
+            self.assertTrue(any("currency/unit mismatch" in e for e in curr_fail["policy_errors"]), curr_fail["policy_errors"])
+
+            # Explicit mapping_manifest validates exact deterministic transformations
+            manifest_ok = db_mod.compare_deltas(
+                {"orders": {"inserted": [{"id": 1, "display_code": "OLD-1"}], "updated": [], "deleted": []}},
+                {"orders": {"inserted": [{"id": 1, "display_code": "NEW-9"}], "updated": [], "deleted": []}},
+                column_policies={
+                    "orders.display_code": {
+                        "mode": "deterministic",
+                        "pattern": r"^(OLD|NEW)-\d+$",
+                        "mapping_manifest": {"OLD-1": "NEW-9"},
+                        "reason": "explicit code table mapping",
+                    }
+                },
+            )
+            self.assertTrue(manifest_ok["parity"], manifest_ok)
+            self.assertEqual(manifest_ok["applied_column_policies"][0]["mapping_verification_mode"], "manifest")
 
             # Introduce schema drift on another DB and confirm detection
             drifted_db = ws / "drifted.sqlite"

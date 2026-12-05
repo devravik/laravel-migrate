@@ -771,6 +771,38 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             self.assertTrue(exts["payment"]["sandbox_mode_hint"])
             self.assertIn("oauth", exts)
 
+    def test_m37_5_php_config_expression_parser_and_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_app = ws / "cfg-php"
+            _create_sample_laravel_php(php_app)
+            (php_app / "config").mkdir(parents=True, exist_ok=True)
+            # Remove .env so static nested env('DB_CONNECTION', env('DB_DRIVER', 'mysql')) fallback is exercised cleanly
+            if (php_app / ".env").exists():
+                (php_app / ".env").unlink()
+            (php_app / "config" / "database.php").write_text(
+                "<?php\nreturn [\n"
+                "    'default' => env( 'DB_CONNECTION', env('DB_DRIVER', 'mysql') ),\n"
+                "    'connections' => [\n"
+                "        'inner' => ['default' => 'should_not_shadow'],\n"
+                "    ],\n"
+                "];\n",
+                encoding="utf-8",
+            )
+            rep_unset = audit_mod.audit_laravel_app(php_app)
+            boundaries = {b["boundary_id"]: b for b in rep_unset["inventory"]["state_compatibility"]}
+            self.assertEqual(boundaries["state.database_records"]["config_provenance"], "static_config_detected")
+            self.assertIn("mysql", boundaries["state.database_records"]["source_format"])
+
+            # Now set inner fallback env key DB_DRIVER in .env and verify nested env() evaluates DB_DRIVER -> pgsql
+            (php_app / ".env").write_text("DB_DRIVER=pgsql\n", encoding="utf-8")
+            val, src_hint, prov = audit_mod._resolve_laravel_runtime_driver(
+                php_app, {"DB_DRIVER": "pgsql"}, ("DB_CONNECTION",), "config/database.php", ("default",), "unknown"
+            )
+            self.assertEqual(val, "pgsql")
+            self.assertEqual(src_hint, "config/database.php")
+            self.assertEqual(prov, "static_config_detected")
+
 
 if __name__ == "__main__":
     unittest.main()

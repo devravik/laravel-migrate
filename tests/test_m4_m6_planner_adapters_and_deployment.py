@@ -579,7 +579,17 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             (mig / "verification" / "migration-history.json").write_text(json.dumps({"compatible": True}), encoding="utf-8")
             (mig / "verification" / "applied-migrations.json").write_text(json.dumps({"compatible": True}), encoding="utf-8")
             (mig / "verification" / "cutover-rehearsal.json").write_text(
-                json.dumps({"cutover_ready": True, "status": "verified"}), encoding="utf-8"
+                json.dumps(
+                    {
+                        "cutover_ready": True,
+                        "status": "verified",
+                        "has_rollback_runbook": True,
+                        "has_cutover_checklist": True,
+                        "sequence_check_passed": True,
+                        "backup_verified": True,
+                    }
+                ),
+                encoding="utf-8",
             )
             (mig / "verification" / "database-parity.json").write_text(
                 json.dumps({"compatible": True, "parity": True, "catalog_inspection": {"status": "fallback", "method": "ddl_fallback"}}),
@@ -647,7 +657,140 @@ class TestM4ToM6Pipeline(unittest.TestCase):
                     rollback_artifact=mig / "verification" / "cutover-rehearsal.json",
                     exit_code=0,
                 )
-            # 4) Tampered evidence artifact must break state_compatibility gate via SHA-256 mismatch
+            # 4) M37.3: fabricated {"passed": true}, external/symlink paths, and cross-boundary artifact reuse must fail
+            fake_json = mig / "verification" / "fake.json"
+            fake_json.write_text(json.dumps({"passed": True}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                state_mod.record_state_verification(
+                    ws,
+                    "state.database_records",
+                    "preserve",
+                    implementation_status="implemented",
+                    verification_status="verified",
+                    rollback_verified=True,
+                    approved=True,
+                    evidence_artifact=fake_json,
+                    rollback_artifact=mig / "verification" / "cutover-rehearsal.json",
+                )
+            outside_json = ws / "outside.json"
+            outside_json.write_text(json.dumps({"compatible": True, "parity": True, "catalog_inspection": {"status": "complete"}}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                state_mod.record_state_verification(
+                    ws,
+                    "state.database_records",
+                    "preserve",
+                    implementation_status="implemented",
+                    verification_status="verified",
+                    rollback_verified=True,
+                    approved=True,
+                    evidence_artifact=outside_json,
+                    rollback_artifact=mig / "verification" / "cutover-rehearsal.json",
+                )
+            symlink_art = mig / "verification" / "escape-link.json"
+            symlink_art.symlink_to(outside_json)
+            with self.assertRaises(ValueError):
+                state_mod._validate_evidence_artifact(ws, symlink_art, expected_boundary_id="state.database_records")
+
+            # Cross-boundary reuse (database-parity.json for sessions_and_auth) & irreversible drain without ack must fail
+            inv_with_sess = json.loads((mig / "audit" / "inventory.json").read_text(encoding="utf-8"))
+            inv_with_sess["state_compatibility"].extend(
+                [
+                    {"boundary_id": "state.sessions_and_auth", "strategy": "bridge", "strategy_selected": "bridge", "approval_required": True, "cutover_requirement": "session probe"},
+                    {"boundary_id": "state.queues_and_events", "strategy": "drain", "strategy_selected": "drain", "approval_required": True, "cutover_requirement": "drain ack"},
+                ]
+            )
+            (mig / "audit" / "inventory.json").write_text(json.dumps(inv_with_sess), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                state_mod.record_state_verification(
+                    ws,
+                    "state.sessions_and_auth",
+                    "bridge",
+                    implementation_status="implemented",
+                    verification_status="verified",
+                    rollback_verified=True,
+                    approved=True,
+                    evidence_artifact=mig / "verification" / "database-parity.json",
+                    rollback_artifact=mig / "verification" / "cutover-rehearsal.json",
+                )
+            # Trusted execute_state_probe emits schema-v1 evidence & rollback artifacts that verify cleanly
+            import sys
+            ev_probe = state_mod.execute_state_probe(
+                ws,
+                "state.sessions_and_auth",
+                [sys.executable, "-c", "print('session ok')"],
+                checks_verified=["login_roundtrip", "session_restoration", "logout_or_revocation"],
+                test_suite="session-interop",
+                assertions_total=3,
+            )
+            rb_probe = state_mod.execute_state_probe(
+                ws,
+                "state.sessions_and_auth",
+                [sys.executable, "-c", "print('session rollback ok')"],
+                checks_verified=["session_restoration"],
+                test_suite="session-rollback",
+                is_rollback=True,
+            )
+            state_mod.record_state_verification(
+                ws,
+                "state.sessions_and_auth",
+                "bridge",
+                implementation_status="implemented",
+                verification_status="verified",
+                rollback_verified=True,
+                approved=True,
+                evidence_artifact=Path(ev_probe["artifact"]),
+                rollback_artifact=Path(rb_probe["artifact"]),
+                approved_by="security-lead",
+            )
+            # M37.4: irreversible strategy `drain` without rollback artifact AND without recovery_limitation_acknowledged must fail
+            q_probe = state_mod.execute_state_probe(
+                ws,
+                "state.queues_and_events",
+                [sys.executable, "-c", "print('queue drain ok')"],
+                checks_verified=["php_payload_handling", "retry_or_drain_safety"],
+            )
+            with self.assertRaises(ValueError):
+                state_mod.record_state_verification(
+                    ws,
+                    "state.queues_and_events",
+                    "drain",
+                    implementation_status="implemented",
+                    verification_status="verified",
+                    rollback_verified=False,
+                    approved=True,
+                    evidence_artifact=Path(q_probe["artifact"]),
+                    approved_by="ops-lead",
+                )
+            # With explicit recovery limitation acknowledgement, `drain` is verified with irreversible_acknowledged status
+            state_mod.record_state_verification(
+                ws,
+                "state.queues_and_events",
+                "drain",
+                implementation_status="implemented",
+                verification_status="verified",
+                rollback_verified=False,
+                approved=True,
+                evidence_artifact=Path(q_probe["artifact"]),
+                approved_by="ops-lead",
+                recovery_limitation_acknowledged=True,
+                recovery_limitation_reason="Queue drained to zero pre-cutover; post-cutover PHP rollback requires re-enqueue",
+            )
+            state_mod.record_state_verification(
+                ws,
+                "state.database_records",
+                "preserve",
+                implementation_status="implemented",
+                verification_status="verified",
+                rollback_verified=True,
+                approved=True,
+                evidence_artifact=mig / "verification" / "database-parity.json",
+                rollback_artifact=mig / "verification" / "cutover-rehearsal.json",
+                approved_by="qa",
+            )
+            rep_multi_boundary = report_mod.build_parity_report(ws)
+            self.assertEqual(rep_multi_boundary["gates"]["state_compatibility"], "verified", rep_multi_boundary["state_compatibility"])
+
+            # 5) Tampered evidence artifact must break state_compatibility gate via SHA-256 mismatch
             (mig / "verification" / "database-parity.json").write_text(
                 json.dumps({"compatible": True, "parity": True, "tampered": True, "catalog_inspection": {"status": "complete"}}),
                 encoding="utf-8",
@@ -655,7 +798,7 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             rep_tampered = report_mod.build_parity_report(ws)
             self.assertEqual(rep_tampered["gates"]["state_compatibility"], "failed")
             self.assertNotEqual(rep_tampered["overall_status"], "verified")
-            # 5) Missing audit/inventory.json must never fall back to verified state_compatibility
+            # 6) Missing audit/inventory.json must never fall back to verified state_compatibility
             (mig / "audit" / "inventory.json").unlink()
             rep_no_audit = report_mod.build_parity_report(ws)
             self.assertEqual(rep_no_audit["gates"]["state_compatibility"], "unverified")
