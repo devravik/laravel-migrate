@@ -665,7 +665,7 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
             )
 
             # 2. Scaffold genuine `laravel new --go` sibling target
-            proc = subprocess.run([laravel_bin, "new", "--go", "orders-php-go"], cwd=str(ws), capture_output=True, text=True, timeout=60, check=False)
+            proc = subprocess.run([laravel_bin, "new", "--go", "orders-php-go"], cwd=str(ws), capture_output=True, text=True, timeout=120, check=False)
             go_app = ws / "orders-php-go"
             if proc.returncode != 0 or not (go_app / "go.mod").is_file():
                 self.skipTest(f"Unable to scaffold `laravel new --go`: {proc.stderr.strip()}")
@@ -836,7 +836,7 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
             )
 
             try:
-                proc = subprocess.run([laravel_bin, "new", "--rust", "orders-php-rust"], cwd=str(ws), capture_output=True, text=True, timeout=90, check=False)
+                proc = subprocess.run([laravel_bin, "new", "--rust", "orders-php-rust"], cwd=str(ws), capture_output=True, text=True, timeout=180, check=False)
             except subprocess.TimeoutExpired:
                 self.skipTest("Timed out waiting for `laravel new --rust` network scaffold.")
             rust_app = ws / "orders-php-rust"

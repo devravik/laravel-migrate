@@ -710,6 +710,100 @@ def generate_migration_plan(
     return plan
 
 
+def orchestrate_dependency_verified_features(
+    workspace: Path,
+    verifier_fn: Any,
+    *,
+    target_kind: str | None = None,
+) -> dict[str, Any]:
+    """M50: Execute feature migration verification in topological dependency waves, blocking downstream dependents on upstream failures."""
+    sys.path.insert(0, str(ENGINE_DIR / "checkpoint-manager"))
+    import state_manager as state_mod  # noqa: E402
+
+    ws = workspace.resolve()
+    state = state_mod.load_state(ws)
+    target = target_kind or str(state.get("active_target") or "go")
+    plan_p = ws / ".laravel-migrate" / "plans" / target / "plan.json"
+    if not plan_p.is_file():
+        raise FileNotFoundError(f"Migration plan not found: {plan_p}")
+    plan = json.loads(plan_p.read_text(encoding="utf-8"))
+    features = [f for f in (plan.get("features") or []) if f.get("feature")]
+
+    graph = validate_feature_dependency_graph(features)
+    if not graph["valid"]:
+        return {
+            "status": "blocked",
+            "reason": "invalid feature dependency graph",
+            "dependency_graph": graph,
+            "execution_order": [],
+            "waves": [],
+            "results": {},
+            "blocked_features": [str(f["feature"]) for f in features],
+            "failed_features": [],
+        }
+
+    by_name = {str(f["feature"]): f for f in features}
+    remaining = set(by_name.keys())
+    resolved: set[str] = set()
+    waves: list[list[str]] = []
+    while remaining:
+        wave = sorted(
+            fn
+            for fn in remaining
+            if all(str(d) in resolved for d in (by_name[fn].get("depends_on") or []))
+        )
+        if not wave:
+            break
+        waves.append(wave)
+        resolved.update(wave)
+        remaining.difference_update(wave)
+
+    execution_order: list[str] = []
+    results: dict[str, dict[str, Any]] = {}
+    blocked_features: list[str] = []
+    failed_features: list[str] = []
+
+    for wave in waves:
+        for fn in wave:
+            entry = by_name[fn]
+            deps = [str(d) for d in (entry.get("depends_on") or []) if str(d)]
+            bad_deps = [d for d in deps if (results.get(d) or {}).get("status") != "verified"]
+            if bad_deps:
+                reason = f"Blocked by unverified upstream dependencies: {', '.join(bad_deps)}"
+                state_mod.update_feature(ws, fn, "blocked", target=target, notes=reason)
+                results[fn] = {"feature": fn, "status": "blocked", "blocked_by": bad_deps, "executed": False}
+                blocked_features.append(fn)
+                continue
+
+            state_mod.begin_feature_checkpoint(ws, fn, "orchestrate_verify")
+            res = verifier_fn(entry)
+            status_val = str((res or {}).get("status") or ("verified" if (res or {}).get("passed") else "failed"))
+            if status_val not in ("verified", "implemented", "partially_verified", "unverified", "failed", "blocked"):
+                status_val = "failed"
+            notes = str((res or {}).get("notes") or f"Orchestrated result: {status_val}")
+            state_mod.complete_feature_checkpoint(ws, fn, "orchestrate_verify", status=status_val, notes=notes)
+            results[fn] = {"feature": fn, "status": status_val, "executed": True, **(res or {})}
+            execution_order.append(fn)
+            if status_val != "verified":
+                failed_features.append(fn)
+
+    overall = (
+        "verified"
+        if not failed_features and not blocked_features and len(results) == len(features)
+        else ("failed" if failed_features else "blocked")
+    )
+    return {
+        "status": overall,
+        "target": target,
+        "dependency_graph": graph,
+        "waves": waves,
+        "execution_order": execution_order,
+        "results": results,
+        "blocked_features": blocked_features,
+        "failed_features": failed_features,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate framework-native Go/Rust migration plan.")
     parser.add_argument("--audit-dir", required=True)
