@@ -20,5 +20,5 @@ for dir in "${CANDIDATES[@]}"; do
   fi
 done
 
-echo "laravel-migrate engine not found locally. Clone https://github.com/devravik/laravel-migration.git into ~/.local/share/laravel-migrate or set LARAVEL_MIGRATE_ROOT." >&2
+echo "laravel-migrate engine not found locally. Clone https://github.com/devravik/laravel-migrate.git into ~/.local/share/laravel-migrate or set LARAVEL_MIGRATE_ROOT." >&2
 exit 1

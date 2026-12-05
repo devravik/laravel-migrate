@@ -20,7 +20,7 @@ Inspect the workspace, detect the Laravel PHP source application and any sibling
 
 ## Resolving `<plugin-root>` (Plugin & `skills.sh` Standalone)
 
-If `<plugin-root>/engine` is not adjacent to this skill (for example when installed via `npx skills add devravik/laravel-migration`), resolve `LARAVEL_MIGRATE_ROOT` from `$LARAVEL_MIGRATE_ROOT`, `~/.local/share/laravel-migrate`, or `~/.gemini/config/plugins/laravel-migrate` (cloning `https://github.com/devravik/laravel-migration.git` to `~/.local/share/laravel-migrate` with user confirmation if absent).
+If `<plugin-root>/engine` is not adjacent to this skill (for example when installed via `npx skills add devravik/laravel-migrate`), resolve `LARAVEL_MIGRATE_ROOT` from `$LARAVEL_MIGRATE_ROOT`, `~/.local/share/laravel-migrate`, or `~/.gemini/config/plugins/laravel-migrate` (cloning `https://github.com/devravik/laravel-migrate.git` to `~/.local/share/laravel-migrate` with user confirmation if absent).
 
 ## Execution Steps
 

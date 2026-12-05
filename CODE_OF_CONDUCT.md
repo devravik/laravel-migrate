@@ -38,7 +38,7 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the repository maintainer (`@devravik`) by opening a private security/moderation advisory on GitHub at:
 
-- https://github.com/devravik/laravel-migration/security/advisories/new
+- https://github.com/devravik/laravel-migrate/security/advisories/new
 
 All complaints will be reviewed and investigated promptly and fairly. Maintainers are obligated to respect the privacy and security of the reporter of any incident.
 
