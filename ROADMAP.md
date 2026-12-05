@@ -285,7 +285,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - `compare-database.py` detects mismatched or unrecorded applied `migrations` rows on SQLite/Postgres/MySQL fixtures and confirms clean reconciliation when matched.
 
 ### 19. Pre-Cutover Drain Checklist & Observability Readiness (`generator.py` & `parity_report.py`)
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — added `cutover-checklist.md` generation & observability verification in `generator.py`, optional cutover/security check aggregation in `parity_report.py`, updated `skills/verify/SKILL.md`, and unit tests.
 - **Priority**: Medium-High
 - **Target Files**:
   - `engine/deployment-generator/generator.py`

@@ -32,9 +32,10 @@ Validate that the migrated target application compiles cleanly, passes native ch
    ```
 
 3. **Database Migration History, Fresh-DB Schema & Delta Parity** (isolated clones only)
-   - Verify historical PHP migrations are replicated in chronological order:
+   - Verify historical PHP migrations are replicated in chronological order and match applied `migrations` table rows:
      ```bash
      python3 <plugin-root>/scripts/compare-database.py compare-migrations --source-dir <source_path> --target-dir <target_path> --output .laravel-migrate/verification/migration-history.json
+     python3 <plugin-root>/scripts/compare-database.py compare-applied-migrations --source <src_before.json> --target <tgt_before.json> --source-dir <source_path> --output .laravel-migrate/verification/applied-migrations.json
      ```
    - Capture baseline & post-action snapshots with `scripts/snapshot-database.sh` or `scripts/capture-database.py` (including running target `laravel migrate` on an isolated fresh test DB and comparing via `compare-schemas`).
    - Compare schemas and transitions in one step:
@@ -47,8 +48,9 @@ Validate that the migrated target application compiles cleanly, passes native ch
 
 4. **Deployment Readiness & Cutover Audit**
    ```bash
-   python3 <plugin-root>/engine/deployment-generator/generator.py verify --target <target_path> --output .laravel-migrate/verification/deployment-check.json
+   python3 <plugin-root>/engine/deployment-generator/generator.py verify --target <target_path> --audit-inventory .laravel-migrate/audit/inventory.json --output .laravel-migrate/verification/deployment-check.json
    ```
+   Inspect `<target_path>/deployment/cutover-checklist.md` and `rollback.md` before any cutover window.
 
 5. **Aggregate Final Parity Report & Reconcile State**
    ```bash

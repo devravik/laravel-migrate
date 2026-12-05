@@ -301,10 +301,41 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             cron_text = (rust_app / "deployment" / "scheduler" / "cron").read_text(encoding="utf-8")
             worker_text = (rust_app / "deployment" / "workers" / "worker.conf").read_text(encoding="utf-8")
             env_text = (rust_app / "deployment" / "production.env.example").read_text(encoding="utf-8")
+            cutover_text = (rust_app / "deployment" / "cutover-checklist.md").read_text(encoding="utf-8")
             self.assertIn("billing:sync", cron_text)
             self.assertIn("--queue=emails,default", worker_text)
             self.assertIn("AWS_BUCKET=", env_text)
             self.assertIn("REVERB_APP_KEY=", env_text)
+            self.assertIn("WEBHOOK_SIGNING_SECRET=", env_text)
+            self.assertIn("APP_KEY=", env_text)
+            self.assertIn("LOG_CHANNEL=json", env_text)
+            self.assertIn("Verify queues (`emails`) are idle during cutover.", cutover_text)
+            self.assertIn("compare-applied-migrations", cutover_text)
+
+            (rust_app / "src").mkdir()
+            (rust_app / "src" / "main.rs").write_text(
+                'fn routes() { let h = "/up"; tracing::info!("started"); }\n',
+                encoding="utf-8",
+            )
+            dep_ver = deploy_mod.verify_deployment(rust_app, audit_inventory_json=inv_path)
+            self.assertTrue(dep_ver["ready"])
+            self.assertTrue(dep_ver["observability"]["health_check_script_configured"])
+            self.assertTrue(dep_ver["observability"]["target_health_route_detected"])
+            self.assertTrue(dep_ver["observability"]["structured_logging_or_metrics_detected"])
+
+            # Verify parity_report picks up cutover checks and fails overall status if applied-migrations fails
+            ver_dir = mig / "verification"
+            ver_dir.mkdir(parents=True, exist_ok=True)
+            (ver_dir / "native-gates.json").write_text(json.dumps({"overall_status": "passed"}), encoding="utf-8")
+            (ver_dir / "differential-results.json").write_text(json.dumps({"overall_status": "verified", "results": []}), encoding="utf-8")
+            (ver_dir / "database-parity.json").write_text(json.dumps({"compatible": True, "parity": True}), encoding="utf-8")
+            (ver_dir / "deployment-check.json").write_text(json.dumps(dep_ver), encoding="utf-8")
+            (ver_dir / "migration-history.json").write_text(json.dumps({"compatible": True}), encoding="utf-8")
+            (ver_dir / "applied-migrations.json").write_text(json.dumps({"compatible": False}), encoding="utf-8")
+            rep = report_mod.build_parity_report(ws)
+            self.assertEqual(rep["cutover_checks"]["migration_history"], "verified")
+            self.assertEqual(rep["cutover_checks"]["applied_migrations"], "failed")
+            self.assertEqual(rep["overall_status"], "failed")
 
 
 if __name__ == "__main__":

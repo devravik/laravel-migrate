@@ -23,6 +23,7 @@ REQUIRED_DEPLOYMENT_FILES = (
     "workers/worker.conf",
     "scheduler/cron",
     "health-checks/verify-health.sh",
+    "cutover-checklist.md",
     "rollback.md",
 )
 
@@ -108,12 +109,15 @@ def _render_env_example(
     db_driver: str,
     storage_disks: list[str] | None = None,
     has_broadcast: bool = False,
+    has_webhooks: bool = False,
 ) -> str:
-    extra_keys: set[str] = {"APP_ENV", "APP_PORT", "DB_CONNECTION", "REDIS_URL"}
+    extra_keys: set[str] = {"APP_ENV", "APP_KEY", "APP_PORT", "DB_CONNECTION", "LOG_CHANNEL", "LOG_LEVEL", "REDIS_URL"}
     if storage_disks and any(d != "local" for d in storage_disks):
         extra_keys.update({"FILESYSTEM_DISK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_DEFAULT_REGION", "AWS_BUCKET"})
     if has_broadcast:
         extra_keys.update({"BROADCAST_CONNECTION", "REVERB_APP_KEY", "REVERB_APP_SECRET"})
+    if has_webhooks:
+        extra_keys.add("WEBHOOK_SIGNING_SECRET")
     keys = sorted(set(env_keys) | extra_keys)
     lines: list[str] = ["# Production environment contract (populate via secret manager; never commit real secrets)"]
     for k in keys:
@@ -123,10 +127,68 @@ def _render_env_example(
             lines.append("APP_PORT=8080")
         elif k == "DB_CONNECTION":
             lines.append(f"DB_CONNECTION={db_driver}")
+        elif k == "LOG_CHANNEL":
+            lines.append("LOG_CHANNEL=json")
+        elif k == "LOG_LEVEL":
+            lines.append("LOG_LEVEL=info")
         elif SECRET_KEY_RE.search(k):
             lines.append(f"{k}=")
         else:
             lines.append(f"{k}=")
+    return "\n".join(lines) + "\n"
+
+
+def _render_cutover_checklist(
+    app_name: str,
+    kind: str,
+    db_driver: str,
+    queues: list[str],
+    inv: dict[str, Any] | None,
+) -> str:
+    data_compat = (inv or {}).get("data_compatibility") or {}
+    ser = data_compat.get("serialization_surfaces") or {}
+    enc = data_compat.get("encryption") or {}
+    auth_tok = data_compat.get("auth_tokens") or {}
+    morph = data_compat.get("polymorphic") or {}
+
+    queue_list = ", ".join(queues) if queues else "default"
+    needs_drain = bool(ser.get("cutover_drain_required", True))
+    needs_app_key = bool(enc.get("encrypted_model_fields") or enc.get("crypt_call_files") or auth_tok.get("signed_url_files"))
+    lines = [
+        f"# Pre-Cutover Readiness Checklist ({app_name} -> Laravel {kind.capitalize()})",
+        "",
+        "## 1. Database & Migration Cutover",
+        f"- Driver: `{db_driver}`",
+        "- [ ] Take verified snapshot backup of production DB and test restore in isolated staging.",
+        "- [ ] Run `compare-migrations` and `compare-applied-migrations` so historical PHP migrations match `migrations` table rows 1:1.",
+    ]
+    if morph.get("uses_php_fqcn_risk"):
+        lines.append("- [ ] Confirm polymorphic `*_type` columns preserve literal PHP FQCN strings or morph map keys.")
+
+    lines.extend(["", "## 2. Queue Drain, Sessions & Cryptography"])
+    if needs_drain:
+        lines.append(
+            f"- [ ] Drain pending PHP-serialized jobs on queue(s) `{queue_list}` (`QUEUE_CONNECTION={ser.get('queue_driver', 'unknown')}`) during write-freeze window before starting Go/Rust workers."
+        )
+    else:
+        lines.append(f"- [ ] Verify queues (`{queue_list}`) are idle during cutover.")
+    lines.append(
+        f"- [ ] Confirm session cutover strategy (`SESSION_DRIVER={ser.get('session_driver', 'unknown')}`): invalidate PHP-serialized sessions or bridge auth tokens cleanly."
+    )
+    if needs_app_key:
+        lines.append("- [ ] Copy exact `APP_KEY` into target secret store so existing encrypted columns and signed URLs remain valid.")
+    if auth_tok.get("sanctum_detected"):
+        lines.append("- [ ] Verify Sanctum `{id}|{plainText}` SHA-256 token validation works against existing `personal_access_tokens` rows.")
+
+    lines.extend(
+        [
+            "",
+            "## 3. Health Checks & Observability Parity",
+            "- [ ] Confirm target serves `/up` (or `/health`) matching `deployment/health-checks/verify-health.sh`.",
+            "- [ ] Confirm structured JSON logs (`LOG_CHANNEL=json`) include request IDs, latency, and status codes.",
+            "- [ ] Verify scheduler (`deployment/scheduler/cron`), workers (`deployment/workers/worker.conf`), and rollback path (`deployment/rollback.md`).",
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -153,6 +215,8 @@ def generate_deployment_artifacts(
     queues: list[str] = []
     storage_disks: list[str] = []
     has_broadcast = False
+    has_webhooks = False
+    inv: dict[str, Any] | None = None
     if audit_inventory_json and audit_inventory_json.is_file():
         inv = json.loads(audit_inventory_json.read_text(encoding="utf-8"))
         schedules = list(inv.get("schedules") or [])
@@ -165,6 +229,8 @@ def generate_deployment_artifacts(
         )
         storage_disks = list(inv.get("storage_disks") or [])
         has_broadcast = bool(inv.get("broadcast_channels"))
+        wh = inv.get("webhooks") or {}
+        has_webhooks = bool(wh.get("inbound_routes") or wh.get("signature_verification_files"))
 
     queue_flag = f" --queue={','.join(queues)},default" if queues else ""
     sched_comments = "".join(
@@ -182,7 +248,11 @@ def generate_deployment_artifacts(
         "Dockerfile": _render_dockerfile(kind, app_name),
         "docker-compose.yml": _render_compose(app_name, db_driver),
         "production.env.example": _render_env_example(
-            env_keys, db_driver, storage_disks=storage_disks, has_broadcast=has_broadcast
+            env_keys,
+            db_driver,
+            storage_disks=storage_disks,
+            has_broadcast=has_broadcast,
+            has_webhooks=has_webhooks,
         ),
         f"service/{app_name}.service": (
             "[Unit]\n"
@@ -212,6 +282,13 @@ def generate_deployment_artifacts(
             "set -euo pipefail\n"
             'URL="${1:-http://127.0.0.1:8080/up}"\n'
             'curl -fsS --max-time 5 "${URL}"\n'
+        ),
+        "cutover-checklist.md": _render_cutover_checklist(
+            app_name=app_name,
+            kind=kind,
+            db_driver=db_driver,
+            queues=queues,
+            inv=inv,
         ),
         "rollback.md": (
             f"# Cutover & Rollback Runbook ({app_name})\n\n"
@@ -248,23 +325,71 @@ def generate_deployment_artifacts(
     }
 
 
-def verify_deployment(target_dir: Path) -> dict[str, Any]:
-    """Audit deployment readiness and PHP runtime independence."""
+def _scan_observability(root: Path, dep_dir: Path) -> dict[str, Any]:
+    health_sh = dep_dir / "health-checks" / "verify-health.sh"
+    health_script_ok = False
+    if health_sh.is_file():
+        h_text = health_sh.read_text(encoding="utf-8", errors="replace")
+        health_script_ok = "/up" in h_text or "/health" in h_text
+
+    has_health_route = False
+    has_structured_logging = False
+    for path in root.rglob("*"):
+        if not path.is_file() or path.suffix not in (".go", ".rs"):
+            continue
+        if any(part in ("vendor", "target", ".git", "node_modules") for part in path.parts):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if re.search(r'["\']/(?:up|health|healthz)["\']', text):
+            has_health_route = True
+        if any(tok in text for tok in ("log/slog", "slog.", "tracing::", "env_logger", "prometheus", "/metrics")):
+            has_structured_logging = True
+
+    return {
+        "health_check_script_configured": health_script_ok,
+        "target_health_route_detected": has_health_route,
+        "structured_logging_or_metrics_detected": has_structured_logging,
+    }
+
+
+def verify_deployment(
+    target_dir: Path,
+    audit_inventory_json: Path | None = None,
+) -> dict[str, Any]:
+    """Audit deployment readiness, cutover checklist, observability hints, and PHP runtime independence."""
     root = target_dir.resolve()
     dep_dir = root / "deployment"
     missing = [rel for rel in REQUIRED_DEPLOYMENT_FILES if not (dep_dir / rel).is_file()]
     php_check = check_php_independence(root)
 
     leaked_secrets: list[str] = []
+    present_env_keys: set[str] = set()
     env_ex = dep_dir / "production.env.example"
     if env_ex.is_file():
         for line in env_ex.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.strip().startswith("#"):
                 k, v = line.split("=", 1)
-                if SECRET_KEY_RE.search(k) and v.strip():
-                    leaked_secrets.append(k.strip())
+                key_name = k.strip()
+                present_env_keys.add(key_name)
+                if SECRET_KEY_RE.search(key_name) and v.strip():
+                    leaked_secrets.append(key_name)
 
-    ready = not missing and php_check["independent"] and not leaked_secrets
+    missing_required_env_keys: list[str] = []
+    if audit_inventory_json and audit_inventory_json.is_file() and env_ex.is_file():
+        inv = json.loads(audit_inventory_json.read_text(encoding="utf-8"))
+        enc = ((inv.get("data_compatibility") or {}).get("encryption")) or {}
+        if enc.get("encrypted_model_fields") or enc.get("crypt_call_files"):
+            if "APP_KEY" not in present_env_keys:
+                missing_required_env_keys.append("APP_KEY")
+
+    observability = _scan_observability(root, dep_dir)
+    ready = (
+        not missing
+        and php_check["independent"]
+        and not leaked_secrets
+        and not missing_required_env_keys
+        and observability["health_check_script_configured"]
+    )
     return {
         "ready": ready,
         "status": "verified" if ready else "failed",
@@ -272,6 +397,8 @@ def verify_deployment(target_dir: Path) -> dict[str, Any]:
         "php_runtime_independent": php_check["independent"],
         "php_findings": php_check["findings"],
         "secret_values_in_env_example": leaked_secrets,
+        "missing_required_env_keys": missing_required_env_keys,
+        "observability": observability,
     }
 
 
@@ -289,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ver = sub.add_parser("verify", help="Verify deployment readiness & PHP independence.")
     p_ver.add_argument("--target", required=True)
+    p_ver.add_argument("--audit-inventory")
     p_ver.add_argument("--output", help="Optional JSON output file path.")
 
     args = parser.parse_args(argv)
@@ -304,7 +432,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0
 
-    res = verify_deployment(Path(args.target))
+    res = verify_deployment(
+        Path(args.target),
+        audit_inventory_json=Path(args.audit_inventory) if args.audit_inventory else None,
+    )
     encoded = json.dumps(res, indent=2) + "\n"
     if args.output:
         out_p = Path(args.output)

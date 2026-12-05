@@ -71,6 +71,9 @@ def build_parity_report(
     gates = _load_optional(mig / "verification" / "native-gates.json")
     dep = _load_optional(mig / "verification" / "deployment-check.json")
     db_cmp = _load_optional(mig / "verification" / "database-parity.json")
+    mig_hist = _load_optional(mig / "verification" / "migration-history.json")
+    applied_mig = _load_optional(mig / "verification" / "applied-migrations.json")
+    sec_scan = _load_optional(mig / "verification" / "security-scan.json")
 
     component_statuses = {
         "native_gates": (gates or {}).get("overall_status", "unverified"),
@@ -82,6 +85,15 @@ def build_parity_report(
         ),
         "deployment_readiness": (dep or {}).get("status", "unverified"),
     }
+    cutover_checks: dict[str, Any] = {}
+    if mig_hist is not None:
+        cutover_checks["migration_history"] = "verified" if mig_hist.get("compatible") else "failed"
+    if applied_mig is not None:
+        cutover_checks["applied_migrations"] = "verified" if applied_mig.get("compatible") else "failed"
+    if sec_scan is not None:
+        cutover_checks["security_scan"] = str(sec_scan.get("status") or ("verified" if sec_scan.get("passed") else "failed"))
+    if dep and isinstance(dep.get("observability"), dict):
+        cutover_checks["observability"] = dep["observability"]
 
     reconciled = _reconcile_feature_statuses(diff, component_statuses)
     if update_state and (mig / "state.json").is_file():
@@ -94,9 +106,10 @@ def build_parity_report(
             )
 
     vals = set(component_statuses.values())
-    if "failed" in vals:
+    cutover_vals = {v for v in cutover_checks.values() if isinstance(v, str)}
+    if "failed" in vals or "failed" in cutover_vals:
         overall = "failed"
-    elif "blocked" in vals:
+    elif "blocked" in vals or "blocked" in cutover_vals:
         overall = "blocked"
     elif vals == {"verified"} or vals == {"passed", "verified"}:
         overall = "verified"
@@ -111,6 +124,7 @@ def build_parity_report(
         "active_target": state.get("active_target"),
         "overall_status": overall,
         "gates": component_statuses,
+        "cutover_checks": cutover_checks,
         "features": state.get("features", {}),
         "reconciled_from_contracts": reconciled,
     }
@@ -129,6 +143,11 @@ def build_parity_report(
     ]
     for gate, st in component_statuses.items():
         md_lines.append(f"| `{gate}` | `{st}` |")
+
+    if cutover_checks:
+        md_lines.extend(["", "## Cutover & Observability Checks", ""])
+        for chk, val in sorted(cutover_checks.items()):
+            md_lines.append(f"- `{chk}`: `{val}`")
 
     md_lines.extend(["", "## Feature Statuses", ""])
     features = state.get("features") or {}
