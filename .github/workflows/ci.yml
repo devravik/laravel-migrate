@@ -6,8 +6,14 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
 jobs:
-  validate:
+  python-engine:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -26,3 +32,45 @@ jobs:
 
       - name: Check Python script syntax
         run: python3 -m compileall -q engine hooks tests scripts
+
+  go-framework:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up PHP & Go
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: pdo_sqlite, sqlite3
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      - name: Run compiled Go E2E verification
+        run: python3 -m unittest tests.test_e2e_real_laravel_migration.TestRealCompiledE2EMigration.test_e2e_php_source_to_compiled_go_binary_and_sqlite_parity -v
+
+  rust-framework:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run compiled Rust E2E verification
+        run: python3 -m unittest tests.test_e2e_real_laravel_migration.TestRealCompiledE2EMigration.test_e2e_compiled_rust_binary_differential_replay -v

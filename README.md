@@ -98,7 +98,7 @@ flowchart LR
 
 ## Implemented Toolkit Capabilities
 
-Structured analysis, planning, safety enforcement, and verification components wired directly to deterministic Python CLI modules (`54` automated unit, integration, and real-toolchain E2E tests):
+Structured analysis, planning, safety enforcement, and verification components wired directly to deterministic Python CLI modules (`55` automated unit, integration, and real-toolchain E2E tests across Python, Go, and Rust CI jobs):
 
 - **Deep PHP Subsystem Extraction & Route Coverage**
   - Scans `routes/**/*.php` recursively (plus nested route folders, grouped/prefixed/middleware routes, `Route::resource` / `apiResource`, and optional `--run-artisan` live `route:list`/`about`/`schedule:list`/`event:list`/`composer show` reconciliation tagging `discovered_from_source` vs `registered_at_runtime` vs `not_resolved`), FormRequest rules, Policies, Gates (`Gate::define`, `Gate::before`), Spatie RBAC (`HasRoles`), Artisan commands, scheduled tasks, Mailables, Notifications, Blade views, Observers, Event-Listener bindings, queues, Broadcast channels, Flysystem/S3 disks, and external payment/email/SMS/OAuth integration sandbox metadata.
@@ -115,7 +115,7 @@ Structured analysis, planning, safety enforcement, and verification components w
   - Enforces explicit per-field normalization policies (`exact`, `deterministic`, `format`, `ignored` with documented `reason`) instead of silently skipping `id`, `token`, or timestamps.
   - Catches subtle Go/Rust regressions: `null` slices vs `[]`, decimal string scale truncation (`"19.90"` vs `19.9`), missing `Content-Type` headers, download byte-length mismatches, `422` `{message, errors}` validation envelopes, pagination envelopes, CORS / `Cache-Control` / rate-limit headers, `Set-Cookie` flags (`HttpOnly`, `SameSite`, `Secure`), multipart uploads, binary/CSV downloads, and `/broadcasting/auth`.
   - Enforces 8 mandatory gates (`native_gates`, `security_scan`, `differential_contracts`, `database_parity`, `migration_history`, `applied_migrations`, `deployment_readiness`, `source_drift`), requires all required contracts with explicit execution `evidence_tier` to pass, separates `static_ready` from `runtime_verified`, and outputs a unified **Migration Compatibility Ledger** (`compatibility-ledger.json`) linking routes, tables, jobs, schedules, contracts, target handlers/tests, and evidence tiers.
-  - Supports read-only `shadow-replay`, 1:1 PHPUnit/Pest -> Go/Rust test-case coverage tracking, `crates.io` license/yanked inspection, `Crypt` HMAC / Sanctum / `$2y$` interoperability probes, lockfile-aware Docker/CI generation, `verify --verify-runtime` (live `/up`, DB, worker, scheduler & `SIGTERM` shutdown checks), `systemd`, `rollback.md`, and `cutover-checklist.md`.
+  - Supports read-only `shadow-replay`, 1:1 PHPUnit/Pest -> Go/Rust test-case coverage tracking, `tested_coverage` reporting, `crates.io` license/yanked inspection, `Crypt` HMAC / Sanctum / `$2y$` interoperability probes, `.dockerignore` + lockfile-aware Docker/CI generation (conditional Redis/worker Compose services), `verify --verify-runtime` with strict per-check `passed`/`failed`/`not_run`/`not_applicable` statuses and clean exit-`0` shutdown verification, `systemd`, `rollback.md`, and `cutover-checklist.md`.
 
 ---
 
@@ -183,7 +183,10 @@ laravel-migrate/
 │   └── reporting/parity_report.py           # Parity report & Compatibility Ledger aggregator
 ├── scripts/                                 # CLI wrappers, DB snapshotting & install-agents.sh
 ├── references/                              # Continuity, Pragmatic SOLID, parity & security specs
-├── ROADMAP.md                               # Phase 1–6 implementation & hardening roadmap
+├── ROADMAP.md                               # Phase 1–8 implementation & hardening roadmap
+├── CONTRIBUTING.md                          # Contributor workflow & local validation checklist
+├── CODE_OF_CONDUCT.md                       # Contributor Covenant v2.1
+├── SECURITY.md                              # Vulnerability disclosure & safety boundaries
 └── tests/                                   # Automated unit, integration & E2E tests
 ```
 
@@ -205,6 +208,9 @@ agy plugin validate .
 
 ---
 
-## License
+## Contributing, Security & License
 
-MIT - see [LICENSE](LICENSE).
+- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, PR requirements, and required checks.
+- **Code of Conduct**: All contributors must follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+- **Security Policy**: Report vulnerabilities privately via [SECURITY.md](SECURITY.md) / [GitHub Security Advisories](https://github.com/devravik/laravel-migration/security/advisories/new).
+- **License**: MIT — see [LICENSE](LICENSE).

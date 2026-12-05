@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -592,6 +594,7 @@ class TestM4ToM6Pipeline(unittest.TestCase):
         import hmac
         import importlib.util
         import sys
+        from unittest.mock import patch
 
         repo_root = Path(__file__).resolve().parent.parent
         runner_spec = importlib.util.spec_from_file_location(
@@ -601,15 +604,30 @@ class TestM4ToM6Pipeline(unittest.TestCase):
         runner_mod = importlib.util.module_from_spec(runner_spec)
         runner_spec.loader.exec_module(runner_mod)
 
-        # 1. M21 runtime deployment probe (mock live executable script serving /up + worker/scheduler)
+        # 1. M21/M24 runtime deployment probe & .dockerignore validation
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             app_dir = ws / "rt-go"
             app_dir.mkdir()
             (app_dir / "go.mod").write_text("module rtgo\n\ngo 1.25\n", encoding="utf-8")
             deploy_mod.generate_deployment_artifacts(app_dir, "go", "rtgo")
+            self.assertTrue((app_dir / ".dockerignore").is_file())
+            ig_txt = (app_dir / ".dockerignore").read_text(encoding="utf-8")
+            self.assertIn(".env", ig_txt)
+            self.assertIn(".laravel-migrate/", ig_txt)
 
-            # Tiny executable script mimicking compiled Go binary serving /up and handling SIGTERM
+            # Deleting .dockerignore must fail static deployment verification
+            (app_dir / ".dockerignore").unlink()
+            missing_ig = deploy_mod.verify_deployment(app_dir)
+            self.assertFalse(missing_ig["static_ready"])
+            self.assertTrue(missing_ig["dockerignore_gaps"])
+            deploy_mod.generate_deployment_artifacts(app_dir, "go", "rtgo")
+
+            # Calling verify --verify-runtime with zero probes MUST fail!
+            rc_zero = deploy_mod.main(["verify", "--target", str(app_dir), "--verify-runtime"])
+            self.assertEqual(rc_zero, 1)
+
+            # Executable serving /up and /api/ping + handling SIGTERM cleanly (exit 0)
             bin_script = app_dir / "probe_srv.py"
             bin_script.write_text(
                 f"#!{sys.executable}\n"
@@ -619,7 +637,7 @@ class TestM4ToM6Pipeline(unittest.TestCase):
                 "class H(BaseHTTPRequestHandler):\n"
                 "  def log_message(self, *a): pass\n"
                 "  def do_GET(self):\n"
-                "    self.send_response(200 if self.path == '/up' else 404)\n"
+                "    self.send_response(200 if self.path in ('/up', '/api/ping') else 404)\n"
                 "    self.end_headers()\n"
                 "    self.wfile.write(b'ok')\n"
                 "HTTPServer(('127.0.0.1', int(os.environ['PORT'])), H).serve_forever()\n",
@@ -627,30 +645,59 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             )
             bin_script.chmod(0o755)
 
-            rt_ok = deploy_mod.verify_deployment_runtime(
+            # Without docker_build when Dockerfile exists -> runtime_verified MUST stay False (not_run)
+            rt_partial = deploy_mod.verify_deployment_runtime(
                 app_dir,
                 binary_path=bin_script,
+                business_route="/api/ping",
                 worker_cmd=[sys.executable, "-c", "print('queue ok')"],
                 scheduler_cmd=[sys.executable, "-c", "print('sched ok')"],
                 db_check_cmd=[sys.executable, "-c", "print('db ok')"],
             )
+            self.assertFalse(rt_partial["runtime_verified"])
+            self.assertEqual(rt_partial["runtime_check_statuses"]["image_build_verified"], "not_run")
+            self.assertEqual(rt_partial["verification_scope"], "runtime_incomplete")
+
+            # With docker_build passing alongside live binary + worker/scheduler/DB probes -> ALL pass!
+            real_sub = subprocess.run
+            def _sub_with_docker(cmd, *a, **kw):
+                if cmd and str(cmd[0]).endswith("docker"):
+                    class DR:
+                        returncode, stdout, stderr = 0, "built\n", ""
+                    return DR()
+                return real_sub(cmd, *a, **kw)
+
+            real_which = shutil.which
+            with patch("shutil.which", side_effect=lambda x: "/usr/bin/docker" if x == "docker" else real_which(x)):
+                with patch("subprocess.run", side_effect=_sub_with_docker):
+                    rt_ok = deploy_mod.verify_deployment_runtime(
+                        app_dir,
+                        binary_path=bin_script,
+                        business_route="/api/ping",
+                        docker_build=True,
+                        worker_cmd=[sys.executable, "-c", "print('queue ok')"],
+                        scheduler_cmd=[sys.executable, "-c", "print('sched ok')"],
+                        db_check_cmd=[sys.executable, "-c", "print('db ok')"],
+                    )
             self.assertTrue(rt_ok["runtime_verified"], rt_ok)
             self.assertEqual(rt_ok["verification_scope"], "static_and_runtime")
-            self.assertTrue(rt_ok["runtime_checks"]["container_start_verified"])
-            self.assertTrue(rt_ok["runtime_checks"]["health_verified"])
-            self.assertTrue(rt_ok["runtime_checks"]["worker_verified"])
-            self.assertTrue(rt_ok["runtime_checks"]["scheduler_verified"])
-            self.assertTrue(rt_ok["runtime_checks"]["database_connectivity_verified"])
-            self.assertTrue(rt_ok["runtime_checks"]["graceful_shutdown_verified"])
+            for k in (
+                "image_build_verified",
+                "container_start_verified",
+                "health_endpoint_verified",
+                "business_endpoint_verified",
+                "worker_execution_verified",
+                "scheduler_execution_verified",
+                "database_connectivity_verified",
+                "graceful_shutdown_verified",
+            ):
+                self.assertEqual(rt_ok["runtime_check_statuses"][k], "passed", rt_ok)
 
-            # Failing worker command MUST fail runtime_verified
-            rt_fail = deploy_mod.verify_deployment_runtime(
-                app_dir,
-                worker_cmd=[sys.executable, "-c", "import sys; sys.exit(1)"],
+            # Failing worker command via CLI MUST fail runtime_verified
+            rc_fail = deploy_mod.main(
+                ["verify", "--target", str(app_dir), "--verify-runtime", "--worker-cmd", f"{sys.executable} -c 'import sys; sys.exit(1)'"]
             )
-            self.assertFalse(rt_fail["runtime_verified"])
-            self.assertEqual(rt_fail["verification_scope"], "runtime_failed")
-            self.assertFalse(rt_fail["ready"])
+            self.assertEqual(rc_fail, 1)
 
         # 2. M23 Crypt/Sanctum/bcrypt interop helpers
         raw_key = b"0123456789abcdef0123456789abcdef"

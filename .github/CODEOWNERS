@@ -1,0 +1,9 @@
+# Default owner for all repository files
+* @devravik
+
+# Critical verification, safety guard, CI, and governance paths
+/AGENTS.md @devravik
+/SECURITY.md @devravik
+/hooks/ @devravik
+/engine/ @devravik
+/.github/ @devravik

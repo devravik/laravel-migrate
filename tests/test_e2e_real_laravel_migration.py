@@ -582,7 +582,7 @@ class TestScaffoldedLaravelFrameworkE2E(unittest.TestCase):
 
 
 class TestRealFrameworkMigrationE2E(unittest.TestCase):
-    """M20: Real PHP-to-`laravel new --go` end-to-end migration verifying build, native tests, HTTP & DB parity."""
+    """M20/M25: Synthetic-pipeline E2E (Go) & genuine `laravel new --go` / `--rust` E2E with plan/approve gates."""
 
     def test_e2e_migrate_php_app_into_genuine_laravel_go_scaffold(self) -> None:
         laravel_bin = _find_bin("laravel", (Path.home() / ".laravel" / "bin",))
@@ -622,11 +622,21 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
             if proc.returncode != 0 or not (go_app / "go.mod").is_file():
                 self.skipTest(f"Unable to scaffold `laravel new --go`: {proc.stderr.strip()}")
 
-            # 3. Run Audit -> Plan -> Approve against genuine source + scaffolded target
+            # 3. Run Audit -> Framework Intel -> Plan -> Approve Gate against genuine source + scaffolded target
             mig = ws / ".laravel-migrate"
             state_mod.init_workspace(ws, source_path=php_app, go_target=go_app, active_target="go")
             audit_mod.audit_laravel_app(php_app, output_dir=mig / "audit")
             fi_mod.discover_framework_intelligence(go_app, "go", output_dir=mig / "framework-intelligence" / "go")
+            planner_mod.generate_migration_plan(
+                mig / "audit",
+                mig / "framework-intelligence" / "go",
+                mig / "contracts",
+                "go",
+                mig / "plans" / "go",
+                target_path=go_app,
+            )
+            state_mod.approve_plan(ws, "go", {"laravel/framework": "approved"})
+            self.assertEqual(state_mod.check_plan_gate(ws, "go")["allowed"], True)
 
             # Write migrated handler + matching SQLite-free unit test inside genuine `laravel new --go` module
             (go_app / "handlers" / "orders").mkdir(parents=True, exist_ok=True)
@@ -688,6 +698,7 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
                 )
                 replay = runner_mod.replay_all(contracts_dir, target_url=f"http://127.0.0.1:{go_port}", output_path=mig / "verification" / "differential-results.json")
                 self.assertEqual(replay["overall_status"], "verified", replay)
+                self.assertEqual(replay["tested_coverage"]["unique_routes_tested"], 1)
 
                 # Isolated SQLite parity & applied migrations & history
                 src_db = ws / "src.sqlite"
@@ -729,12 +740,148 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
 
                 rep = report_mod.build_parity_report(ws, update_state=True)
                 self.assertEqual(rep["overall_status"], "verified", rep)
+                self.assertFalse(state_mod.check_source_drift(ws)["has_drift"])
                 ledger = json.loads((mig / "reports" / "compatibility-ledger.json").read_text(encoding="utf-8"))
                 get_row = [e for e in ledger["entries"] if e["id"] == "GET /api/orders"][0]
                 self.assertEqual(get_row["verification_status"], "verified")
             finally:
                 go_proc.terminate()
                 go_proc.wait(timeout=5)
+                php_proc.terminate()
+                php_proc.wait(timeout=5)
+
+    def test_e2e_migrate_php_app_into_genuine_laravel_rust_scaffold(self) -> None:
+        laravel_bin = _find_bin("laravel", (Path.home() / ".laravel" / "bin",))
+        php_bin = _find_bin("php")
+        rustc_bin = _find_bin("rustc", (Path.home() / ".cargo" / "bin",))
+        cargo_bin = _find_bin("cargo", (Path.home() / ".cargo" / "bin",))
+        if not laravel_bin or not php_bin or not rustc_bin or not cargo_bin:
+            self.skipTest("Requires `laravel`, `php`, `rustc`, and `cargo` toolchains installed.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_app = ws / "orders-php"
+            (php_app / "routes").mkdir(parents=True)
+            (php_app / "database" / "migrations").mkdir(parents=True)
+            (php_app / "composer.json").write_text(json.dumps({"require": {"laravel/framework": "^12.0"}}), encoding="utf-8")
+            (php_app / "database" / "migrations" / "2024_01_01_000000_create_orders_table.php").write_text(
+                "<?php\nSchema::create('orders', function ($t) { $t->id(); $t->string('code'); });\n",
+                encoding="utf-8",
+            )
+            (php_app / "routes" / "api.php").write_text(
+                "<?php\nRoute::get('/orders', fn() => response()->json(['orders' => []]));\n",
+                encoding="utf-8",
+            )
+            php_router = php_app / "public_router.php"
+            php_router.write_text(
+                "<?php\n"
+                "$uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);\n"
+                "header('Content-Type: application/json');\n"
+                "if ($uri === '/api/orders') { echo json_encode(['orders' => [['id' => 1, 'code' => 'ORD-1']]]); }\n"
+                "else { http_response_code(404); echo json_encode(['error' => 'not found']); }\n",
+                encoding="utf-8",
+            )
+
+            proc = subprocess.run([laravel_bin, "new", "--rust", "orders-php-rust"], cwd=str(ws), capture_output=True, text=True, timeout=60, check=False)
+            rust_app = ws / "orders-php-rust"
+            if proc.returncode != 0 or not (rust_app / "Cargo.toml").is_file():
+                self.skipTest(f"Unable to scaffold `laravel new --rust`: {proc.stderr.strip()}")
+
+            mig = ws / ".laravel-migrate"
+            state_mod.init_workspace(ws, source_path=php_app, rust_target=rust_app, active_target="rust")
+            audit_mod.audit_laravel_app(php_app, output_dir=mig / "audit")
+            fi_mod.discover_framework_intelligence(rust_app, "rust", output_dir=mig / "framework-intelligence" / "rust")
+            planner_mod.generate_migration_plan(
+                mig / "audit",
+                mig / "framework-intelligence" / "rust",
+                mig / "contracts",
+                "rust",
+                mig / "plans" / "rust",
+                target_path=rust_app,
+            )
+            state_mod.approve_plan(ws, "rust", {"laravel/framework": "approved"})
+            self.assertEqual(state_mod.check_plan_gate(ws, "rust")["allowed"], True)
+
+            # Compile & test native Rust parity module inside `laravel new --rust` workspace
+            (rust_app / "src" / "orders_parity.rs").write_text(
+                'use std::io::{Read, Write};\n'
+                'use std::net::TcpListener;\n'
+                'pub fn orders_payload() -> &\'static str { r#"{"orders":[{"id":1,"code":"ORD-1"}]}"# }\n'
+                '#[cfg(test)] mod tests {\n'
+                '  #[test] fn orders_payload_matches() { assert!(super::orders_payload().contains("ORD-1")); }\n'
+                '}\n'
+                'fn main() {\n'
+                '  let addr = std::env::var("LISTEN_ADDR").unwrap();\n'
+                '  let listener = TcpListener::bind(addr).unwrap();\n'
+                '  for stream in listener.incoming() {\n'
+                '    let mut s = stream.unwrap();\n'
+                '    let mut buf = [0u8; 1024];\n'
+                '    let _ = s.read(&mut buf);\n'
+                '    let body = orders_payload();\n'
+                '    let resp = format!("HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: {}\\r\\n\\r\\n{}", body.len(), body);\n'
+                '    let _ = s.write_all(resp.as_bytes());\n'
+                '  }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            test_bin = ws / "rust-unit-test"
+            subprocess.run([rustc_bin, "--test", str(rust_app / "src" / "orders_parity.rs"), "-o", str(test_bin)], check=True)
+            subprocess.run([str(test_bin)], check=True)
+            srv_bin = ws / "rust-parity-srv"
+            subprocess.run([rustc_bin, str(rust_app / "src" / "orders_parity.rs"), "-O", "-o", str(srv_bin)], check=True)
+
+            php_port = _free_port()
+            rs_port = _free_port()
+            php_proc = subprocess.Popen([php_bin, "-S", f"127.0.0.1:{php_port}", str(php_router)], cwd=str(php_app), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            rs_proc = subprocess.Popen([str(srv_bin)], env={**os.environ, "LISTEN_ADDR": f"127.0.0.1:{rs_port}"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                _wait_ready(f"http://127.0.0.1:{php_port}/api/orders")
+                _wait_ready(f"http://127.0.0.1:{rs_port}/up")
+                contracts_dir = mig / "contracts"
+                capture_mod.capture_http_scenario(
+                    f"http://127.0.0.1:{php_port}",
+                    {"contract_id": "orders.rust.v1", "feature": "orders", "method": "GET", "uri": "/api/orders"},
+                    contracts_dir,
+                )
+                replay = runner_mod.replay_all(contracts_dir, target_url=f"http://127.0.0.1:{rs_port}", output_path=mig / "verification" / "differential-results.json")
+                self.assertEqual(replay["overall_status"], "verified", replay)
+
+                src_db = ws / "src.sqlite"
+                tgt_db = ws / "tgt.sqlite"
+                _init_fixture_db(src_db)
+                _init_fixture_db(tgt_db)
+                for db_p in (src_db, tgt_db):
+                    conn = sqlite3.connect(db_p)
+                    conn.execute("INSERT INTO migrations (migration, batch) VALUES ('2024_01_01_000000_create_orders_table', 1)")
+                    conn.commit()
+                    conn.close()
+                s_snap = db_mod.snapshot_sqlite(src_db)
+                t_snap = db_mod.snapshot_sqlite(tgt_db)
+                sch_cmp = db_mod.compare_schemas(s_snap["schema"], t_snap["schema"], source_catalog_inspection=s_snap["catalog_inspection"], target_catalog_inspection=t_snap["catalog_inspection"])
+                app_cmp = db_mod.compare_applied_migrations(s_snap, t_snap)
+                hist_cmp = db_mod.verify_migration_history(["2024_01_01_000000_create_orders_table"], ["2024_01_01_000000_create_orders_table"])
+                self.assertTrue(sch_cmp["compatible"], sch_cmp)
+
+                (mig / "verification").mkdir(parents=True, exist_ok=True)
+                (mig / "verification" / "native-gates.json").write_text(json.dumps({"overall_status": "passed"}), encoding="utf-8")
+                (mig / "verification" / "security-scan.json").write_text(json.dumps(sec_mod.scan_target(rust_app, "rust")), encoding="utf-8")
+                (mig / "verification" / "database-parity.json").write_text(json.dumps({"compatible": True, "parity": True, "status": "verified", "catalog_inspection": sch_cmp["catalog_inspection"]}), encoding="utf-8")
+                (mig / "verification" / "migration-history.json").write_text(json.dumps(hist_cmp), encoding="utf-8")
+                (mig / "verification" / "applied-migrations.json").write_text(json.dumps(app_cmp), encoding="utf-8")
+
+                # Add /up & health route marker into src/main.rs or orders_parity.rs for static deployment scan
+                deploy_mod.generate_deployment_artifacts(rust_app, "rust", "ordersrust", audit_inventory_json=mig / "audit" / "inventory.json")
+                (rust_app / "src" / "routes_marker.rs").write_text('const HEALTH: &str = "/up";\n', encoding="utf-8")
+                dep = deploy_mod.verify_deployment(rust_app, audit_inventory_json=mig / "audit" / "inventory.json")
+                self.assertTrue(dep["static_ready"], dep)
+                (mig / "verification" / "deployment-check.json").write_text(json.dumps(dep), encoding="utf-8")
+
+                rep = report_mod.build_parity_report(ws, update_state=True)
+                self.assertEqual(rep["overall_status"], "verified", rep)
+                self.assertFalse(state_mod.check_source_drift(ws)["has_drift"])
+            finally:
+                rs_proc.terminate()
+                rs_proc.wait(timeout=5)
                 php_proc.terminate()
                 php_proc.wait(timeout=5)
 

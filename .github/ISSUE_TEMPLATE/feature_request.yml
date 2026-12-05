@@ -1,0 +1,32 @@
+name: Feature or Compatibility Request
+description: Propose a Laravel feature, DB semantic, framework parity check, or agent runtime improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature or Edge Case Summary
+      description: What migration risk, Laravel construct, or verification gap should be handled?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Subsystem Area
+      options:
+        - Source PHP Audit (audit_laravel.py)
+        - Database Continuity (compare_database.py)
+        - Behavioural Replay & Interop (capture.py / runner.py)
+        - Safety Hooks (safety-guard.py)
+        - Deployment & CI Readiness (generator.py)
+        - Skills / Cross-Agent Packaging
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Proposed Acceptance Criteria
+      description: How should tests verify this cleanly without false positives?
+    validations:
+      required: false

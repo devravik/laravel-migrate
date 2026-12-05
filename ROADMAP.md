@@ -598,3 +598,42 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - `engine/differential-runner/runner.py`
 - **Scope**:
   - Add cross-runtime interoperability probes (Laravel `Crypt` payload format, `$2y$`/`$argon2id$` & Sanctum SHA-256 token verification, PHP `serialize()` job/session drain checks, external payment/webhook/email/SMS sandbox inventory, and worker idempotency/shutdown checks).
+
+---
+
+## Phase 8 — Runtime Gate Integrity, `.dockerignore`, Multi-Toolchain CI & Framework E2E Proof (M24–M30)
+
+### 42. M24 — P0: Runtime Verification Correctness, `.dockerignore` & Multi-Job CI
+- **Status**: `[x]` Completed — replaced aggregate probe boolean with explicit per-check statuses (`passed`, `failed`, `not_run`, `not_applicable`) across all 8 runtime gates in `generator.py`, required clean exit `0` + post-shutdown port close for `graceful_shutdown_verified`, generated & enforced `.dockerignore`, made Compose `redis`/`worker` conditional, added `--worker-cmd`/`--scheduler-cmd`/`--db-check-cmd`/`--business-url` CLI args + timeouts + URL checks, sanitized Artisan runtime env + tracked per-command status in `audit_laravel.py`, added `dependency_cycle_resolutions` in `planner.py`, added `tested_coverage` in `runner.py`, and split `.github/workflows/ci.yml` into `python-engine`, `go-framework`, and `rust-framework` jobs.
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/deployment-generator/generator.py`
+  - `engine/source-analysis/audit_laravel.py`
+  - `engine/migration-planner/planner.py`
+  - `engine/differential-runner/runner.py`
+  - `.github/workflows/ci.yml`
+  - `tests/test_m4_m6_planner_adapters_and_deployment.py`
+- **Scope**:
+  - Make `verify_deployment_runtime()` track individual statuses (`passed`, `failed`, `not_run`, `not_applicable` derived from inventory) across all 8 runtime checks (`image_build_verified`, `container_start_verified`, `health_endpoint_verified`, `business_endpoint_verified`, `database_connectivity_verified`, `worker_execution_verified`, `scheduler_execution_verified`, `graceful_shutdown_verified`).
+  - Require `--verify-runtime` to fail when zero runtime probes or any applicable check is `not_run`/`failed`; reject unhandled `-15` signals on shutdown (require clean exit `0` + post-shutdown connection rejection); add explicit `timeout=` on all subprocess probes; validate/restrict `--health-url` schemes/destinations safely; expose `--business-url`, `--worker-cmd`, `--scheduler-cmd`, `--db-check-cmd` via CLI; clean up test image tags cleanly.
+  - Generate and verify target `.dockerignore` excluding `.env*` (except safe examples), `.git`, `.laravel-migrate`, `*.sqlite*`, `*.key`, `*.pem`, logs, and node/vendor caches; emit `redis` in Compose only when queue/cache/broadcast usage exists.
+  - Add per-command status (`completed`/`partial`/`failed`/`not_run`) + disposable-env sanitization (`APP_ENV=testing`, `DB_CONNECTION=sqlite`) on `inspect_runtime_artisan()`, actionable `dependency_cycle_resolutions` in `planner.py`, and route coverage metrics (`tested_coverage`) in `runner.py`.
+  - Split `.github/workflows/ci.yml` into explicit `python-engine`, `go-framework`, and `rust-framework` jobs with Node 24-safe actions.
+
+### 43. M25 — P0: Genuine Laravel-to-Framework E2E & CI Execution
+- **Status**: `[x]` Completed — added parallel Go & Rust framework E2E tests (`test_e2e_migrate_php_app_into_genuine_laravel_go_scaffold` and `test_e2e_migrate_php_app_into_genuine_laravel_rust_scaffold`) exercising `audit` -> `plan` -> `approve-plan`, native Go/Rust tests & binaries, differential replay (`tested_coverage`), SQLite parity, `.dockerignore`/deployment verification, and strict Compatibility Ledger without waiving test failures (full Composer-installed multi-app corpus tracked in M26–M30).
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `tests/test_e2e_real_laravel_migration.py`
+- **Scope**:
+  - Clearly separate synthetic pipeline wiring (`TestSyntheticMigrationPipelineE2E` -> `synthetic_migration_pipeline_e2e`) from genuine Go & Rust framework E2E tests (`test_e2e_migrate_php_app_into_genuine_laravel_go_scaffold` and `test_e2e_migrate_php_app_into_genuine_laravel_rust_scaffold`), executing `audit` -> `plan` -> `approve-plan` -> framework handler/migration implementation -> native `go test` / `cargo check` + `cargo test` -> live binary HTTP replay + SQLite parity + runtime deployment probe + strict `verified` Compatibility Ledger.
+
+### 44. M26–M30 — P1/P2 Compatibility Corpus & Production Deep Parity Backlog
+- **Status**: `[ ]` Pending
+- **Priority**: P1–P2
+- **Scope**:
+  - **M26**: PHP-generated fixture corpus verifying AES-CBC/GCM `Crypt`, `APP_PREVIOUS_KEYS`, Sanctum abilities/revocation, signed URLs, and PHP `serialize()` queue/session compatibility.
+  - **M27**: Eloquent scope/cast/observer/pivot/polymorphic/transaction/savepoint/sequence/collation executable fixtures.
+  - **M28**: Cross-tenant negative IDOR/job/cache/storage isolation tests and persistent-worker memory/leak soak probes.
+  - **M29**: Rolling PHP/target coexistence expand-contract migration & rollback rehearsal automation.
+  - **M30**: Compatibility corpus of 6 reference Laravel apps (`laravel-api-shop`, `laravel-saas`, `laravel-admin`, `laravel-heavy-queue`, `laravel-integration`, `laravel-legacy`).

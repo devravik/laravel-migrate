@@ -446,6 +446,17 @@ def generate_migration_plan(
         if fname not in visited:
             _dfs(fname, [])
 
+    cycle_resolutions = [
+        {
+            "cycle": cyc,
+            "resolution_strategy": (
+                f"Break cycle {' -> '.join(cyc)} by implementing shared schema/DTO models first, "
+                "decoupling side-effect calls via domain events/queued jobs, and wiring bidirectional handlers last."
+            ),
+        }
+        for cyc in cycles
+    ]
+
     plan = {
         "schema_version": 1,
         "source_path": inventory.get("source_path"),
@@ -456,6 +467,7 @@ def generate_migration_plan(
         "approval_required": True,
         "decisions_required_packages": decisions_required,
         "dependency_cycles": cycles,
+        "dependency_cycle_resolutions": cycle_resolutions,
         "external_integrations": ext_integrations,
         "database_continuity": {
             "driver": (database.get("env_metadata") or {}).get("DB_CONNECTION", "unknown"),

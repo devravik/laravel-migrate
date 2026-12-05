@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -1289,9 +1290,11 @@ def inspect_database(source_dir: Path) -> dict[str, Any]:
 
 
 def inspect_runtime_artisan(source_dir: Path, run_artisan: bool = False) -> dict[str, Any]:
-    """Optional read-only runtime Laravel discovery (route:list, about, schedule:list, event:list, composer show)."""
+    """Optional opt-in runtime Laravel discovery using sanitized disposable env vars."""
     runtime: dict[str, Any] = {
         "executed": False,
+        "status": "not_run",
+        "commands": {},
         "about": None,
         "routes": None,
         "schedules": None,
@@ -1302,18 +1305,33 @@ def inspect_runtime_artisan(source_dir: Path, run_artisan: bool = False) -> dict
     if not run_artisan:
         return runtime
 
+    sanitized_env = {
+        **os.environ,
+        "APP_ENV": "testing",
+        "APP_DEBUG": "false",
+        "DB_CONNECTION": "sqlite",
+        "DB_DATABASE": ":memory:",
+        "MAIL_MAILER": "array",
+        "QUEUE_CONNECTION": "sync",
+        "CACHE_STORE": "array",
+    }
+
     php_exe = shutil.which("php")
     if php_exe and (source_dir / "artisan").is_file() and (source_dir / "vendor").is_dir():
         runtime["executed"] = True
-        for sub_key, args in (
+        passed_cnt = 0
+        cmd_specs = (
             ("routes", ["route:list", "--json"]),
             ("about", ["about", "--json"]),
             ("schedules", ["schedule:list", "--json"]),
             ("events", ["event:list", "--json"]),
-        ):
+        )
+        for sub_key, args in cmd_specs:
+            cmd_str = "php artisan " + " ".join(args)
             proc = subprocess.run(
                 [php_exe, "artisan", *args],
                 cwd=str(source_dir),
+                env=sanitized_env,
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -1322,16 +1340,31 @@ def inspect_runtime_artisan(source_dir: Path, run_artisan: bool = False) -> dict
             if proc.returncode == 0 and proc.stdout.strip():
                 try:
                     runtime[sub_key] = json.loads(proc.stdout)
+                    runtime["commands"][sub_key] = {"command": cmd_str, "exit_code": 0, "status": "completed"}
+                    passed_cnt += 1
                 except json.JSONDecodeError:
                     runtime[sub_key] = proc.stdout.strip().splitlines()
+                    runtime["commands"][sub_key] = {"command": cmd_str, "exit_code": 0, "status": "partial"}
+                    passed_cnt += 1
             else:
+                runtime["commands"][sub_key] = {"command": cmd_str, "exit_code": proc.returncode, "status": "failed"}
                 runtime["errors"].append(f"artisan {' '.join(args)} exit={proc.returncode}")
+
+        if passed_cnt == len(cmd_specs):
+            runtime["status"] = "completed"
+        elif passed_cnt > 0:
+            runtime["status"] = "partial"
+        else:
+            runtime["status"] = "failed"
+    else:
+        runtime["status"] = "unsupported"
 
     composer_exe = shutil.which("composer")
     if composer_exe and (source_dir / "composer.lock").is_file():
         c_proc = subprocess.run(
             [composer_exe, "show", "--locked", "--format=json"],
             cwd=str(source_dir),
+            env=sanitized_env,
             capture_output=True,
             text=True,
             timeout=15,
@@ -1340,8 +1373,11 @@ def inspect_runtime_artisan(source_dir: Path, run_artisan: bool = False) -> dict
         if c_proc.returncode == 0 and c_proc.stdout.strip():
             try:
                 runtime["locked_packages"] = json.loads(c_proc.stdout).get("locked")
+                runtime["commands"]["composer_locked"] = {"command": "composer show --locked --format=json", "exit_code": 0, "status": "completed"}
             except json.JSONDecodeError:
-                pass
+                runtime["commands"]["composer_locked"] = {"command": "composer show --locked --format=json", "exit_code": 0, "status": "partial"}
+        else:
+            runtime["commands"]["composer_locked"] = {"command": "composer show --locked --format=json", "exit_code": c_proc.returncode, "status": "failed"}
     return runtime
 
 

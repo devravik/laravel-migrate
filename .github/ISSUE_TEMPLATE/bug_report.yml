@@ -1,0 +1,51 @@
+name: Bug Report
+description: Report a bug in Laravel Migrate's engine, skills, hooks, or verification output
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for reporting an issue cleanly. Never include real secrets, `.env` values, or private keys.
+  - type: input
+    id: component
+    attributes:
+      label: Affected Component
+      description: e.g., `audit_laravel.py`, `compare_database.py`, `safety-guard.py`, `skills/verify`
+      placeholder: engine/database-comparator/compare_database.py
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug or false-positive verification result
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Run command ...
+        2. Expected output ...
+        3. Actual output ...
+    validations:
+      required: true
+  - type: dropdown
+    id: target
+    attributes:
+      label: Target Runtime
+      options:
+        - Go (laravel-go)
+        - Rust (laravel-rust)
+        - Python engine / Cross-agent CLI
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, PHP / Go / Rust toolchain versions
+      placeholder: Ubuntu 24.04, Python 3.13, PHP 8.3, Go 1.25
+    validations:
+      required: false

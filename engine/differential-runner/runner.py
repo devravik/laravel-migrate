@@ -554,10 +554,23 @@ def replay_all(
         else:
             overall = "verified"
 
+        tested_routes = sorted(
+            {
+                f"{str(r.get('method') or 'GET').upper()} {str(r.get('uri') or '/')}"
+                for r in results
+                if r.get("status") != "blocked"
+            }
+        )
         summary = {
             "overall_status": overall,
             "total": len(results),
             "counts": counts,
+            "tested_coverage": {
+                "contracts_executed": len(results),
+                "unique_routes_tested": len(tested_routes),
+                "routes_list": tested_routes,
+                "note": "Proves parity only for executed contracts and scenarios; uncaptured routes/states remain unverified.",
+            },
             "results": results,
         }
 
