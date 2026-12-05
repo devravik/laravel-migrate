@@ -54,11 +54,13 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: "1.25"
+          cache: false
 
       - name: Install Laravel CLI for live Go scaffold compilation
         run: |
-          composer global require laravel/installer --no-interaction
-          echo "$(composer global config bin-dir --absolute)" >> "$GITHUB_PATH"
+          curl -fsSL https://laravel.com/install.sh | LARAVEL_CLI_NO_MODIFY_PATH=1 sh
+          echo "$HOME/.laravel/bin" >> "$GITHUB_PATH"
+          "$HOME/.laravel/bin/laravel" --version
 
       - name: Run compiled Go E2E & complex schema build verification
         run: >-
@@ -129,15 +131,17 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: "1.25"
+          cache: false
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install PostgreSQL client & Laravel installer
+      - name: Install PostgreSQL client & Laravel CLI
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
-          composer global require laravel/installer --no-interaction
-          echo "$(composer global config bin-dir --absolute)" >> "$GITHUB_PATH"
+          curl -fsSL https://laravel.com/install.sh | LARAVEL_CLI_NO_MODIFY_PATH=1 sh
+          echo "$HOME/.laravel/bin" >> "$GITHUB_PATH"
+          "$HOME/.laravel/bin/laravel" --version
 
       - name: Run live PHP, PostgreSQL, Redis, Docker, Sanctum, Queue, Eloquent & Rollback matrix (zero skips)
         env:
