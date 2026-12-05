@@ -98,7 +98,7 @@ flowchart LR
 
 ## Implemented Toolkit Capabilities
 
-Structured analysis, planning, safety enforcement, and verification components wired directly to deterministic Python CLI modules (`41+` unit/integration tests):
+Structured analysis, planning, safety enforcement, and verification components wired directly to deterministic Python CLI modules (`43` automated tests, including compiled PHP/Go/Rust E2E checks when local toolchains are installed):
 
 - **Deep PHP Subsystem Extraction**
   - Routes (including grouped/prefixed/middleware & `Route::resource` / `apiResource`, plus optional `--run-artisan`), FormRequest rules, Policies, Gates (`Gate::define`, `Gate::before`), Spatie RBAC (`HasRoles`), Artisan commands (`$signature`, `$description`), scheduled tasks & closures (`routes/console.php`, `Kernel.php`), Mailables, multi-channel Notifications, Blade views, Observers, Event-Listener bindings, queue details, Broadcast channels, and Flysystem/S3 disks.
@@ -181,14 +181,14 @@ laravel-migrate/
 │   └── reporting/parity_report.py           # Parity report aggregator & state reconciler
 ├── scripts/                                 # CLI wrappers, DB snapshotting & install-agents.sh
 ├── references/                              # Continuity, Pragmatic SOLID, parity & security specs
-├── ROADMAP.md                               # Completed Phase 1–4 implementation roadmap
-└── tests/                                   # 40 automated unit & integration tests
+├── ROADMAP.md                               # Completed Phase 1–5 implementation roadmap
+└── tests/                                   # 43 automated unit, integration & E2E tests
 ```
 
 ### Local Validation Commands
 
 ```bash
-# Run full automated test suite (40 unit & integration tests)
+# Run full automated test suite (43 unit, integration & E2E tests)
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # Check shell script syntax

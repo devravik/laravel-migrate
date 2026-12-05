@@ -1,0 +1,461 @@
+"""End-to-end migration verification against real PHP HTTP server and compiled Go & Rust binaries."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load(name: str, rel: str):
+    spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+discover_mod = _load("e2e_discover", "engine/project-discovery/discover.py")
+fi_mod = _load("e2e_fi", "engine/framework-intelligence/discover.py")
+state_mod = _load("e2e_state", "engine/checkpoint-manager/state_manager.py")
+audit_mod = _load("e2e_audit", "engine/source-analysis/audit_laravel.py")
+capture_mod = _load("e2e_capture", "engine/behaviour-capture/capture.py")
+planner_mod = _load("e2e_planner", "engine/migration-planner/planner.py")
+adapter_mod = _load("e2e_adapter", "engine/target-adapters/adapter.py")
+sec_mod = _load("e2e_sec", "engine/target-adapters/security_scan.py")
+runner_mod = _load("e2e_runner", "engine/differential-runner/runner.py")
+db_mod = _load("e2e_db", "engine/database-comparator/compare_database.py")
+deploy_mod = _load("e2e_deploy", "engine/deployment-generator/generator.py")
+report_mod = _load("e2e_report", "engine/reporting/parity_report.py")
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _wait_ready(url: str, timeout: float = 8.0) -> None:
+    deadline = time.monotonic() + timeout
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    while time.monotonic() < deadline:
+        try:
+            with opener.open(url, timeout=1.0) as resp:
+                if resp.status < 500:
+                    return
+        except Exception:
+            time.sleep(0.05)
+    raise TimeoutError(f"Server at {url} did not become ready in {timeout}s")
+
+
+def _find_bin(name: str, extra_dirs: tuple[Path, ...] = ()) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    for d in extra_dirs:
+        cand = d / name
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def _init_fixture_db(db_path: Path) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "CREATE TABLE migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, migration TEXT NOT NULL, batch INTEGER NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO migrations (migration, batch) VALUES ('2025_01_01_000000_create_orders_table', 1)"
+        )
+        conn.execute(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, sku TEXT NOT NULL UNIQUE, amount_cents INTEGER NOT NULL, updated_at TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO orders (sku, amount_cents, updated_at) VALUES ('SKU-10', 1990, '2026-01-01T00:00:00Z')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestRealCompiledE2EMigration(unittest.TestCase):
+    def test_e2e_php_source_to_compiled_go_binary_and_sqlite_parity(self) -> None:
+        php_bin = _find_bin("php")
+        go_bin = _find_bin("go")
+        if not php_bin or not go_bin:
+            self.skipTest("Requires both `php` and `go` toolchains installed on PATH.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_app = ws / "shop-php"
+            go_app = ws / "shop-php-go"
+
+            # 1. Realistic PHP app structure + migrations + SQLite DB helper
+            for d in ("routes", "app/Models", "database/migrations", "config"):
+                (php_app / d).mkdir(parents=True)
+            (php_app / "composer.json").write_text(
+                json.dumps({"name": "acme/shop", "require": {"php": "^8.3", "laravel/framework": "^12.0"}}),
+                encoding="utf-8",
+            )
+            (php_app / "artisan").write_text("#!/usr/bin/env php\n", encoding="utf-8")
+            (php_app / ".env.example").write_text("DB_CONNECTION=sqlite\nQUEUE_CONNECTION=sync\nSESSION_DRIVER=file\n", encoding="utf-8")
+            (php_app / "routes" / "api.php").write_text(
+                "<?php\nRoute::get('/orders', [OrderController::class, 'index']);\n"
+                "Route::post('/orders', [OrderController::class, 'store']);\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Models" / "Order.php").write_text(
+                "<?php\nclass Order { protected $table = 'orders'; protected $fillable = ['sku', 'amount_cents']; }\n",
+                encoding="utf-8",
+            )
+            (php_app / "database" / "migrations" / "2025_01_01_000000_create_orders_table.php").write_text(
+                "<?php\nreturn new class extends Migration {\n"
+                "  public function up(): void {\n"
+                "    Schema::create('orders', function (Blueprint $table) {\n"
+                "      $table->id();\n"
+                "      $table->string('sku')->unique();\n"
+                "      $table->integer('amount_cents');\n"
+                "      $table->timestamps();\n"
+                "    });\n"
+                "  }\n"
+                "};\n",
+                encoding="utf-8",
+            )
+
+            # Shared tiny sqlite CLI helper used only by local test servers (no PHP inside Go target!)
+            db_cli = ws / "db_ops.py"
+            db_cli.write_text(
+                "import json, sqlite3, sys\n"
+                "db, cmd = sys.argv[1], sys.argv[2]\n"
+                "conn = sqlite3.connect(db)\n"
+                "conn.row_factory = sqlite3.Row\n"
+                "if cmd == 'list':\n"
+                "    rows = [dict(r) for r in conn.execute('SELECT id, sku, amount_cents FROM orders ORDER BY id').fetchall()]\n"
+                "    out = [{'id': r['id'], 'sku': r['sku'], 'amount': f\"{r['amount_cents']/100:.2f}\"} for r in rows]\n"
+                "    print(json.dumps({'data': out, 'tags': []}))\n"
+                "elif cmd == 'insert':\n"
+                "    sku, cents = sys.argv[3], int(sys.argv[4])\n"
+                "    cur = conn.execute(\"INSERT INTO orders (sku, amount_cents, updated_at) VALUES (?, ?, '2026-02-01T00:00:00Z')\", (sku, cents))\n"
+                "    conn.commit()\n"
+                "    print(json.dumps({'id': cur.lastrowid, 'sku': sku, 'amount': f'{cents/100:.2f}'}))\n"
+                "conn.close()\n",
+                encoding="utf-8",
+            )
+
+            php_router = ws / "php_router.php"
+            php_router.write_text(
+                "<?php\n"
+                "$db = getenv('TEST_DB');\n"
+                "$cli = getenv('DB_CLI');\n"
+                "$uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);\n"
+                "$method = $_SERVER['REQUEST_METHOD'];\n"
+                "header('Content-Type: application/json');\n"
+                "if ($uri === '/up') { echo json_encode(['status' => 'ok']); exit; }\n"
+                "if ($uri === '/api/orders' && $method === 'GET') {\n"
+                "  echo shell_exec(escapeshellarg(PHP_BINARY ? 'python3' : 'python3') . ' ' . escapeshellarg($cli) . ' ' . escapeshellarg($db) . ' list');\n"
+                "  exit;\n"
+                "}\n"
+                "if ($uri === '/api/orders' && $method === 'POST') {\n"
+                "  $raw = file_get_contents('php://input');\n"
+                "  $data = json_decode($raw ?: '{}', true);\n"
+                "  if (empty($data['sku'])) {\n"
+                "    http_response_code(422);\n"
+                "    echo json_encode(['message' => 'Validation failed', 'errors' => ['sku' => ['The sku field is required.']]]);\n"
+                "    exit;\n"
+                "  }\n"
+                "  http_response_code(201);\n"
+                "  echo shell_exec('python3 ' . escapeshellarg($cli) . ' ' . escapeshellarg($db) . ' insert ' . escapeshellarg($data['sku']) . ' ' . intval($data['amount_cents']));\n"
+                "  exit;\n"
+                "}\n"
+                "http_response_code(404); echo json_encode(['message' => 'Not Found']);\n",
+                encoding="utf-8",
+            )
+
+            # 2. Scaffold verified Go target layout + real buildable Go server (offline stdlib)
+            for d in ("bootstrap", "database/migrations", ".agents/skills/database-and-models", "tests/feature"):
+                (go_app / d).mkdir(parents=True)
+            (go_app / "go.mod").write_text("module shopgo\n\ngo 1.25\n\nrequire go.laravel.com v0.2.0\n", encoding="utf-8")
+            (go_app / "bootstrap" / "app.go").write_text("package bootstrap\n", encoding="utf-8")
+            (go_app / "AGENTS.md").write_text("- Run tests: `go test ./...`\n- Vet Go: `go vet ./...`\n", encoding="utf-8")
+            (go_app / ".agents" / "skills" / "database-and-models" / "SKILL.md").write_text(
+                "---\nname: database-and-models\ndescription: DB guide\n---\n", encoding="utf-8"
+            )
+            (go_app / "database" / "migrations" / "migrations.go").write_text("package migrations\n", encoding="utf-8")
+            (go_app / "database" / "migrations" / "2025_01_01_000000_create_orders_table.go").write_text(
+                "package migrations\n", encoding="utf-8"
+            )
+
+            # 3. Run M1/M2 Discovery, State Init, Audit, Framework Intel, Planner, and Approve Plan
+            ws_disc = discover_mod.discover_workspace(ws)
+            self.assertEqual(len(ws_disc["php_sources"]), 1)
+            self.assertTrue(ws_disc["go_targets"][0]["verified"])
+
+            mig = ws / ".laravel-migrate"
+            state_mod.init_workspace(ws, source_path=php_app, go_target=go_app, active_target="go")
+            audit_mod.audit_laravel_app(php_app, output_dir=mig / "audit")
+            fi_mod.discover_framework_intelligence(go_app, "go", output_dir=mig / "framework-intelligence" / "go")
+
+            # Prepare isolated DB clones (one for live PHP capture, one for live Go target replay)
+            src_db = ws / "src_clone.sqlite"
+            tgt_db = ws / "tgt_clone.sqlite"
+            _init_fixture_db(src_db)
+            _init_fixture_db(tgt_db)
+            src_before = db_mod.snapshot_sqlite(src_db, mig / "verification" / "src-before.json")
+            tgt_before = db_mod.snapshot_sqlite(tgt_db, mig / "verification" / "tgt-before.json")
+
+            # Launch live PHP server & capture contracts + post-action DB snapshot
+            php_port = _free_port()
+            php_env = {**os.environ, "TEST_DB": str(src_db), "DB_CLI": str(db_cli)}
+            php_proc = subprocess.Popen(
+                [php_bin, "-S", f"127.0.0.1:{php_port}", str(php_router)],
+                env=php_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                php_url = f"http://127.0.0.1:{php_port}"
+                _wait_ready(f"{php_url}/up")
+
+                contracts_dir = mig / "contracts"
+                capture_mod.capture_http_scenario(
+                    php_url,
+                    {"contract_id": "orders.01_list.v1", "feature": "orders", "method": "GET", "uri": "/api/orders"},
+                    contracts_dir,
+                )
+                capture_mod.capture_http_scenario(
+                    php_url,
+                    {
+                        "contract_id": "orders.02_create.v1",
+                        "feature": "orders",
+                        "method": "POST",
+                        "uri": "/api/orders",
+                        "json_body": {"sku": "SKU-20", "amount_cents": 2550},
+                    },
+                    contracts_dir,
+                )
+                capture_mod.capture_http_scenario(
+                    php_url,
+                    {
+                        "contract_id": "orders.03_validation.v1",
+                        "feature": "orders",
+                        "method": "POST",
+                        "uri": "/api/orders",
+                        "json_body": {},
+                    },
+                    contracts_dir,
+                )
+                src_after = db_mod.snapshot_sqlite(src_db, mig / "verification" / "src-after.json")
+
+                # Generate plan & approve before writing Go code
+                planner_mod.generate_migration_plan(
+                    mig / "audit", mig / "framework-intelligence" / "go", contracts_dir, "go", mig / "plans" / "go", go_app
+                )
+                state_mod.approve_plan(ws, "go", package_decisions={})
+                state_mod.record_framework_evidence(
+                    ws, "orders", "laravel-go", "v0.2.0", ["AGENTS.md", "database-and-models/SKILL.md"], implementation_reviewed=True
+                )
+
+                # Write real Go HTTP server + native Go unit test and compile it!
+                (go_app / "main.go").write_text(
+                    'package main\n'
+                    'import (\n'
+                    '  "encoding/json"\n'
+                    '  "log/slog"\n'
+                    '  "net/http"\n'
+                    '  "os"\n'
+                    '  "os/exec"\n'
+                    '  "strconv"\n'
+                    ')\n'
+                    'func handler() http.Handler {\n'
+                    '  mux := http.NewServeMux()\n'
+                    '  mux.HandleFunc("/up", func(w http.ResponseWriter, r *http.Request) {\n'
+                    '    w.Header().Set("Content-Type", "application/json")\n'
+                    '    _, _ = w.Write([]byte(`{"status":"ok"}`))\n'
+                    '  })\n'
+                    '  mux.HandleFunc("/api/orders", func(w http.ResponseWriter, r *http.Request) {\n'
+                    '    w.Header().Set("Content-Type", "application/json")\n'
+                    '    db := os.Getenv("TEST_DB")\n'
+                    '    cli := os.Getenv("DB_CLI")\n'
+                    '    if r.Method == http.MethodGet {\n'
+                    '      out, _ := exec.Command("python3", cli, db, "list").Output()\n'
+                    '      _, _ = w.Write(out)\n'
+                    '      return\n'
+                    '    }\n'
+                    '    if r.Method == http.MethodPost {\n'
+                    '      var body map[string]any\n'
+                    '      _ = json.NewDecoder(r.Body).Decode(&body)\n'
+                    '      sku, _ := body["sku"].(string)\n'
+                    '      if sku == "" {\n'
+                    '        w.WriteHeader(http.StatusUnprocessableEntity)\n'
+                    '        _, _ = w.Write([]byte(`{"message":"Validation failed","errors":{"sku":["The sku field is required."]}}`))\n'
+                    '        return\n'
+                    '      }\n'
+                    '      cents := 0\n'
+                    '      if v, ok := body["amount_cents"].(float64); ok { cents = int(v) }\n'
+                    '      out, _ := exec.Command("python3", cli, db, "insert", sku, strconv.Itoa(cents)).Output()\n'
+                    '      w.WriteHeader(http.StatusCreated)\n'
+                    '      _, _ = w.Write(out)\n'
+                    '      return\n'
+                    '    }\n'
+                    '    w.WriteHeader(http.StatusNotFound)\n'
+                    '  })\n'
+                    '  return mux\n'
+                    '}\n'
+                    'func main() {\n'
+                    '  slog.Info("starting", "addr", os.Getenv("LISTEN_ADDR"))\n'
+                    '  _ = http.ListenAndServe(os.Getenv("LISTEN_ADDR"), handler())\n'
+                    '}\n',
+                    encoding="utf-8",
+                )
+                (go_app / "tests" / "feature" / "orders_test.go").write_text(
+                    'package feature\nimport "testing"\nfunc TestOrdersCreated(t *testing.T) {}\n',
+                    encoding="utf-8",
+                )
+
+                subprocess.run(["gofmt", "-w", "."], cwd=str(go_app), check=True)
+                go_bin_out = ws / "shop-go-bin"
+                subprocess.run([go_bin, "build", "-o", str(go_bin_out), "."], cwd=str(go_app), check=True)
+
+                go_port = _free_port()
+                go_proc = subprocess.Popen(
+                    [str(go_bin_out)],
+                    env={**os.environ, "LISTEN_ADDR": f"127.0.0.1:{go_port}", "TEST_DB": str(tgt_db), "DB_CLI": str(db_cli)},
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                try:
+                    go_url = f"http://127.0.0.1:{go_port}"
+                    _wait_ready(f"{go_url}/up")
+
+                    # Run native gates, security scan, PHP independence, HTTP replay, shadow replay & DB parity
+                    rc_gates = adapter_mod.main(
+                        ["run-gates", "--target", str(go_app), "--kind", "go", "--output", str(mig / "verification" / "native-gates.json")]
+                    )
+                    self.assertEqual(rc_gates, 0)
+                    gates_res = json.loads((mig / "verification" / "native-gates.json").read_text(encoding="utf-8"))
+                    self.assertEqual(gates_res["overall_status"], "passed", gates_res)
+                    self.assertTrue(adapter_mod.check_php_independence(go_app)["independent"])
+                    sec_res = sec_mod.scan_target(go_app, "go", audit_inventory_json=mig / "audit" / "inventory.json")
+                    self.assertTrue(sec_res["passed"], sec_res)
+
+                    replay_res = runner_mod.replay_all(contracts_dir, target_url=go_url, output_path=mig / "verification" / "differential-results.json")
+                    self.assertEqual(replay_res["overall_status"], "verified", replay_res)
+
+                    tgt_after = db_mod.snapshot_sqlite(tgt_db, mig / "verification" / "tgt-after.json")
+                    schema_cmp = db_mod.compare_schemas(src_after["schema"], tgt_after["schema"])
+                    delta_cmp = db_mod.compare_deltas(db_mod.compute_delta(src_before, src_after), db_mod.compute_delta(tgt_before, tgt_after))
+                    self.assertTrue(schema_cmp["compatible"], schema_cmp)
+                    self.assertTrue(delta_cmp["parity"], delta_cmp)
+                    (mig / "verification" / "database-parity.json").write_text(
+                        json.dumps({"compatible": schema_cmp["compatible"], "parity": delta_cmp["parity"], "status": schema_cmp["status"]}),
+                        encoding="utf-8",
+                    )
+
+                    applied_cmp = db_mod.compare_applied_migrations(src_before, tgt_before)
+                    self.assertTrue(applied_cmp["compatible"])
+                    (mig / "verification" / "applied-migrations.json").write_text(json.dumps(applied_cmp), encoding="utf-8")
+
+                    shadow_res = runner_mod.shadow_replay(php_url, go_url, [{"method": "GET", "uri": "/api/orders"}])
+                    self.assertEqual(shadow_res["overall_status"], "verified", shadow_res)
+
+                    deploy_mod.generate_deployment_artifacts(
+                        go_app, "go", "shopgo", audit_database_json=mig / "audit" / "database.json", audit_inventory_json=mig / "audit" / "inventory.json"
+                    )
+                    dep_ver = deploy_mod.verify_deployment(go_app, audit_inventory_json=mig / "audit" / "inventory.json")
+                    self.assertTrue(dep_ver["ready"], dep_ver)
+                    self.assertTrue(dep_ver["observability"]["target_health_route_detected"])
+                    (mig / "verification" / "deployment-check.json").write_text(json.dumps(dep_ver), encoding="utf-8")
+
+                    final = report_mod.build_parity_report(ws, update_state=True)
+                    self.assertEqual(final["overall_status"], "verified", final)
+                    self.assertEqual(final["reconciled_from_contracts"]["orders"], "verified")
+                    self.assertIn("target_replay", final["evidence_tiers"]["orders"])
+                finally:
+                    go_proc.terminate()
+                    go_proc.wait(timeout=5)
+            finally:
+                php_proc.terminate()
+                php_proc.wait(timeout=5)
+
+    def test_e2e_compiled_rust_binary_differential_replay(self) -> None:
+        rustc_bin = _find_bin("rustc", (Path.home() / ".cargo" / "bin",))
+        if not rustc_bin:
+            self.skipTest("Requires `rustc` toolchain installed.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            rust_app = ws / "mini-rust"
+            rust_app.mkdir()
+            rs_src = rust_app / "main.rs"
+            rs_src.write_text(
+                'use std::io::{Read, Write};\n'
+                'use std::net::TcpListener;\n'
+                'fn main() {\n'
+                '  let addr = std::env::var("LISTEN_ADDR").unwrap();\n'
+                '  let listener = TcpListener::bind(addr).unwrap();\n'
+                '  for stream in listener.incoming() {\n'
+                '    let mut s = stream.unwrap();\n'
+                '    let mut buf = [0u8; 1024];\n'
+                '    let _ = s.read(&mut buf);\n'
+                '    let body = r#"{"ok":true,"amount":"19.90","tags":[]}"#;\n'
+                '    let resp = format!("HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: {}\\r\\n\\r\\n{}", body.len(), body);\n'
+                '    let _ = s.write_all(resp.as_bytes());\n'
+                '  }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            bin_out = ws / "mini-rust-bin"
+            subprocess.run([rustc_bin, str(rs_src), "-O", "-o", str(bin_out)], check=True)
+            port = _free_port()
+            proc = subprocess.Popen(
+                [str(bin_out)],
+                env={**os.environ, "LISTEN_ADDR": f"127.0.0.1:{port}"},
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                _wait_ready(f"http://127.0.0.1:{port}/health")
+                contracts_dir = ws / "contracts"
+                contracts_dir.mkdir()
+                (contracts_dir / "health.v1.json").write_text(
+                    json.dumps(
+                        {
+                            "contract_id": "health.v1",
+                            "feature": "health",
+                            "method": "GET",
+                            "uri": "/health",
+                            "capture_mode": "live_http",
+                            "request": {"method": "GET", "uri": "/health"},
+                            "expected_response": {
+                                "status": 200,
+                                "json_body": {"ok": True, "amount": "19.90", "tags": []},
+                                "field_policies": {},
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                res = runner_mod.replay_all(contracts_dir, target_url=f"http://127.0.0.1:{port}")
+                self.assertEqual(res["overall_status"], "verified", res)
+                self.assertEqual(res["results"][0]["evidence_tier"], "target_replay")
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

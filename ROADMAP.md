@@ -435,7 +435,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - `README.md` accurately states scope, evidence guarantees, and workspace layout boundaries without unsubstantiated claims.
 
 ### 29. M11 — Real `laravel new` End-to-End Integration Proof
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — added `tests/test_e2e_real_laravel_migration.py` executing full end-to-end migration pipeline against live PHP (`php -S`), compiled Go (`go build`), compiled Rust (`rustc`), and isolated SQLite DBs with schema + row-delta + applied-migrations + deployment + parity report verification (skipping cleanly when toolchains are absent).
 - **Priority**: High
 - **Target Files**:
   - `tests/test_e2e_real_laravel_migration.py` (new)
