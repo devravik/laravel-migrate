@@ -561,8 +561,8 @@ This roadmap tracks pending improvements and hardening items after the initial M
 - **Acceptance Criteria**:
   - Composite FK differences, partial index predicate diffs, expression index diffs, sequence drift, SQLite BLOBs, PK-less multiset row diffs, malformed MySQL JSON, and Postgres catalog access failures are all caught accurately in unit tests.
 
-### 38. M20 — P0: Real PHP-to-`laravel new --go` & `--rust` Migration E2E (`test_e2e_real_laravel_migration.py`)
-- **Status**: `[x]` Completed — added `TestRealFrameworkMigrationE2E` migrating an actual Laravel PHP app (`routes/api.php`, SQLite schema/migrations) into a genuine `laravel new --go` scaffold with zero waived test failures, native `go test` + `go build`, live differential replay, isolated SQLite parity, and verified Compatibility Ledger.
+### 38. M20 — P0: PHP-to-`laravel new --go` & `--rust` Scaffold + Synthetic Pipeline E2E (`test_e2e_real_laravel_migration.py`)
+- **Status**: `[x]` Implemented (synthetic pipeline & scaffold handler tests) — validates `TestRealCompiledE2EMigration` (`net/http` Go / Rust binary + SQLite) and `TestRealFrameworkMigrationE2E` (`laravel new --go` / `--rust` scaffold with test-authored handler + `go test`/`cargo test` + SQLite parity); full Composer-installed Laravel app workflow generation & execution tracked in M31/M36.
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `tests/test_e2e_real_laravel_migration.py`
@@ -620,20 +620,50 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Add per-command status (`completed`/`partial`/`failed`/`not_run`) + disposable-env sanitization (`APP_ENV=testing`, `DB_CONNECTION=sqlite`) on `inspect_runtime_artisan()`, actionable `dependency_cycle_resolutions` in `planner.py`, and route coverage metrics (`tested_coverage`) in `runner.py`.
   - Split `.github/workflows/ci.yml` into explicit `python-engine`, `go-framework`, and `rust-framework` jobs with Node 24-safe actions.
 
-### 43. M25 — P0: Genuine Laravel-to-Framework E2E & CI Execution
-- **Status**: `[x]` Completed — added parallel Go & Rust framework E2E tests (`test_e2e_migrate_php_app_into_genuine_laravel_go_scaffold` and `test_e2e_migrate_php_app_into_genuine_laravel_rust_scaffold`) exercising `audit` -> `plan` -> `approve-plan`, native Go/Rust tests & binaries, differential replay (`tested_coverage`), SQLite parity, `.dockerignore`/deployment verification, and strict Compatibility Ledger without waiving test failures (full Composer-installed multi-app corpus tracked in M26–M30).
+### 43. M25 — P0: Scaffolded Framework Pipeline & Synthetic E2E Separation
+- **Status**: `[x]` Implemented (scaffold & synthetic parity) — separates `TestSyntheticMigrationPipelineE2E` (`synthetic_migration_pipeline_e2e`) from `TestRealFrameworkMigrationE2E` (`audit` -> `plan` -> `approve-plan`, `laravel new --go`/`--rust` handler tests & binaries, differential replay with `tested_coverage`, SQLite parity, `.dockerignore`/deployment verification, and strict Compatibility Ledger without waived failures); runnable Composer-installed multi-app corpus execution tracked in M31/M36.
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `tests/test_e2e_real_laravel_migration.py`
 - **Scope**:
   - Clearly separate synthetic pipeline wiring (`TestSyntheticMigrationPipelineE2E` -> `synthetic_migration_pipeline_e2e`) from genuine Go & Rust framework E2E tests (`test_e2e_migrate_php_app_into_genuine_laravel_go_scaffold` and `test_e2e_migrate_php_app_into_genuine_laravel_rust_scaffold`), executing `audit` -> `plan` -> `approve-plan` -> framework handler/migration implementation -> native `go test` / `cargo check` + `cargo test` -> live binary HTTP replay + SQLite parity + runtime deployment probe + strict `verified` Compatibility Ledger.
 
-### 44. M26–M30 — P1/P2 Compatibility Corpus & Production Deep Parity Backlog
-- **Status**: `[x]` Implemented (engine probes, DB sequence continuity, cutover rehearsal, and 6-archetype audit/DDL corpus verified by `tests/test_corpus_compatibility.py`)
+### 44. M26–M30 — Engine Parity Hardening & Synthetic 6-Archetype Audit/Planning Corpus
+- **Status**: `[x]` Implemented (engine probes + audit/planning corpus) — verified across helper probes, sequence checks, cutover rehearsal, and synthetic 6-archetype audit/planning/DDL fixtures (`tests/test_corpus_compatibility.py`); full runnable Composer-installed PHP/target execution moved to **M31–M36**.
 - **Priority**: P1–P2
 - **Implemented Scope**:
   - **M26**: Laravel `Crypt` AES-CBC & AES-GCM envelope validation with `APP_PREVIOUS_KEYS` key rotation (`verify_laravel_crypt_envelope`), HMAC signed URL verification + expiration check (`verify_laravel_signed_url`), and PHP `serialize()` session/queue payload classifier (`inspect_php_serialized_payload`).
-  - **M27**: Auto-increment / PostgreSQL sequence continuity comparison (`check_sequence_continuity` rejecting target sequences behind source) plus multi-column/savepoint/nullable-unique schema verification.
-  - **M28**: Cross-tenant negative HTTP isolation probe (`run_cross_tenant_negative_probe` requiring 403/404 and zero cross-tenant markers) and persistent-worker memory/FD/leak soak probe (`run_worker_soak_probe`).
+  - **M27**: Auto-increment / PostgreSQL sequence continuity comparison (`check_sequence_continuity` rejecting target sequences behind source), strict `DEFAULT_VOLATILE_COLS = ()` (failing by default on `created_at`/`updated_at` diffs), and explicit `column_policies` (`exact`, `tolerance`, `deterministic`, `ignored` with mandatory `reason`).
+  - **M28**: Cross-tenant negative HTTP isolation probe (`run_cross_tenant_negative_probe` requiring 401/403/404 and zero cross-tenant markers) and persistent-worker memory/FD/leak soak probe (`run_worker_soak_probe`).
   - **M29**: Expand-contract cutover & rollback rehearsal verifier (`verify_cutover_rehearsal` enforcing queue draining or queue-bridge coexistence, sequence continuity, and verified backups).
-  - **M30**: Compatibility corpus of 6 reference Laravel archetypes (`laravel-api-shop`, `laravel-saas`, `laravel-admin`, `laravel-heavy-queue`, `laravel-integration`, `laravel-legacy`) defined in `tests/fixtures/corpus/corpus.json` and validated end-to-end across audit extraction, migration planning, DDL schema generation, and parity gating.
+  - **M30**: Synthetic compatibility corpus of 6 reference Laravel archetypes (`laravel-api-shop`, `laravel-saas`, `laravel-admin`, `laravel-heavy-queue`, `laravel-integration`, `laravel-legacy`) defined in `tests/fixtures/corpus/corpus.json` and validated across audit extraction, `state_compatibility` classification, migration planning, DDL schema generation, and parity gating.
+
+---
+
+## Phase 9 — State Compatibility Layer & End-to-End Framework Verification (M31–M36)
+
+### 45. M31 — P0: Real Composer-Installed Laravel Package Interoperability
+- **Status**: `[~]` Partial — `tests/test_live_php_interop.py` boots a real `composer create-project laravel/laravel` app (`Illuminate\Encryption\Encrypter` + `previousKeys()` bidirectional encrypt/decrypt, `UrlGenerator::temporarySignedRoute` + `hasValidSignature()`, `Hash::make()`, `php artisan migrate --force`, and `audit_laravel_app(run_artisan=True)`). Still pending: live Sanctum token persistence/revocation middleware, DB-backed PHP session handoff, and live Laravel-dispatched `serialize()` queue job drain/bridge execution.
+- **Priority**: P0
+
+### 46. M32 — P0: Real PostgreSQL Migration Parity
+- **Status**: `[~]` Partial — `generate_postgres_ddl_from_effective_schema()` translates audited Laravel PHP migrations into PostgreSQL DDL, applied against live `postgres:16` in CI (`tests/test_live_postgres_and_docker_runtime.py`) and checked via `pg_catalog` schema parity, `compare_applied_migrations`, strict `updated_at` failure/policy delta parity, and `check_sequence_continuity`. Still pending: executing real target `laravel new --go` / `--rust` migration runners against live PostgreSQL.
+- **Priority**: P0
+
+### 47. M33 — P1: Full Compose Runtime Lifecycle
+- **Status**: `[~]` Partial — builds generated multi-stage `Dockerfile`, validates `docker compose config -q`, runs live DB check + `/up` + `/orders` + clean `SIGTERM` shutdown, verifies `.env` exclusion from container build context, and confirms host volume write persistence across `docker restart`. Still pending: spinning up multi-container Compose stack (app + Postgres + Redis + worker + scheduler) under active in-flight traffic and non-root container UID enforcement.
+- **Priority**: P1
+
+### 48. M34 — P1: First-Class State Compatibility & Rolling Cutover Continuity
+- **Status**: `[~]` Partial — added `classify_state_boundaries()` in `audit_laravel.py` and surfaced `state_compatibility` in `parity-report.{json,md}` classifying `database_records`, `sessions_and_auth`, `queues_and_events`, `crypt_encrypted_fields`, `cache_and_redis`, `files_and_object_storage`, and `external_integrations` with `target_reads_old`, `old_reads_new`, `strategy`, `rollback_implication`, and `cutover_requirement`. Still pending: automated PHP/target dual-traffic coexistence & rollback-after-target-write E2E rehearsal.
+- **Priority**: P1
+
+### 49. M35 — P1: Laravel Semantic Regression Suite
+- **Status**: `[ ]` Pending
+- **Priority**: P1
+- **Scope**: Executable parity tests covering middleware ordering/aliases/terminables, service container scoped/singleton bindings, deferred providers, nested/wildcard/localized validation, Gates/Policy `before`/`after` inheritance, event subscribers & `afterCommit` dispatch, Eloquent custom casts/scopes/models, API resource conditional wrapping, and Redis locking/eviction semantics.
+
+### 50. M36 — P2: Runnable 6-Archetype Compatibility Corpus Execution
+- **Status**: `[ ]` Pending
+- **Priority**: P2
+- **Scope**: Convert all 6 synthetic corpus archetypes (`laravel-api-shop`, `laravel-saas`, `laravel-admin`, `laravel-heavy-queue`, `laravel-integration`, `laravel-legacy`) into runnable Composer-installed Laravel PHP sources paired with migrated Go/Rust applications passing runtime behavioral assertions (order rollbacks/idempotency, tenant isolation, admin upload/CSV/encrypted settings, queue retry/batches/locks, S3/OAuth/webhook timeouts, polymorphic/raw-SQL legacy boot).

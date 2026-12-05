@@ -249,11 +249,34 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
 
             src_after = db_mod.snapshot_sqlite(src_db)
             tgt_after = db_mod.snapshot_sqlite(tgt_db)
+            src_delta = db_mod.compute_delta(src_before, src_after)
+            tgt_delta = db_mod.compute_delta(tgt_before, tgt_after)
+
+            # By default, updated_at difference MUST fail parity (zero silent column ignores)
+            strict_cmp = db_mod.compare_deltas(src_delta, tgt_delta)
+            self.assertFalse(strict_cmp["parity"])
+            self.assertIn("orders", strict_cmp["discrepancies"])
+
+            # Ignored policy without an explicit reason must also fail
+            bad_policy_cmp = db_mod.compare_deltas(
+                src_delta, tgt_delta, column_policies={"orders.updated_at": {"mode": "ignored"}}
+            )
+            self.assertFalse(bad_policy_cmp["parity"])
+            self.assertTrue(bad_policy_cmp["policy_errors"])
+
+            # Explicit per-table/per-column policy with reason succeeds & records audit trail
             delta_cmp = db_mod.compare_deltas(
-                db_mod.compute_delta(src_before, src_after),
-                db_mod.compute_delta(tgt_before, tgt_after),
+                src_delta,
+                tgt_delta,
+                column_policies={
+                    "orders.updated_at": {
+                        "mode": "ignored",
+                        "reason": "server wall-clock write time normalized for parity test",
+                    }
+                },
             )
             self.assertTrue(delta_cmp["parity"])
+            self.assertEqual(delta_cmp["applied_column_policies"][0]["column"], "orders.updated_at")
 
             # Introduce schema drift on another DB and confirm detection
             drifted_db = ws / "drifted.sqlite"

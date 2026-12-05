@@ -420,6 +420,7 @@ def build_parity_report(
 
     test_cov = _compute_test_translation_coverage(audit_inv, state)
     ledger = build_compatibility_ledger(ws)
+    state_boundaries = (audit_inv or {}).get("state_compatibility") or []
 
     report = {
         "schema_version": 1,
@@ -431,6 +432,7 @@ def build_parity_report(
         "evidence_tiers": evidence_tiers,
         **({"test_translation_coverage": test_cov} if test_cov is not None else {}),
         "compatibility_ledger_summary": ledger["summary"],
+        "state_compatibility": state_boundaries,
         "features": state.get("features", {}),
         "reconciled_from_contracts": reconciled,
     }
@@ -475,6 +477,23 @@ def build_parity_report(
             "- Detailed traceability artifact: `compatibility-ledger.json`",
         ]
     )
+
+    if state_boundaries:
+        md_lines.extend(
+            [
+                "",
+                "## State Compatibility Boundaries",
+                "",
+                "| Boundary | Source -> Target | Target Reads Old | Old Reads New | Strategy | Cutover Requirement |",
+                "| :--- | :--- | :---: | :---: | :--- | :--- |",
+            ]
+        )
+        for sb in state_boundaries:
+            md_lines.append(
+                f"| `{sb.get('boundary_id', '')}` | `{sb.get('source_format', '')}` -> `{sb.get('target_format', '')}` "
+                f"| `{sb.get('target_reads_old', False)}` | `{sb.get('old_reads_new', False)}` "
+                f"| `{sb.get('strategy', '')}` | {sb.get('cutover_requirement', '')} |"
+            )
 
     md_lines.extend(["", "## Feature Statuses", ""])
     features = state.get("features") or {}

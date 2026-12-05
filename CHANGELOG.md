@@ -22,7 +22,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Deployment Generation, Compatibility Ledger & Strict Reporting (`M6`, `M15`, `M16`, `M18`, `M21`, `M24`, `M29`)**:
   - Target-aware `Dockerfile`, `.dockerignore`, conditional `docker-compose.yml` (Redis/worker when needed), `production.env.example`, `systemd`, `rollback.md`, `cutover-checklist.md`, CI workflows, runtime probe verifier (`verify --verify-runtime`), and expand-contract cutover rehearsal (`verify_cutover_rehearsal`).
   - Compatibility Ledger (`compatibility-ledger.json`) and 8-gate fail-closed Parity Report (`parity-report.{json,md}`).
-- **Verification & Governance (`M20`, `M25`, `M30`)**:
-  - Compiled Go & Rust E2E tests plus real `laravel new --go` / `--rust` scaffold migration tests (`tests/test_e2e_real_laravel_migration.py`).
-  - Six-archetype Laravel compatibility corpus (`tests/fixtures/corpus/corpus.json` and `tests/test_corpus_compatibility.py`).
-  - Open-source governance files (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, GitHub issue/PR templates, `CODEOWNERS`, Dependabot, and multi-job CI).
+- **Verification & Governance (`M20`, `M25`, `M30`, `M31`–`M34`)**:
+  - Strict column equality (`DEFAULT_VOLATILE_COLS = ()`) with explicit per-table/per-column normalization policies (`column_policies` supporting `exact`, `tolerance`, `deterministic`, and justified `ignored`) and `state_compatibility` boundary classification surfaced in audits and `parity-report.{json,md}`.
+  - Live Composer-installed Laravel framework interop (`Illuminate\Encryption\Encrypter` bidirectional `previousKeys()` rotation, `UrlGenerator::temporarySignedRoute`, `Hash`, `artisan migrate --force`), live PostgreSQL 16 generated-DDL migration/sequence parity, live Docker image + Compose config + volume restart persistence probes (`tests/test_live_php_interop.py`, `tests/test_live_postgres_and_docker_runtime.py`).
+  - Compiled Go & Rust E2E tests, scaffolded `laravel new --go` / `--rust` handler tests (`tests/test_e2e_real_laravel_migration.py`), and synthetic 6-archetype audit/planning corpus (`tests/fixtures/corpus/corpus.json` and `tests/test_corpus_compatibility.py`).
+  - Open-source governance files (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, GitHub issue/PR templates, `CODEOWNERS`, Dependabot, and 4-job CI including live `postgres:16` + Docker + PHP 8.3).
