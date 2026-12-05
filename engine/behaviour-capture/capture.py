@@ -69,14 +69,27 @@ def _extract_validation_fields(source_dir: Path, request_files: list[str]) -> di
 
 def _extract_side_effects(headers: dict[str, str], parsed_json: Any) -> list[str]:
     effects: list[str] = []
-    for h_key in ("x-dispatched-jobs", "x-dispatched-events"):
+    for h_key in (
+        "x-dispatched-jobs",
+        "x-dispatched-events",
+        "x-dispatched-mails",
+        "x-dispatched-notifications",
+        "x-dispatched-webhooks",
+    ):
         raw = headers.get(h_key)
         if raw:
             effects.extend(item.strip() for item in raw.split(",") if item.strip())
     if isinstance(parsed_json, dict):
         meta = parsed_json.get("_meta")
         if isinstance(meta, dict):
-            for k in ("dispatched_jobs", "dispatched_events", "side_effects"):
+            for k in (
+                "dispatched_jobs",
+                "dispatched_events",
+                "mails",
+                "notifications",
+                "webhooks",
+                "side_effects",
+            ):
                 vals = meta.get(k)
                 if isinstance(vals, list):
                     effects.extend(str(v) for v in vals)
@@ -115,11 +128,23 @@ def _build_expected_response(
 def _redact_headers(headers: dict[str, str]) -> dict[str, str]:
     redacted: dict[str, str] = {}
     for k, v in headers.items():
-        if k.lower() in ("authorization", "cookie") and not re.search(r"\{\{[^}]+\}\}", str(v)):
+        if (
+            k.lower() in ("authorization", "cookie", "x-webhook-signature", "stripe-signature")
+            and not re.search(r"\{\{[^}]+\}\}", str(v))
+        ):
             redacted[k] = "<redacted>"
         else:
             redacted[k] = v
     return redacted
+
+
+def _sanitize_hmac(hmac_cfg: Any) -> dict[str, Any] | None:
+    if not isinstance(hmac_cfg, dict):
+        return None
+    clean = dict(hmac_cfg)
+    if "secret" in clean:
+        clean["secret"] = "<redacted>"
+    return clean
 
 
 def extract_contracts_from_audit(
@@ -190,6 +215,36 @@ def extract_contracts_from_audit(
             }
         )
 
+    for idx, cmd_meta in enumerate(inventory.get("command_details") or [], start=1):
+        cmd_name = str(cmd_meta.get("name") or f"command_{idx}")
+        safe_cmd = re.sub(r"[^a-z0-9_]+", "_", cmd_name.lower()).strip("_") or f"cmd_{idx}"
+        cid = f"console.{safe_cmd}.{idx}.cli.v1"
+        contract = ActionContract(
+            contract_id=cid,
+            feature="console",
+            method="CLI",
+            uri=cmd_name,
+            kind="cli",
+            source_files=[str(cmd_meta.get("file", ""))],
+            expected_status=0,
+            cli={
+                "source_command": ["php", "artisan", cmd_name],
+                "target_command": ["laravel", cmd_name],
+                "expected_exit_code": 0,
+            },
+            capture_mode="static_audit",
+            notes=f"Synthesized from console command '{cmd_meta.get('signature') or cmd_name}'.",
+        )
+        save_contract(contracts_dir, contract)
+        created.append(
+            {
+                "contract_id": cid,
+                "feature": "console",
+                "method": "CLI",
+                "uri": cmd_name,
+            }
+        )
+
     write_contract_index(contracts_dir)
     return created
 
@@ -227,6 +282,7 @@ def capture_http_scenario(
             "query": scenario.get("query") or {},
             "json_body": scenario.get("json_body"),
             "form_body": scenario.get("form_body"),
+            **({"hmac": _sanitize_hmac(scenario.get("hmac"))} if scenario.get("hmac") else {}),
         },
         expected_response=expected_response,
         auth_required=bool(scenario.get("auth_required", exec_res["status"] in (401, 403))),
@@ -267,6 +323,7 @@ def capture_workflow_scenario(
                     "json_body": step.get("json_body"),
                     "form_body": step.get("form_body"),
                     "extract": step.get("extract") or {},
+                    **({"hmac": _sanitize_hmac(step.get("hmac"))} if step.get("hmac") else {}),
                 },
                 "expected_response": expected_resp,
             }

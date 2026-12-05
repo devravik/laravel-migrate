@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import http.cookiejar
 import json
+import os
 import re
 import urllib.error
 import urllib.parse
@@ -147,6 +150,19 @@ class HttpSessionClient:
         elif spec.get("form_body") is not None:
             body_bytes = urllib.parse.urlencode(spec["form_body"]).encode("utf-8")
             headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+
+        hmac_cfg = spec.get("hmac")
+        if isinstance(hmac_cfg, dict):
+            secret = ""
+            if hmac_cfg.get("secret_env"):
+                secret = os.environ.get(str(hmac_cfg["secret_env"]), "")
+            elif hmac_cfg.get("secret") and hmac_cfg.get("secret") != "<redacted>":
+                secret = str(hmac_cfg["secret"])
+            if secret:
+                digest = hmac.new(secret.encode("utf-8"), body_bytes or b"", hashlib.sha256).hexdigest()
+                sig_hdr = str(hmac_cfg.get("header") or "X-Webhook-Signature")
+                sig_prefix = str(hmac_cfg.get("prefix") or "")
+                headers[sig_hdr] = f"{sig_prefix}{digest}"
 
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
         try:

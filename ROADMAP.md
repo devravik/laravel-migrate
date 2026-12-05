@@ -158,6 +158,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - `plan.json` and `migration-plan.md` include all discovered non-HTTP subsystems with target skill mappings and layout hints.
 
 ### 11. Subsystem Contracts & Side-Effect Parity (`capture.py` & `runner.py`)
+- **Status**: `[x]` Completed — added auto-synthesized `cli` contracts in `from-audit`, mail/notification/webhook side-effect assertions, and HMAC-SHA256 webhook request signing via `secret_env`.
 - **Priority**: High
 - **Target Files**:
   - `engine/behaviour-capture/capture.py`

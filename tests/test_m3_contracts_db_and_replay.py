@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import importlib.util
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -36,6 +39,25 @@ class _MockServerHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/webhooks/stripe":
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b""
+            sig = self.headers.get("X-Webhook-Signature", "")
+            expected = "sha256=" + hmac.new(b"whsec_test_key", raw, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(sig, expected):
+                self.send_response(403)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("X-Dispatched-Mails", "OrderReceipt")
+            self.send_header("X-Dispatched-Notifications", "PaidNotice")
+            if self.mode == "source":
+                self.send_header("X-Dispatched-Webhooks", "BillingSync")
+            self.end_headers()
+            self.wfile.write(b'{"accepted":true}')
+            return
+
         if self.path == "/api/orders":
             payload = {
                 "data": [{"id": 1 if self.mode == "source" else 99, "total": 42, "created_at": "2026-01-01"}],
@@ -88,6 +110,25 @@ class _MockServerHandler(BaseHTTPRequestHandler):
         if self.path == "/api/logout":
             self.send_response(204)
             self.end_headers()
+            return
+
+        if self.path == "/webhooks/stripe":
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b""
+            sig = self.headers.get("X-Webhook-Signature", "")
+            expected = "sha256=" + hmac.new(b"whsec_test_key", raw, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(sig, expected):
+                self.send_response(403)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("X-Dispatched-Mails", "OrderReceipt")
+            self.send_header("X-Dispatched-Notifications", "PaidNotice")
+            if self.mode == "source":
+                self.send_header("X-Dispatched-Webhooks", "BillingSync")
+            self.end_headers()
+            self.wfile.write(b'{"accepted":true}')
             return
 
         if self.path == "/api/orders":
@@ -338,6 +379,90 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
                 self.assertEqual(summary["overall_status"], "verified", summary)
                 self.assertEqual(summary["total"], 2)
         finally:
+            src_srv.shutdown()
+            tgt_srv.shutdown()
+            src_srv.server_close()
+            tgt_srv.server_close()
+
+    def test_hmac_webhook_mail_side_effects_and_from_audit_cli_contracts(self) -> None:
+        class SourceHandler(_MockServerHandler):
+            mode = "source"
+
+        class TargetMissingWebhookHandler(_MockServerHandler):
+            mode = "target"
+
+        src_srv = ThreadingHTTPServer(("127.0.0.1", 0), SourceHandler)
+        tgt_srv = ThreadingHTTPServer(("127.0.0.1", 0), TargetMissingWebhookHandler)
+        threading.Thread(target=src_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=tgt_srv.serve_forever, daemon=True).start()
+
+        prev_env = os.environ.get("TEST_WH_SECRET")
+        os.environ["TEST_WH_SECRET"] = "whsec_test_key"
+        try:
+            src_url = f"http://127.0.0.1:{src_srv.server_port}"
+            tgt_url = f"http://127.0.0.1:{tgt_srv.server_port}"
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp)
+                contracts_dir = ws / "contracts"
+
+                cap = capture_mod.capture_http_scenario(
+                    src_url,
+                    {
+                        "contract_id": "webhooks.stripe.v1",
+                        "feature": "webhooks",
+                        "method": "POST",
+                        "uri": "/webhooks/stripe",
+                        "json_body": {"event": "invoice.paid"},
+                        "hmac": {
+                            "header": "X-Webhook-Signature",
+                            "secret_env": "TEST_WH_SECRET",
+                            "prefix": "sha256=",
+                        },
+                    },
+                    contracts_dir,
+                )
+                self.assertEqual(cap["status"], 200)
+                stored = json.loads((contracts_dir / "webhooks.stripe.v1.json").read_text(encoding="utf-8"))
+                self.assertNotIn("whsec_test_key", json.dumps(stored))
+                self.assertIn("BillingSync", stored["expected_response"]["side_effects"])
+                self.assertIn("OrderReceipt", stored["expected_response"]["side_effects"])
+
+                # Source server passes all side effects
+                ok_res = runner_mod.replay_all(contracts_dir, target_url=src_url)
+                self.assertEqual(ok_res["overall_status"], "verified", ok_res)
+
+                # Target server missing X-Dispatched-Webhooks: BillingSync must fail
+                fail_res = runner_mod.replay_all(contracts_dir, target_url=tgt_url)
+                self.assertEqual(fail_res["overall_status"], "failed", fail_res)
+                self.assertIn("BillingSync", fail_res["results"][0]["mismatches"][0])
+
+                # from-audit auto-synthesizes CLI contracts from command_details
+                audit_dir = ws / "audit"
+                src_dir = ws / "php-src"
+                audit_dir.mkdir()
+                src_dir.mkdir()
+                (audit_dir / "inventory.json").write_text(
+                    json.dumps(
+                        {
+                            "routes": [],
+                            "requests": [],
+                            "command_details": [
+                                {"file": "app/Console/Commands/Sync.php", "name": "orders:sync", "signature": "orders:sync"}
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (audit_dir / "database.json").write_text(json.dumps({"created_tables": []}), encoding="utf-8")
+                synthesized = capture_mod.extract_contracts_from_audit(audit_dir, src_dir, ws / "audit_contracts")
+                self.assertEqual(len(synthesized), 1)
+                self.assertEqual(synthesized[0]["method"], "CLI")
+                self.assertEqual(synthesized[0]["uri"], "orders:sync")
+        finally:
+            if prev_env is None:
+                os.environ.pop("TEST_WH_SECRET", None)
+            else:
+                os.environ["TEST_WH_SECRET"] = prev_env
             src_srv.shutdown()
             tgt_srv.shutdown()
             src_srv.server_close()
