@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -66,24 +67,24 @@ def check_php_independence(target_dir: Path) -> dict[str, Any]:
         return {"independent": False, "findings": [{"file": str(root), "detail": "target directory missing"}]}
 
     scan_exts = {".go", ".rs", ".sh", ".yml", ".yaml", ".json", ".toml", ".service"}
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
-        if any(part in ("vendor", "target", "node_modules", ".git") for part in path.parts):
-            continue
-        if path.suffix not in scan_exts and path.name != "Dockerfile":
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for match in PHP_RUNTIME_DEP_RE.finditer(text):
-            findings.append(
-                {
-                    "file": path.relative_to(root).as_posix(),
-                    "match": match.group(0),
-                }
-            )
+    ignored_dirs = {"vendor", "target", "node_modules", ".git", ".laravel-migrate"}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in ignored_dirs)
+        for fname in sorted(filenames):
+            path = Path(dirpath) / fname
+            if path.suffix not in scan_exts and path.name != "Dockerfile":
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for match in PHP_RUNTIME_DEP_RE.finditer(text):
+                findings.append(
+                    {
+                        "file": path.relative_to(root).as_posix(),
+                        "match": match.group(0),
+                    }
+                )
 
     return {
         "independent": len(findings) == 0,

@@ -3,7 +3,7 @@
 ## Detection Rules
 
 Do not treat any Rust crate as Laravel Rust. Verify **all** applicable signals:
-1. `Cargo.toml` exists and declares the official Laravel Rust dependency (`laravel` / `laravel-rust` crates with Axum/Tokio).
+1. `Cargo.toml` exists and declares the official Laravel Rust dependency (`laravel-rust` crate on Axum/Tokio).
 2. `src/app.rs` exists (typically using `Application::configure()`).
 3. `AGENTS.md` and/or `.agents/skills/` exist with Rust framework skills (`writing-laravel-rust-apps`, `database-and-models`, etc.).
 

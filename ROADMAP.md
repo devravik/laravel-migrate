@@ -17,6 +17,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
 ## Pending Improvements (Next Up)
 
 ### 1. Real-World Validation Against Live `laravel new --go` & `laravel new --rust` Apps
+- **Status**: `[x]` Completed — validated against real `laravel new --go` (`go.laravel.com v0.2.0`) and `laravel new --rust` (`laravel-rust 0.2`) outputs (`Laravel CLI 0.4.0`), fixed `go.laravel.com` detection, clean command extraction, `upgrading` skill mapping, and `os.walk` pruning in `check_php_independence`.
 - **Priority**: High
 - **Target Files**:
   - `engine/project-discovery/discover.py`

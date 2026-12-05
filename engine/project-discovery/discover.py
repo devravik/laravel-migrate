@@ -156,7 +156,7 @@ def detect_laravel_go(directory: Path) -> dict[str, Any] | None:
 
     go_mod_text = _read_text(go_mod)
     has_laravel_mod = bool(
-        re.search(r"(github\.com/laravel/go|laravel\.build/|\blaravel\b)", go_mod_text)
+        re.search(r"(go\.laravel\.com|github\.com/laravel/go|laravel\.build/|\blaravel\b)", go_mod_text)
     )
     has_bootstrap = (directory / "bootstrap" / "app.go").is_file()
     agents_md = directory / "AGENTS.md"

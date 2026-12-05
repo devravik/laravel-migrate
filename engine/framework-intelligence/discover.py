@@ -20,6 +20,7 @@ AREA_SKILL_HINTS = {
     "queues_and_workflows": ("queues-and-workflows",),
     "testing": ("testing-laravel-go-apps", "testing-laravel-rust-apps"),
     "frontend": ("inertia-frontend",),
+    "upgrading": ("upgrading-laravel-go", "upgrading-laravel-rust"),
 }
 
 
@@ -153,12 +154,20 @@ def extract_commands_and_docs(target_dir: Path, agents_text: str) -> tuple[list[
         )
     )
     commands: list[str] = []
-    for cmd_prefix in ("go test", "go vet", "gofmt", "cargo test", "cargo clippy", "cargo fmt", "npm run", "laravel "):
-        for line in agents_text.splitlines():
-            if cmd_prefix in line:
-                cleaned = line.strip().strip("`")
-                if cleaned not in commands:
-                    commands.append(cleaned)
+    cmd_prefixes = ("go test", "go vet", "gofmt", "cargo test", "cargo clippy", "cargo fmt", "npm run", "laravel ")
+    for line in agents_text.splitlines():
+        snippets = re.findall(r"`([^`]+)`", line)
+        matched = False
+        for snip in snippets:
+            s = snip.strip()
+            if any(s.startswith(pfx) for pfx in cmd_prefixes):
+                if s not in commands:
+                    commands.append(s)
+                matched = True
+        if not matched:
+            stripped = line.strip().strip("`")
+            if any(stripped.startswith(pfx) for pfx in cmd_prefixes) and stripped not in commands:
+                commands.append(stripped)
     return doc_refs, commands
 
 
