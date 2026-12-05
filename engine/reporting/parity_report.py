@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,57 @@ def _load_optional(path: Path) -> dict[str, Any] | None:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def _compute_test_translation_coverage(
+    audit_inv: dict[str, Any] | None,
+    state: dict[str, Any],
+) -> dict[str, Any] | None:
+    if not audit_inv:
+        return None
+    src_cases = list((audit_inv.get("tests") or {}).get("cases") or [])
+    if not src_cases:
+        return None
+
+    active = state.get("active_target")
+    t_meta = (state.get("targets") or {}).get(active) if active else None
+    target_tests: list[str] = []
+    if isinstance(t_meta, dict) and t_meta.get("path"):
+        t_root = Path(t_meta["path"])
+        if t_root.is_dir():
+            for dirpath, dirnames, filenames in os.walk(t_root):
+                dirnames[:] = sorted(d for d in dirnames if d not in ("vendor", "target", "node_modules", ".git"))
+                for fname in sorted(filenames):
+                    p = Path(dirpath) / fname
+                    if fname.endswith("_test.go") and active == "go":
+                        txt = p.read_text(encoding="utf-8", errors="replace")
+                        target_tests.extend(re.findall(r"func\s+(Test[A-Za-z0-9_]+)\s*\(", txt))
+                    elif fname.endswith(".rs") and active == "rust":
+                        txt = p.read_text(encoding="utf-8", errors="replace")
+                        target_tests.extend(
+                            re.findall(r"#\[(?:tokio::)?test\]\s+(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\(", txt)
+                        )
+
+    norm_targets = {re.sub(r"[^a-z0-9]+", "", n.lower()) for n in target_tests}
+    matched: list[str] = []
+    unmatched: list[str] = []
+    for tc in src_cases:
+        raw_name = str(tc.get("name") or "")
+        norm_src = re.sub(r"[^a-z0-9]+", "", raw_name.lower())
+        norm_core = norm_src[4:] if norm_src.startswith("test") else norm_src
+        if any(norm_core and norm_core in nt for nt in norm_targets):
+            matched.append(raw_name)
+        else:
+            unmatched.append(raw_name)
+
+    ratio = round(len(matched) / len(src_cases), 2) if src_cases else 1.0
+    return {
+        "source_cases_count": len(src_cases),
+        "target_tests_count": len(target_tests),
+        "matched_count": len(matched),
+        "coverage_ratio": ratio,
+        "unmatched_source_cases": unmatched,
+    }
 
 
 def _reconcile_feature_statuses(
@@ -74,6 +127,7 @@ def build_parity_report(
     mig_hist = _load_optional(mig / "verification" / "migration-history.json")
     applied_mig = _load_optional(mig / "verification" / "applied-migrations.json")
     sec_scan = _load_optional(mig / "verification" / "security-scan.json")
+    audit_inv = _load_optional(mig / "audit" / "inventory.json")
 
     component_statuses = {
         "native_gates": (gates or {}).get("overall_status", "unverified"),
@@ -118,6 +172,8 @@ def build_parity_report(
     else:
         overall = "unverified"
 
+    test_cov = _compute_test_translation_coverage(audit_inv, state)
+
     report = {
         "schema_version": 1,
         "workspace_root": str(ws),
@@ -125,6 +181,7 @@ def build_parity_report(
         "overall_status": overall,
         "gates": component_statuses,
         "cutover_checks": cutover_checks,
+        **({"test_translation_coverage": test_cov} if test_cov is not None else {}),
         "features": state.get("features", {}),
         "reconciled_from_contracts": reconciled,
     }
@@ -148,6 +205,17 @@ def build_parity_report(
         md_lines.extend(["", "## Cutover & Observability Checks", ""])
         for chk, val in sorted(cutover_checks.items()):
             md_lines.append(f"- `{chk}`: `{val}`")
+
+    if test_cov is not None:
+        md_lines.extend(
+            [
+                "",
+                "## Test Translation Coverage",
+                "",
+                f"- Source cases: `{test_cov['source_cases_count']}` | Matched target tests: `{test_cov['matched_count']}` (`{test_cov['coverage_ratio']}`)",
+                f"- Unmatched source cases: {test_cov['unmatched_source_cases']}",
+            ]
+        )
 
     md_lines.extend(["", "## Feature Statuses", ""])
     features = state.get("features") or {}

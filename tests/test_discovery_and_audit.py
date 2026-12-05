@@ -623,6 +623,64 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             rules = [w["rule"] for w in scan_res["advisory_warnings"]]
             self.assertIn("tenant_scope_missing", rules)
 
+    def test_phpunit_pest_test_case_inventory_and_coverage_mapping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_app = ws / "tested-php"
+            _create_sample_laravel_php(php_app)
+            (php_app / "tests" / "Feature").mkdir(parents=True, exist_ok=True)
+            (php_app / "tests" / "Unit").mkdir(parents=True, exist_ok=True)
+            (php_app / "tests" / "Feature" / "OrderTest.php").write_text(
+                "<?php\nclass OrderTest {\n"
+                "  public function test_user_can_create_order() { $this->actingAs($u)->post('/orders')->assertCreated(); }\n"
+                "  #[Test]\n"
+                "  public function rejects_empty_cart() { $this->assertStatus(422); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (php_app / "tests" / "Unit" / "InvoiceTest.php").write_text(
+                "<?php\nit('refunds invoice', function () { Mail::fake(); });\n",
+                encoding="utf-8",
+            )
+
+            mig = ws / ".laravel-migrate"
+            audit_dir = mig / "audit"
+            report = audit_mod.audit_laravel_app(php_app, output_dir=audit_dir)
+            cases = report["inventory"]["tests"]["cases"]
+            names = [c["name"] for c in cases]
+            self.assertEqual(names, ["test_user_can_create_order", "rejects_empty_cart", "refunds invoice"])
+            self.assertIn("actingAs", cases[0]["signals"])
+            self.assertIn("Mail::fake", cases[2]["signals"])
+
+            # Verify parity_report matches translated Go test and lists remaining unmatched tests
+            go_app = ws / "tested-go"
+            (go_app / "tests" / "feature").mkdir(parents=True)
+            (go_app / "go.mod").write_text("module tested\n", encoding="utf-8")
+            (go_app / "tests" / "feature" / "order_test.go").write_text(
+                "package feature\nimport \"testing\"\nfunc TestUserCanCreateOrder(t *testing.T) {}\n",
+                encoding="utf-8",
+            )
+            import importlib.util
+            repo_root = Path(__file__).resolve().parent.parent
+            state_spec = importlib.util.spec_from_file_location(
+                "state_manager", repo_root / "engine" / "checkpoint-manager" / "state_manager.py"
+            )
+            rep_spec = importlib.util.spec_from_file_location(
+                "parity_report", repo_root / "engine" / "reporting" / "parity_report.py"
+            )
+            state_mod = importlib.util.module_from_spec(state_spec)
+            rep_mod = importlib.util.module_from_spec(rep_spec)
+            assert state_spec.loader is not None and rep_spec.loader is not None
+            state_spec.loader.exec_module(state_mod)
+            rep_spec.loader.exec_module(rep_mod)
+
+            state_mod.init_workspace(ws, source_path=php_app, go_target=go_app, active_target="go")
+            rep = rep_mod.build_parity_report(ws)
+            tc = rep["test_translation_coverage"]
+            self.assertEqual(tc["source_cases_count"], 3)
+            self.assertEqual(tc["matched_count"], 1)
+            self.assertEqual(tc["unmatched_source_cases"], ["rejects_empty_cart", "refunds invoice"])
+
 
 if __name__ == "__main__":
     unittest.main()

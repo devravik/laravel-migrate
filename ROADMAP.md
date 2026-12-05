@@ -346,7 +346,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Unit tests capture and replay multipart file uploads, binary/CSV downloads with `Content-Disposition` checks, and `/broadcasting/auth` contracts end-to-end.
 
 ### 23. PHPUnit / Pest Test-Case Inventory & 1:1 Coverage Mapping
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — added `inspect_test_cases` (PHPUnit `test_*`/`@test`/`#[Test]` + Pest `it`/`test`) in `audit_laravel.py`, per-feature `source_test_cases` mapping in `planner.py`, `_compute_test_translation_coverage` in `parity_report.py`, and unit tests.
 - **Priority**: Medium-High
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`

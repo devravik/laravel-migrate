@@ -240,6 +240,14 @@ def generate_migration_plan(
             target_files=target_files,
             priority=idx,
         )
+        matched_tests = [
+            tc["name"]
+            for tc in ((inventory.get("tests") or {}).get("cases") or [])
+            if feat.rstrip("s") in str(tc.get("file", "")).lower()
+            or feat.rstrip("s") in str(tc.get("name", "")).lower()
+        ]
+        if matched_tests:
+            entry["source_test_cases"] = matched_tests
         entries.append(entry)
         entries_by_feature[feat] = entry
 
@@ -445,6 +453,7 @@ def generate_migration_plan(
         "raw_sql_hazards": list(inventory.get("raw_sql_and_db_objects") or []),
         "api_serialization_contracts": serialization_contracts,
         "tenancy_and_databases": tenancy_db,
+        "source_test_cases_count": len(((inventory.get("tests") or {}).get("cases") or [])),
         "discovered_target_skills": discovered_skill_names,
         "package_compatibility": pkg_assessments,
         "features": entries,

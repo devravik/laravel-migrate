@@ -930,6 +930,59 @@ def inspect_tenancy_and_connections(
     }
 
 
+def inspect_test_cases(source_dir: Path) -> list[dict[str, Any]]:
+    """Extract individual PHPUnit and Pest test cases from tests/Feature and tests/Unit."""
+    cases: list[dict[str, Any]] = []
+    assert_patterns = (
+        "actingAs",
+        "assertStatus",
+        "assertOk",
+        "assertCreated",
+        "assertRedirect",
+        "assertJson",
+        "assertDatabaseHas",
+        "Queue::fake",
+        "Mail::fake",
+        "Notification::fake",
+        "Event::fake",
+        "Storage::fake",
+    )
+    for suite_name, rel_dir in (("feature", "tests/Feature"), ("unit", "tests/Unit")):
+        for rel in _list_php_files(source_dir, rel_dir):
+            text = _read_text(source_dir / rel)
+            found_names: list[tuple[str, str]] = []
+            # PHPUnit explicit test_* methods
+            for m in re.finditer(r"public\s+function\s+(test_[A-Za-z0-9_]+)\s*\(", text):
+                found_names.append((m.group(1), "phpunit"))
+            # PHPUnit #[Test] or @test methods not starting with test_
+            for m in re.finditer(
+                r"(?:#\[(?:\\?PHPUnit\\Framework\\Attributes\\)?Test\]|@test)\s+(?:public\s+)?function\s+([A-Za-z0-9_]+)\s*\(",
+                text,
+            ):
+                if not m.group(1).startswith("test_"):
+                    found_names.append((m.group(1), "phpunit"))
+            # Pest it('...') / test('...')
+            for m in re.finditer(r"\b(?:it|test)\s*\(\s*['\"]([^'\"]+)['\"]", text):
+                found_names.append((m.group(1), "pest"))
+
+            signals = [sig for sig in assert_patterns if sig in text]
+            seen_local: set[str] = set()
+            for name, framework in found_names:
+                if name in seen_local:
+                    continue
+                seen_local.add(name)
+                cases.append(
+                    {
+                        "suite": suite_name,
+                        "file": rel,
+                        "name": name,
+                        "framework": framework,
+                        "signals": signals,
+                    }
+                )
+    return cases
+
+
 def _extract_up_body(text: str) -> str:
     """Return only the forward up() migration body so down() does not pollute schema state."""
     up_m = re.search(r"function\s+up\s*\([^)]*\)[^{]*\{", text)
@@ -1230,6 +1283,7 @@ def audit_laravel_app(
     data_compatibility = inspect_data_compatibility(src, database, model_details, packages)
     deep_context = inspect_config_frontend_and_queries(src, packages, blade_views)
     tenancy_and_databases = inspect_tenancy_and_connections(src, packages, database)
+    test_cases = inspect_test_cases(src)
 
     inventory = {
         "source_path": str(src),
@@ -1278,6 +1332,7 @@ def audit_laravel_app(
         "tests": {
             "feature": _list_php_files(src, "tests/Feature"),
             "unit": _list_php_files(src, "tests/Unit"),
+            "cases": test_cases,
         },
         "config_files": _list_php_files(src, "config"),
     }
@@ -1309,6 +1364,7 @@ def audit_laravel_app(
         "database_connections": len(tenancy_and_databases["database_connections"]["configured_connections"]),
         "feature_tests": len(inventory["tests"]["feature"]),
         "unit_tests": len(inventory["tests"]["unit"]),
+        "test_cases": len(test_cases),
         "composer_packages": len(packages["composer"]["require"]),
         "npm_packages": len(packages["npm"]["dependencies"]),
     }
