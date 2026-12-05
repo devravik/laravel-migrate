@@ -14,7 +14,7 @@ from typing import Any
 ENGINE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ENGINE_DIR / "checkpoint-manager"))
 
-from state_manager import update_feature  # noqa: E402
+from state_manager import check_source_drift, update_feature  # noqa: E402
 
 
 def _load_optional(path: Path) -> dict[str, Any] | None:
@@ -77,6 +77,50 @@ def _compute_test_translation_coverage(
     }
 
 
+def _aggregate_contract_entries(
+    matched: list[dict[str, Any]],
+) -> tuple[str, list[str], list[str]]:
+    """Aggregate status strictly across matched contracts without promoting missing evidence."""
+    required = [c for c in matched if c.get("required", True)]
+    if not required:
+        return "unverified", [], []
+
+    statuses = {str(c.get("status") or "unverified") for c in required}
+    tiers_list: list[str] = []
+    for c in required:
+        t = str(c.get("evidence_tier") or "unverified")
+        tiers_list.append(t)
+        src_t = c.get("source_evidence_tier")
+        if src_t:
+            tiers_list.append(str(src_t))
+    tiers = sorted(set(tiers_list))
+    req_tiers = {str(c.get("evidence_tier") or "unverified") for c in required}
+    blockers = [m_msg for c in matched for m_msg in (c.get("mismatches") or [])]
+
+    if "failed" in statuses:
+        return "failed", tiers, blockers
+    if "blocked" in statuses:
+        return "blocked", tiers, blockers
+    has_concrete = any(t not in ("unverified", "static_discovery", "") for t in req_tiers)
+    if "unverified" in req_tiers or "unverified" in statuses:
+        if has_concrete and ("verified" in statuses or "partially_verified" in statuses):
+            blockers.append("one or more required contracts or evidence tiers are unverified")
+            return "partially_verified", tiers, blockers
+        if "unverified" in req_tiers:
+            blockers.append("missing explicit evidence_tier on required contract")
+        return "unverified", tiers, blockers
+    if any(t in ("static_discovery", "") for t in req_tiers):
+        if "verified" in statuses or "partially_verified" in statuses:
+            blockers.append("verified only via static_discovery without live target replay")
+            return "partially_verified", tiers, blockers
+        return "unverified", tiers, blockers
+    if statuses == {"verified"}:
+        return "verified", tiers, blockers
+    if "verified" in statuses or "partially_verified" in statuses:
+        return "partially_verified", tiers, blockers
+    return "unverified", tiers, blockers
+
+
 def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
     """Build deterministic Migration Compatibility Ledger linking audit, plan, DB, contracts, and evidence."""
     ws = workspace.resolve()
@@ -105,25 +149,14 @@ def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
         method = str(r.get("method") or "GET").upper()
         uri = str(r.get("uri") or "/")
         matched = by_route.get((method, uri), [])
-        statuses = {c.get("status", "unverified") for c in matched}
-        tiers = sorted({str(c.get("evidence_tier") or "target_replay") for c in matched})
-        blockers = [m_msg for c in matched for m_msg in (c.get("mismatches") or [])]
-        if "failed" in statuses:
-            st = "failed"
-        elif "blocked" in statuses:
-            st = "blocked"
-        elif "verified" in statuses and tiers != ["static_discovery"]:
-            st = "verified"
-        elif matched:
-            st = "partially_verified"
-        else:
-            st = "unverified"
+        st, tiers, blockers = _aggregate_contract_entries(matched)
         entries.append(
             {
                 "kind": "route",
                 "id": f"{method} {uri}",
                 "source_ref": r.get("file"),
                 "contract_ids": [c.get("contract_id") for c in matched if c.get("contract_id")],
+                "optional_contract_ids": [c.get("contract_id") for c in matched if c.get("contract_id") and not c.get("required", True)],
                 "verification_status": st,
                 "evidence_tiers": tiers,
                 "blocker_reason": "; ".join(blockers) if blockers else None,
@@ -202,7 +235,15 @@ def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
         fname = str(feat.get("feature") or "")
         st_meta = state_feats.get(fname) or {}
         matched = by_feature.get(fname, [])
-        tiers = sorted({str(c.get("evidence_tier") or "target_replay") for c in matched})
+        if matched:
+            feat_st, tiers, f_blockers = _aggregate_contract_entries(matched)
+        else:
+            feat_st = str(st_meta.get("status") or "unverified")
+            tiers = ["database_delta"] if (fname == "database_migrations" and db_cmp and db_cmp.get("parity") is True) else []
+            f_blockers = []
+            if feat_st == "verified" and not tiers:
+                feat_st = "partially_verified"
+                f_blockers = ["no explicit contract or database_delta evidence recorded for feature"]
         entries.append(
             {
                 "kind": "feature",
@@ -210,10 +251,10 @@ def build_compatibility_ledger(workspace: Path) -> dict[str, Any]:
                 "source_ref": "plan.json",
                 "target_artifacts": feat.get("target_artifacts") or [],
                 "contract_ids": [c.get("contract_id") for c in matched if c.get("contract_id")],
-                "verification_status": str(st_meta.get("status") or "unverified"),
+                "verification_status": feat_st,
                 "evidence_tiers": tiers,
                 "framework_evidence": st_meta.get("framework_evidence"),
-                "blocker_reason": None,
+                "blocker_reason": "; ".join(f_blockers) if f_blockers else None,
             }
         )
 
@@ -245,42 +286,38 @@ def _reconcile_feature_statuses(
     diff: dict[str, Any] | None,
     component_statuses: dict[str, str],
 ) -> tuple[dict[str, str], dict[str, list[str]]]:
-    """Derive honest per-feature verification statuses and evidence tiers."""
+    """Derive honest per-feature verification statuses requiring explicit evidence_tier."""
     if not diff or not diff.get("results"):
         return {}, {}
 
-    by_feature: dict[str, set[str]] = {}
-    tiers_by_feature: dict[str, set[str]] = {}
+    grouped: dict[str, list[dict[str, Any]]] = {}
     for item in diff.get("results", []):
         feat = str(item.get("feature") or "core")
-        by_feature.setdefault(feat, set()).add(str(item.get("status") or "unverified"))
-        tiers_by_feature.setdefault(feat, set()).add(
-            str(item.get("evidence_tier") or ("workflow_verification" if item.get("method") == "WORKFLOW" else "target_replay"))
-        )
+        grouped.setdefault(feat, []).append(item)
 
     global_failed = (
         component_statuses["native_gates"] == "failed"
         or component_statuses["database_parity"] == "failed"
+        or component_statuses.get("security_scan") == "failed"
     )
     global_blocked = component_statuses["native_gates"] == "blocked"
 
     reconciled: dict[str, str] = {}
-    for feat, statuses in sorted(by_feature.items()):
-        tiers = tiers_by_feature.get(feat, set())
-        only_static = tiers == {"static_discovery"}
-        if "failed" in statuses or global_failed:
+    tiers_by_feature: dict[str, list[str]] = {}
+    for feat, items in sorted(grouped.items()):
+        agg_st, tiers, _ = _aggregate_contract_entries(items)
+        tiers_by_feature[feat] = tiers
+        if agg_st == "failed" or global_failed:
             reconciled[feat] = "failed"
-        elif "blocked" in statuses or global_blocked:
+        elif agg_st == "blocked" or global_blocked:
             reconciled[feat] = "blocked"
-        elif only_static:
-            reconciled[feat] = "partially_verified"
-        elif statuses == {"verified"} and component_statuses["native_gates"] in ("passed", "verified"):
+        elif agg_st == "verified" and component_statuses["native_gates"] in ("passed", "verified"):
             reconciled[feat] = "verified"
-        elif "verified" in statuses or "partially_verified" in statuses:
+        elif agg_st in ("verified", "partially_verified"):
             reconciled[feat] = "partially_verified"
         else:
             reconciled[feat] = "unverified"
-    return reconciled, {k: sorted(v) for k, v in sorted(tiers_by_feature.items())}
+    return reconciled, tiers_by_feature
 
 
 def build_parity_report(
@@ -301,28 +338,62 @@ def build_parity_report(
     sec_scan = _load_optional(mig / "verification" / "security-scan.json")
     audit_inv = _load_optional(mig / "audit" / "inventory.json")
 
+    cat_info = (db_cmp or {}).get("catalog_inspection") or {}
+    cat_incomplete = bool(db_cmp) and cat_info.get("status") in ("partial", "fallback", "failed")
+    if cat_info.get("status") == "failed":
+        db_status = "failed"
+    elif cat_incomplete:
+        db_status = "unverified"
+    elif db_cmp and db_cmp.get("parity") is True and db_cmp.get("compatible", True):
+        db_status = "verified"
+    elif db_cmp and db_cmp.get("status") == "unverified":
+        db_status = "unverified"
+    elif db_cmp:
+        db_status = "failed"
+    else:
+        db_status = "unverified"
+
+    source_drift_status = "unverified"
+    if (mig / "source-fingerprint.json").is_file() and (state.get("source") or {}).get("path"):
+        try:
+            drift_res = check_source_drift(ws)
+            source_drift_status = "failed" if drift_res.get("has_drift") else "verified"
+        except (OSError, json.JSONDecodeError, FileNotFoundError):
+            source_drift_status = "failed"
+
     component_statuses = {
         "native_gates": (gates or {}).get("overall_status", "unverified"),
+        "security_scan": (
+            str(sec_scan.get("status") or ("verified" if sec_scan.get("passed") else "failed"))
+            if sec_scan is not None
+            else "unverified"
+        ),
         "differential_contracts": (diff or {}).get("overall_status", "unverified"),
-        "database_parity": (
-            "verified"
-            if db_cmp and db_cmp.get("parity") is True and db_cmp.get("compatible", True)
-            else ("unverified" if db_cmp and db_cmp.get("status") == "unverified" else ("failed" if db_cmp else "unverified"))
+        "database_parity": db_status,
+        "migration_history": (
+            ("verified" if mig_hist.get("compatible") else "failed")
+            if mig_hist is not None
+            else "unverified"
+        ),
+        "applied_migrations": (
+            ("verified" if applied_mig.get("compatible") else "failed")
+            if applied_mig is not None
+            else "unverified"
         ),
         "deployment_readiness": (dep or {}).get("status", "unverified"),
+        "source_drift": source_drift_status,
     }
-    cutover_checks: dict[str, Any] = {}
-    if mig_hist is not None:
-        cutover_checks["migration_history"] = "verified" if mig_hist.get("compatible") else "failed"
-    if applied_mig is not None:
-        cutover_checks["applied_migrations"] = "verified" if applied_mig.get("compatible") else "failed"
-    if sec_scan is not None:
-        cutover_checks["security_scan"] = str(sec_scan.get("status") or ("verified" if sec_scan.get("passed") else "failed"))
+    cutover_checks: dict[str, Any] = {
+        "migration_history": component_statuses["migration_history"],
+        "applied_migrations": component_statuses["applied_migrations"],
+        "security_scan": component_statuses["security_scan"],
+        "source_drift": component_statuses["source_drift"],
+    }
     if dep and isinstance(dep.get("observability"), dict):
         cutover_checks["observability"] = dep["observability"]
 
     reconciled, evidence_tiers = _reconcile_feature_statuses(diff, component_statuses)
-    if db_cmp and db_cmp.get("parity") is True:
+    if db_cmp and db_cmp.get("parity") is True and not cat_incomplete:
         evidence_tiers.setdefault("_global", []).append("database_delta")
     if diff and diff.get("mode") == "shadow_replay":
         evidence_tiers.setdefault("_global", []).append("shadow_replay")
@@ -336,14 +407,13 @@ def build_parity_report(
             )
 
     vals = set(component_statuses.values())
-    cutover_vals = {v for v in cutover_checks.values() if isinstance(v, str)}
-    if "failed" in vals or "failed" in cutover_vals:
+    if "failed" in vals:
         overall = "failed"
-    elif "blocked" in vals or "blocked" in cutover_vals:
+    elif "blocked" in vals:
         overall = "blocked"
-    elif vals == {"verified"} or vals == {"passed", "verified"}:
+    elif all(v in ("verified", "passed") for v in vals):
         overall = "verified"
-    elif "verified" in vals or "passed" in vals or "partially_verified" in vals:
+    elif any(v in ("verified", "passed", "partially_verified") for v in vals):
         overall = "partially_verified"
     else:
         overall = "unverified"

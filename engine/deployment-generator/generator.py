@@ -185,25 +185,43 @@ def _render_dockerfile(
 
 def _render_compose(app_name: str, db_driver: str) -> str:
     db_service = ""
+    depends_db = ""
     if db_driver in ("pgsql", "postgres", "postgresql"):
         db_service = (
             "  db:\n"
             "    image: postgres:16-alpine\n"
             "    environment:\n"
-            "      POSTGRES_DB: app\n"
-            "      POSTGRES_USER: app\n"
-            "      POSTGRES_PASSWORD: change_me\n"
+            "      POSTGRES_DB: ${DB_DATABASE:-app}\n"
+            "      POSTGRES_USER: ${DB_USERNAME:-app}\n"
+            "      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}\n"
+            "    healthcheck:\n"
+            '      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME:-app} -d ${DB_DATABASE:-app}"]\n'
+            "      interval: 5s\n"
+            "      timeout: 3s\n"
+            "      retries: 10\n"
+            "    volumes:\n"
+            "      - db_data:/var/lib/postgresql/data\n"
         )
+        depends_db = "      db:\n        condition: service_healthy\n"
     elif db_driver in ("mysql", "mariadb"):
         db_service = (
             "  db:\n"
             "    image: mysql:8.4\n"
             "    environment:\n"
-            "      MYSQL_DATABASE: app\n"
-            "      MYSQL_USER: app\n"
-            "      MYSQL_PASSWORD: change_me\n"
-            "      MYSQL_ROOT_PASSWORD: change_me_root\n"
+            "      MYSQL_DATABASE: ${DB_DATABASE:-app}\n"
+            "      MYSQL_USER: ${DB_USERNAME:-app}\n"
+            "      MYSQL_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}\n"
+            "      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?set DB_ROOT_PASSWORD in .env}\n"
+            "    healthcheck:\n"
+            '      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]\n'
+            "      interval: 5s\n"
+            "      timeout: 3s\n"
+            "      retries: 10\n"
+            "    volumes:\n"
+            "      - db_data:/var/lib/mysql\n"
         )
+        depends_db = "      db:\n        condition: service_healthy\n"
+    volumes_block = "volumes:\n  db_data:\n" if db_service else ""
     return (
         "# Copy deployment/production.env.example to .env and populate real secrets before starting.\n"
         "services:\n"
@@ -213,7 +231,10 @@ def _render_compose(app_name: str, db_driver: str) -> str:
         "      dockerfile: deployment/Dockerfile\n"
         "    env_file:\n"
         "      - .env\n"
-        "    ports:\n"
+        "    depends_on:\n"
+        "      redis:\n        condition: service_healthy\n"
+        + depends_db
+        + "    ports:\n"
         '      - "8080:8080"\n'
         "    stop_grace_period: 30s\n"
         "  worker:\n"
@@ -222,11 +243,20 @@ def _render_compose(app_name: str, db_driver: str) -> str:
         "      dockerfile: deployment/Dockerfile\n"
         "    env_file:\n"
         "      - .env\n"
-        '    command: ["queue:work"]\n'
+        "    depends_on:\n"
+        "      redis:\n        condition: service_healthy\n"
+        + depends_db
+        + '    command: ["queue:work"]\n'
         "    stop_grace_period: 60s\n"
         "  redis:\n"
         "    image: redis:7-alpine\n"
+        "    healthcheck:\n"
+        '      test: ["CMD", "redis-cli", "ping"]\n'
+        "      interval: 5s\n"
+        "      timeout: 3s\n"
+        "      retries: 10\n"
         + db_service
+        + volumes_block
     )
 
 
@@ -237,7 +267,20 @@ def _render_env_example(
     has_broadcast: bool = False,
     has_webhooks: bool = False,
 ) -> str:
-    extra_keys: set[str] = {"APP_ENV", "APP_KEY", "APP_PORT", "DB_CONNECTION", "LOG_CHANNEL", "LOG_LEVEL", "REDIS_URL"}
+    extra_keys: set[str] = {
+        "APP_ENV",
+        "APP_KEY",
+        "APP_PORT",
+        "DB_CONNECTION",
+        "DB_HOST",
+        "DB_PORT",
+        "DB_DATABASE",
+        "DB_USERNAME",
+        "DB_PASSWORD",
+        "LOG_CHANNEL",
+        "LOG_LEVEL",
+        "REDIS_URL",
+    }
     if storage_disks and any(d != "local" for d in storage_disks):
         extra_keys.update({"FILESYSTEM_DISK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_DEFAULT_REGION", "AWS_BUCKET"})
     if has_broadcast:
@@ -246,6 +289,7 @@ def _render_env_example(
         extra_keys.add("WEBHOOK_SIGNING_SECRET")
     keys = sorted(set(env_keys) | extra_keys)
     lines: list[str] = ["# Production environment contract (populate via secret manager; never commit real secrets)"]
+    default_db_port = "3306" if db_driver in ("mysql", "mariadb") else ("5432" if db_driver in ("pgsql", "postgres", "postgresql") else "")
     for k in keys:
         if k == "APP_ENV":
             lines.append("APP_ENV=production")
@@ -253,6 +297,14 @@ def _render_env_example(
             lines.append("APP_PORT=8080")
         elif k == "DB_CONNECTION":
             lines.append(f"DB_CONNECTION={db_driver}")
+        elif k == "DB_HOST":
+            lines.append("DB_HOST=db" if db_driver != "sqlite" else "DB_HOST=")
+        elif k == "DB_PORT":
+            lines.append(f"DB_PORT={default_db_port}")
+        elif k == "DB_DATABASE":
+            lines.append("DB_DATABASE=app")
+        elif k == "DB_USERNAME":
+            lines.append("DB_USERNAME=app")
         elif k == "LOG_CHANNEL":
             lines.append("LOG_CHANNEL=json")
         elif k == "LOG_LEVEL":
@@ -280,7 +332,7 @@ def _render_ci_workflow(
             install_step = "      - run: corepack enable && yarn install --frozen-lockfile\n      - run: yarn build\n"
         elif pm == "bun":
             install_step = "      - uses: oven-sh/setup-bun@v2\n      - run: bun install --frozen-lockfile\n      - run: bun run build\n"
-        elif Path("package-lock.json").is_file() or "npm ci" in tc.get("pkg_install", ""):
+        elif "npm ci" in tc.get("pkg_install", ""):
             install_step = "      - run: npm ci\n      - run: npm run build\n"
         else:
             install_step = "      - run: npm install\n      - run: npm run build\n"
@@ -605,6 +657,17 @@ def verify_deployment(
     )
     return {
         "ready": ready,
+        "static_ready": ready,
+        "runtime_verified": False,
+        "verification_scope": "static_only",
+        "runtime_checks": {
+            "image_build_verified": False,
+            "container_start_verified": False,
+            "health_verified": False,
+            "database_connectivity_verified": False,
+            "worker_verified": False,
+            "scheduler_verified": False,
+        },
         "status": "verified" if ready else "failed",
         "missing_artifacts": missing,
         "php_runtime_independent": php_check["independent"],

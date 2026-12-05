@@ -526,3 +526,75 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Separate minimal PHP/Go/Rust protocol harness tests from real scaffolded `laravel new --go` and `laravel new --rust` integration tests (running whenever `laravel`, `go`, `cargo`, `php` exist on PATH, cleanly skipped with reason otherwise) verifying real `AGENTS.md`/`.agents/skills/` discovery, native compilation (`go build`/`cargo check`), native tests, HTTP replay, SQLite parity, and Compatibility Ledger output.
 - **Acceptance Criteria**:
   - Real `laravel new --go` / `--rust` integration tests pass end-to-end locally with installed toolchains and skip transparently on minimal CI runners.
+
+---
+
+## Phase 7 — Verification Truthfulness, Comparator Completeness & Real Migration Proof (M18–M23)
+
+> **Core Invariant**: If the toolkit cannot prove that a behaviour, schema property, or operational requirement is preserved, it must report that uncertainty explicitly (`unverified` / `partially_verified` / `blocked`) and never convert missing or partial evidence into `verified`.
+
+### 36. M18 — P0: Verification Truthfulness (`parity_report.py`, `generator.py`)
+- **Status**: `[x]` Completed — required all required route/feature contracts with concrete non-empty `evidence_tier` to pass before `verified`, enforced all 8 mandatory gates (`native_gates`, `security_scan`, `differential_contracts`, `database_parity`, `migration_history`, `applied_migrations`, `deployment_readiness`, `source_drift`), separated `static_ready` from `runtime_verified`, aligned Compose DB credentials & healthchecks with `production.env.example`, and removed CI CWD path check.
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/reporting/parity_report.py`
+  - `engine/deployment-generator/generator.py`
+  - `tests/test_m4_m6_planner_adapters_and_deployment.py`
+- **Scope**:
+  - Require ALL matched contracts for a route and feature to be `"verified"` (`statuses == {"verified"}`) with non-empty explicit `evidence_tier != "static_discovery"` (missing `evidence_tier` defaults to `"unverified"`, never `"target_replay"`). Track `required` vs `optional` contracts and surface `source_live_capture` alongside `target_replay`.
+  - Include all mandatory gates (`native_gates`, `security_scan`, `differential_contracts`, `database_parity`, `migration_history`, `applied_migrations`, `deployment_readiness`, `source_drift`) in `parity_report.py`'s `overall_status` decision so any missing/unverified mandatory gate prevents `overall_status = "verified"`.
+  - Expose `static_ready` explicitly in `generator.py` (`verify_deployment()` keeping `ready` cleanly scoped or separate runtime flags `runtime_verified`), fix the `Path("package-lock.json")` CWD bug in `_render_ci_workflow()`, and sync Compose DB credentials + host/port/healthchecks/volumes with `production.env.example`.
+- **Acceptance Criteria**:
+  - Partial/mixed route contracts stay `partially_verified`, missing evidence stays `unverified`, missing security/migration/drift gates block `overall_status = "verified"`, and CI workflow rendering uses target lockfile metadata.
+
+### 37. M19 — P0: Database Comparator Completeness (`compare_database.py`)
+- **Status**: `[x]` Completed — added explicit `catalog_inspection` degradation tracking (`status`, `method`, `schemas_inspected`, `inspection_errors`), grouped composite FKs & indexes, parsed partial `WHERE` & expression indexes, expanded SQLite/Postgres/MySQL catalog introspection & sequences, added binary-safe BLOB encoding, and switched PK-less row deltas to multiset comparison.
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/database-comparator/compare_database.py`
+  - `tests/test_m3_contracts_db_and_replay.py`
+- **Scope**:
+  - Record explicit `catalog_inspection` metadata (`status`, `method`, `schemas_inspected`, `inspection_errors`, `unsupported_objects`) across SQLite, PostgreSQL, and MySQL snapshots; never silently convert failed/fallback catalog queries into `"verified"`.
+  - Group composite multi-column FKs (with constraint name, ordered columns, referenced schema/table/columns, `on_update`, `on_delete`), group composite indexes cleanly, preserve partial-index `WHERE` predicates and expression index definitions cleanly, and mark unsupported index/constraint features `unverified`.
+  - Complete live MySQL `information_schema` catalog inspection (`COLUMNS`, `REFERENTIAL_CONSTRAINTS` + `KEY_COLUMN_USAGE`, `STATISTICS`, `TABLE_CONSTRAINTS`/`CHECK_CONSTRAINTS`, `VIEWS`, `TRIGGERS`, `ROUTINES`) and multi-schema PostgreSQL discovery (plus sequence values / SQLite `sqlite_sequence`).
+  - Wrap SQLite snapshots inside an explicit read transaction, encode BLOBs safely (`__blob_base64__` / `__blob_sha256__`), and compare PK-less table deltas via multiset canonical row counts rather than positional `__row_{idx}` keys.
+- **Acceptance Criteria**:
+  - Composite FK differences, partial index predicate diffs, expression index diffs, sequence drift, SQLite BLOBs, PK-less multiset row diffs, malformed MySQL JSON, and Postgres catalog access failures are all caught accurately in unit tests.
+
+### 38. M20 — P0: Real PHP-to-`laravel new --go` & `--rust` Migration E2E (`test_e2e_real_laravel_migration.py`)
+- **Status**: `[x]` Completed — added `TestRealFrameworkMigrationE2E` migrating an actual Laravel PHP app (`routes/api.php`, SQLite schema/migrations) into a genuine `laravel new --go` scaffold with zero waived test failures, native `go test` + `go build`, live differential replay, isolated SQLite parity, and verified Compatibility Ledger.
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `tests/test_e2e_real_laravel_migration.py`
+- **Scope**:
+  - Keep scaffold validation cleanly named (`TestScaffoldedLaravelFrameworkE2E`) while adding **real migration E2E proof** (`TestRealFrameworkMigrationE2E`): create an actual Laravel PHP source fixture (routes, SQLite schema + migrations, transactional write, JSON endpoint), migrate its handlers/SQLite schema cleanly inside genuine `laravel new --go` and `laravel new --rust` scaffolds, run real `go test` / `cargo test` without waiving Postgres failures, execute differential HTTP capture + replay + schema/delta/applied-migration verification + security scan + deployment + Compatibility Ledger, and assert honest `verified` parity end-to-end.
+- **Acceptance Criteria**:
+  - Genuine `laravel new --go` / `--rust` migration E2E executes full PHP -> target HTTP + SQLite DB parity when `php`, `laravel`, `go`, `cargo` are available.
+
+### 39. M21 — P1: Runtime Deployment & Container Execution Verification
+- **Status**: `[ ]` Pending
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `engine/deployment-generator/generator.py`
+  - `tests/test_m4_m6_planner_adapters_and_deployment.py`
+- **Scope**:
+  - Separate `static_ready`, `image_build_verified`, `container_start_verified`, `health_verified`, `database_connectivity_verified`, `worker_verified`, and `scheduler_verified` checks so `docker build` + live container startup/health/worker/scheduler runs upgrade runtime readiness honestly when Docker is exercised.
+
+### 40. M22 — P1: Live Runtime Laravel Discovery & Source Reconciliation
+- **Status**: `[ ]` Pending
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+  - `tests/test_discovery_and_audit.py`
+- **Scope**:
+  - Expand optional read-only `--run-artisan` discovery to capture `php artisan about --json`, `php artisan schedule:list --json`, `php artisan event:list --json`, and `composer show --locked --format=json`, tagging items as `discovered_from_source`, `registered_at_runtime`, `observed_in_execution`, or `not_resolved`.
+
+### 41. M23 — P1: Production Data-At-Rest, Session/Queue Continuity & Integration Sandboxing
+- **Status**: `[ ]` Pending
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+  - `engine/migration-planner/planner.py`
+  - `engine/differential-runner/runner.py`
+- **Scope**:
+  - Add cross-runtime interoperability probes (Laravel `Crypt` payload format, `$2y$`/`$argon2id$` & Sanctum SHA-256 token verification, PHP `serialize()` job/session drain checks, external payment/webhook/email/SMS sandbox inventory, and worker idempotency/shutdown checks).

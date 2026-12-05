@@ -1181,6 +1181,153 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
         self.assertIn("middleware order mismatch", joined_sem)
         self.assertIn("sort order mismatch", joined_sem)
 
+    def test_m19_composite_fk_partial_expr_index_blob_sequences_multiset_and_catalog_fallback(self) -> None:
+        from unittest.mock import patch
+
+        # 1. Composite FK grouping mismatch
+        pg_src = db_mod.parse_postgres_catalog(
+            {
+                "tables": {
+                    "items": {
+                        "columns": {
+                            "tenant_id": {"type": "bigint", "notnull": True, "pk": 1},
+                            "order_id": {"type": "bigint", "notnull": True, "pk": 2},
+                        },
+                        "foreign_keys": [
+                            {
+                                "constraint": "fk_items_order",
+                                "columns": ["tenant_id", "order_id"],
+                                "table": "orders",
+                                "referenced_columns": ["tenant_id", "id"],
+                                "on_update": "NO ACTION",
+                                "on_delete": "CASCADE",
+                            }
+                        ],
+                    }
+                },
+                "sequences": {"items_id_seq": 10},
+            }
+        )
+        pg_split_fk = db_mod.parse_postgres_catalog(
+            {
+                "tables": {
+                    "items": {
+                        "columns": {
+                            "tenant_id": {"type": "bigint", "notnull": True, "pk": 1},
+                            "order_id": {"type": "bigint", "notnull": True, "pk": 2},
+                        },
+                        "foreign_keys": [
+                            {"from": "tenant_id", "table": "orders", "to": "tenant_id", "on_delete": "CASCADE"},
+                            {"from": "order_id", "table": "orders", "to": "id", "on_delete": "CASCADE"},
+                        ],
+                    }
+                },
+                "sequences": {"items_id_seq": 10},
+            }
+        )
+        cmp_fk = db_mod.compare_schemas(pg_src, pg_split_fk)
+        self.assertFalse(cmp_fk["compatible"])
+        self.assertTrue(cmp_fk["table_diffs"]["items"]["foreign_key_mismatch"])
+
+        # Sequence drift detection
+        pg_seq_drift = json.loads(json.dumps(pg_src))
+        pg_seq_drift["__sequences__"]["items_id_seq"] = 42
+        cmp_seq = db_mod.compare_schemas(pg_src, pg_seq_drift)
+        self.assertFalse(cmp_seq["compatible"])
+        self.assertIn("items_id_seq", cmp_seq["sequence_diffs"])
+
+        # 2. SQLite partial index WHERE, expression index, sqlite_sequence, BLOB & PK-less multiset
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            db1 = t / "s1.sqlite"
+            db2 = t / "s2.sqlite"
+            for idx_db, partial in ((db1, ""), (db2, " WHERE deleted_at IS NULL")):
+                c = sqlite3.connect(idx_db)
+                c.execute("CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT, deleted_at TEXT, payload BLOB)")
+                c.execute(f"CREATE UNIQUE INDEX idx_email ON users(email){partial}")
+                c.execute("CREATE INDEX idx_lower_email ON users(LOWER(email))")
+                c.execute("CREATE TABLE audit_logs (msg TEXT)")
+                c.execute("INSERT INTO users (email, deleted_at, payload) VALUES ('A@example.com', NULL, X'deadbeef')")
+                c.execute("INSERT INTO audit_logs (msg) VALUES ('boot'), ('login')")
+                c.commit()
+                c.close()
+
+            snap1_before = db_mod.snapshot_sqlite(db1)
+            snap2_before = db_mod.snapshot_sqlite(db2)
+            # JSON round-trip succeeds even with BLOB column
+            json.dumps(snap1_before)
+            self.assertEqual(snap1_before["schema"]["__sequences__"]["users"], 1)
+            cmp_partial = db_mod.compare_schemas(snap1_before["schema"], snap2_before["schema"])
+            self.assertFalse(cmp_partial["compatible"])
+            self.assertTrue(cmp_partial["table_diffs"]["users"]["index_mismatch"])
+
+            # Verify expression index mismatch when dropped
+            c2 = sqlite3.connect(db2)
+            c2.execute("DROP INDEX idx_lower_email")
+            c2.execute("DROP INDEX idx_email")
+            c2.execute("CREATE UNIQUE INDEX idx_email ON users(email)")
+            c2.commit()
+            c2.close()
+            snap2_no_expr = db_mod.snapshot_sqlite(db2)
+            self.assertFalse(db_mod.compare_schemas(snap1_before["schema"], snap2_no_expr["schema"])["compatible"])
+
+            # Verify PK-less multiset row diff ignores row order and catches duplicate insert/delete cleanly
+            c1 = sqlite3.connect(db1)
+            c1.execute("INSERT INTO audit_logs (msg) VALUES ('login')")
+            c1.commit()
+            c1.close()
+            snap1_after = db_mod.snapshot_sqlite(db1)
+            delta_logs = db_mod.compute_delta(snap1_before, snap1_after)
+            self.assertEqual(delta_logs["audit_logs"]["inserted"], [{"msg": "login"}])
+            self.assertEqual(delta_logs["audit_logs"]["deleted"], [])
+
+            # Reordered identical rows on PK-less table -> zero delta
+            swapped = {
+                **snap1_before,
+                "data": {**snap1_before["data"], "audit_logs": [{"msg": "login"}, {"msg": "boot"}]},
+            }
+            self.assertEqual(db_mod.compute_delta(snap1_before, swapped), {})
+
+        # 3. Simulated Postgres catalog failure & MySQL malformed JSON fallback must prevent verified
+        fake_ddl = "CREATE TABLE users (id INTEGER PRIMARY KEY);"
+        with patch("shutil.which", return_value="/usr/bin/mock"):
+            def fake_pg(cmd, **_kw):
+                class R:
+                    def __init__(self, rc, out, err=""):
+                        self.returncode, self.stdout, self.stderr = rc, out, err
+                if "pg_catalog" in " ".join(cmd) or "information_schema" in " ".join(cmd):
+                    return R(1, "", "permission denied for schema custom")
+                if cmd[0] == "pg_dump":
+                    return R(0, fake_ddl)
+                return R(0, "__LARAVEL_MIGRATE_TBL__:users\n{\"id\":1}\n")
+
+            with patch("subprocess.run", side_effect=fake_pg):
+                pg_fb = db_mod.snapshot_postgres("postgres://mock/db")
+            self.assertEqual(pg_fb["catalog_inspection"]["status"], "fallback")
+            cmp_pg_fb = db_mod.compare_schemas(
+                pg_fb["schema"],
+                pg_fb["schema"],
+                source_catalog_inspection=pg_fb["catalog_inspection"],
+                target_catalog_inspection={"status": "complete"},
+            )
+            self.assertFalse(cmp_pg_fb["compatible"])
+            self.assertEqual(cmp_pg_fb["status"], "unverified")
+
+            def fake_my(cmd, **_kw):
+                class R:
+                    def __init__(self, rc, out, err=""):
+                        self.returncode, self.stdout, self.stderr = rc, out, err
+                if "JSON_OBJECT" in " ".join(cmd) and "information_schema" in " ".join(cmd):
+                    return R(0, "{malformed-json")
+                if cmd[0] == "mysqldump":
+                    return R(0, fake_ddl)
+                return R(0, "__LARAVEL_MIGRATE_TBL__:users\n{\"id\":1}\n")
+
+            with patch("subprocess.run", side_effect=fake_my):
+                my_fb = db_mod.snapshot_mysql("mock_db")
+            self.assertEqual(my_fb["catalog_inspection"]["status"], "fallback")
+            self.assertTrue(my_fb["catalog_inspection"]["inspection_errors"])
+
 
 if __name__ == "__main__":
     unittest.main()

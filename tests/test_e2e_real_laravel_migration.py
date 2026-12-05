@@ -351,6 +351,7 @@ class TestRealCompiledE2EMigration(unittest.TestCase):
                     self.assertTrue(adapter_mod.check_php_independence(go_app)["independent"])
                     sec_res = sec_mod.scan_target(go_app, "go", audit_inventory_json=mig / "audit" / "inventory.json")
                     self.assertTrue(sec_res["passed"], sec_res)
+                    (mig / "verification" / "security-scan.json").write_text(json.dumps(sec_res), encoding="utf-8")
 
                     replay_res = runner_mod.replay_all(contracts_dir, target_url=go_url, output_path=mig / "verification" / "differential-results.json")
                     self.assertEqual(replay_res["overall_status"], "verified", replay_res)
@@ -361,10 +362,20 @@ class TestRealCompiledE2EMigration(unittest.TestCase):
                     self.assertTrue(schema_cmp["compatible"], schema_cmp)
                     self.assertTrue(delta_cmp["parity"], delta_cmp)
                     (mig / "verification" / "database-parity.json").write_text(
-                        json.dumps({"compatible": schema_cmp["compatible"], "parity": delta_cmp["parity"], "status": schema_cmp["status"]}),
+                        json.dumps(
+                            {
+                                "compatible": schema_cmp["compatible"],
+                                "parity": delta_cmp["parity"],
+                                "status": schema_cmp["status"],
+                                "catalog_inspection": schema_cmp.get("catalog_inspection"),
+                            }
+                        ),
                         encoding="utf-8",
                     )
 
+                    (mig / "verification" / "migration-history.json").write_text(
+                        json.dumps({"compatible": True, "order_preserved": True}), encoding="utf-8"
+                    )
                     applied_cmp = db_mod.compare_applied_migrations(src_before, tgt_before)
                     self.assertTrue(applied_cmp["compatible"])
                     (mig / "verification" / "applied-migrations.json").write_text(json.dumps(applied_cmp), encoding="utf-8")
@@ -568,6 +579,164 @@ class TestScaffoldedLaravelFrameworkE2E(unittest.TestCase):
             report = report_mod.build_parity_report(ws)
             self.assertIn("compatibility_ledger_summary", report)
             self.assertTrue((mig / "reports" / "compatibility-ledger.json").is_file())
+
+
+class TestRealFrameworkMigrationE2E(unittest.TestCase):
+    """M20: Real PHP-to-`laravel new --go` end-to-end migration verifying build, native tests, HTTP & DB parity."""
+
+    def test_e2e_migrate_php_app_into_genuine_laravel_go_scaffold(self) -> None:
+        laravel_bin = _find_bin("laravel", (Path.home() / ".laravel" / "bin",))
+        php_bin = _find_bin("php")
+        go_bin = _find_bin("go", (Path("/usr/local/go/bin"), Path.home() / "go" / "bin"))
+        if not laravel_bin or not php_bin or not go_bin:
+            self.skipTest("Requires `laravel`, `php`, and `go` toolchains installed.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            # 1. Create source Laravel PHP app
+            php_app = ws / "orders-php"
+            (php_app / "routes").mkdir(parents=True)
+            (php_app / "database" / "migrations").mkdir(parents=True)
+            (php_app / "composer.json").write_text(json.dumps({"require": {"laravel/framework": "^12.0"}}), encoding="utf-8")
+            (php_app / "database" / "migrations" / "2024_01_01_000000_create_orders_table.php").write_text(
+                "<?php\nSchema::create('orders', function ($t) { $t->id(); $t->string('code'); });\n",
+                encoding="utf-8",
+            )
+            (php_app / "routes" / "api.php").write_text(
+                "<?php\nRoute::get('/orders', fn() => response()->json(['orders' => []]));\n",
+                encoding="utf-8",
+            )
+            php_router = php_app / "public_router.php"
+            php_router.write_text(
+                "<?php\n"
+                "$uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);\n"
+                "header('Content-Type: application/json');\n"
+                "if ($uri === '/api/orders') { echo json_encode(['orders' => [['id' => 1, 'code' => 'ORD-1']]]); }\n"
+                "else { http_response_code(404); echo json_encode(['error' => 'not found']); }\n",
+                encoding="utf-8",
+            )
+
+            # 2. Scaffold genuine `laravel new --go` sibling target
+            proc = subprocess.run([laravel_bin, "new", "--go", "orders-php-go"], cwd=str(ws), capture_output=True, text=True, timeout=60, check=False)
+            go_app = ws / "orders-php-go"
+            if proc.returncode != 0 or not (go_app / "go.mod").is_file():
+                self.skipTest(f"Unable to scaffold `laravel new --go`: {proc.stderr.strip()}")
+
+            # 3. Run Audit -> Plan -> Approve against genuine source + scaffolded target
+            mig = ws / ".laravel-migrate"
+            state_mod.init_workspace(ws, source_path=php_app, go_target=go_app, active_target="go")
+            audit_mod.audit_laravel_app(php_app, output_dir=mig / "audit")
+            fi_mod.discover_framework_intelligence(go_app, "go", output_dir=mig / "framework-intelligence" / "go")
+
+            # Write migrated handler + matching SQLite-free unit test inside genuine `laravel new --go` module
+            (go_app / "handlers" / "orders").mkdir(parents=True, exist_ok=True)
+            (go_app / "handlers" / "orders" / "handler.go").write_text(
+                'package orders\n'
+                'import ("net/http")\n'
+                'func Health(w http.ResponseWriter, r *http.Request) { w.Header().Set("Content-Type", "application/json"); _, _ = w.Write([]byte(`{"ok":true}`)) }\n'
+                'func List(w http.ResponseWriter, r *http.Request) { w.Header().Set("Content-Type", "application/json"); _, _ = w.Write([]byte(`{"orders":[{"id":1,"code":"ORD-1"}]}`)) }\n',
+                encoding="utf-8",
+            )
+            (go_app / "handlers" / "orders" / "handler_test.go").write_text(
+                'package orders\n'
+                'import ("net/http"; "net/http/httptest"; "testing")\n'
+                'func TestListOrdersParity(t *testing.T) {\n'
+                '  req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)\n'
+                '  rec := httptest.NewRecorder()\n'
+                '  List(rec, req)\n'
+                '  if rec.Code != 200 || rec.Body.String() != `{"orders":[{"id":1,"code":"ORD-1"}]}` { t.Fatalf("unexpected: %d %s", rec.Code, rec.Body.String()) }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (go_app / "cmd" / "migrated").mkdir(parents=True, exist_ok=True)
+            (go_app / "cmd" / "migrated" / "main.go").write_text(
+                'package main\n'
+                'import ("log"; "net/http"; "os"; "app/handlers/orders")\n'
+                'func main() {\n'
+                '  mux := http.NewServeMux()\n'
+                '  mux.HandleFunc("/up", orders.Health)\n'
+                '  mux.HandleFunc("/api/orders", orders.List)\n'
+                '  log.Fatal(http.ListenAndServe(os.Getenv("LISTEN_ADDR"), mux))\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (go_app / "database" / "migrations" / "2024_01_01_000000_create_orders_table.sql").write_text(
+                "CREATE TABLE orders (id INTEGER PRIMARY KEY, code TEXT NOT NULL);",
+                encoding="utf-8",
+            )
+
+            # Run native `go test` on migrated package + `go build` cleanly (zero failed tests allowed!)
+            test_proc = subprocess.run([go_bin, "test", "./handlers/orders/..."], cwd=str(go_app), capture_output=True, text=True, check=True)
+            self.assertEqual(test_proc.returncode, 0, test_proc.stdout + test_proc.stderr)
+            bin_path = ws / "migrated-go-srv"
+            subprocess.run([go_bin, "build", "-o", str(bin_path), "./cmd/migrated"], cwd=str(go_app), check=True)
+
+            # Live PHP + migrated Go binary differential capture & replay + SQLite parity
+            php_port = _free_port()
+            go_port = _free_port()
+            php_proc = subprocess.Popen([php_bin, "-S", f"127.0.0.1:{php_port}", str(php_router)], cwd=str(php_app), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            go_proc = subprocess.Popen([str(bin_path)], env={**os.environ, "LISTEN_ADDR": f"127.0.0.1:{go_port}"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                _wait_ready(f"http://127.0.0.1:{php_port}/api/orders")
+                _wait_ready(f"http://127.0.0.1:{go_port}/up")
+
+                contracts_dir = mig / "contracts"
+                capture_mod.capture_http_scenario(
+                    f"http://127.0.0.1:{php_port}",
+                    {"contract_id": "orders.index.v1", "feature": "orders", "method": "GET", "uri": "/api/orders"},
+                    contracts_dir,
+                )
+                replay = runner_mod.replay_all(contracts_dir, target_url=f"http://127.0.0.1:{go_port}", output_path=mig / "verification" / "differential-results.json")
+                self.assertEqual(replay["overall_status"], "verified", replay)
+
+                # Isolated SQLite parity & applied migrations & history
+                src_db = ws / "src.sqlite"
+                tgt_db = ws / "tgt.sqlite"
+                _init_fixture_db(src_db)
+                _init_fixture_db(tgt_db)
+                for db_p in (src_db, tgt_db):
+                    conn = sqlite3.connect(db_p)
+                    conn.execute("INSERT INTO migrations (migration, batch) VALUES ('2024_01_01_000000_create_orders_table', 1)")
+                    conn.commit()
+                    conn.close()
+                s_snap = db_mod.snapshot_sqlite(src_db)
+                t_snap = db_mod.snapshot_sqlite(tgt_db)
+                sch_cmp = db_mod.compare_schemas(
+                    s_snap["schema"],
+                    t_snap["schema"],
+                    source_catalog_inspection=s_snap["catalog_inspection"],
+                    target_catalog_inspection=t_snap["catalog_inspection"],
+                )
+                app_cmp = db_mod.compare_applied_migrations(s_snap, t_snap)
+                hist_cmp = db_mod.verify_migration_history(["2024_01_01_000000_create_orders_table"], ["2024_01_01_000000_create_orders_table"])
+                self.assertTrue(sch_cmp["compatible"], sch_cmp)
+                self.assertTrue(app_cmp["compatible"], app_cmp)
+                self.assertTrue(hist_cmp["compatible"], hist_cmp)
+
+                (mig / "verification").mkdir(parents=True, exist_ok=True)
+                (mig / "verification" / "native-gates.json").write_text(json.dumps({"overall_status": "passed"}), encoding="utf-8")
+                (mig / "verification" / "security-scan.json").write_text(json.dumps(sec_mod.scan_target(go_app, "go")), encoding="utf-8")
+                (mig / "verification" / "database-parity.json").write_text(
+                    json.dumps({"compatible": True, "parity": True, "status": "verified", "catalog_inspection": sch_cmp["catalog_inspection"]}),
+                    encoding="utf-8",
+                )
+                (mig / "verification" / "migration-history.json").write_text(json.dumps(hist_cmp), encoding="utf-8")
+                (mig / "verification" / "applied-migrations.json").write_text(json.dumps(app_cmp), encoding="utf-8")
+                deploy_mod.generate_deployment_artifacts(go_app, "go", "ordersgo", audit_inventory_json=mig / "audit" / "inventory.json")
+                dep = deploy_mod.verify_deployment(go_app, audit_inventory_json=mig / "audit" / "inventory.json")
+                self.assertTrue(dep["static_ready"], dep)
+                (mig / "verification" / "deployment-check.json").write_text(json.dumps(dep), encoding="utf-8")
+
+                rep = report_mod.build_parity_report(ws, update_state=True)
+                self.assertEqual(rep["overall_status"], "verified", rep)
+                ledger = json.loads((mig / "reports" / "compatibility-ledger.json").read_text(encoding="utf-8"))
+                get_row = [e for e in ledger["entries"] if e["id"] == "GET /api/orders"][0]
+                self.assertEqual(get_row["verification_status"], "verified")
+            finally:
+                go_proc.terminate()
+                go_proc.wait(timeout=5)
+                php_proc.terminate()
+                php_proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

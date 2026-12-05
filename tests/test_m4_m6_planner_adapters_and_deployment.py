@@ -148,7 +148,7 @@ class TestM4ToM6Pipeline(unittest.TestCase):
                     {
                         "overall_status": "verified",
                         "results": [
-                            {"contract_id": "auth.1", "feature": "auth", "status": "verified"},
+                            {"contract_id": "auth.1", "feature": "auth", "status": "verified", "evidence_tier": "target_replay"},
                             {"contract_id": "orders.1", "feature": "orders", "status": "failed"},
                         ],
                     }
@@ -471,6 +471,120 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertEqual(kinds["schedule"]["verification_status"], "partially_verified")
             self.assertIn("Compatibility Ledger", (mig / "reports" / "parity-report.md").read_text(encoding="utf-8"))
             self.assertEqual(rep["compatibility_ledger_summary"]["total_entries"], 5)
+
+    def test_m18_ledger_and_parity_report_truthfulness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_src = ws / "app-php"
+            (php_src / "routes").mkdir(parents=True)
+            (php_src / "routes" / "api.php").write_text("<?php\n", encoding="utf-8")
+            go_app = ws / "app-go"
+            go_app.mkdir()
+            (go_app / "go.mod").write_text("module appgo\n\ngo 1.25\n", encoding="utf-8")
+
+            mig = ws / ".laravel-migrate"
+            (mig / "audit").mkdir(parents=True)
+            (mig / "plans" / "go").mkdir(parents=True)
+            (mig / "verification").mkdir(parents=True)
+            state_mod.init_workspace(ws, source_path=php_src, go_target=go_app, active_target="go")
+
+            (mig / "audit" / "inventory.json").write_text(
+                json.dumps(
+                    {
+                        "routes": [
+                            {"file": "routes/api.php", "method": "get", "uri": "/api/orders"},
+                            {"file": "routes/api.php", "method": "post", "uri": "/api/orders"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (mig / "plans" / "go" / "plan.json").write_text(
+                json.dumps({"features": [{"feature": "orders", "target_artifacts": []}]}),
+                encoding="utf-8",
+            )
+            # Route GET has ONE verified contract + ONE unverified contract -> must NOT become verified!
+            # Route POST has verified status WITHOUT evidence_tier -> must NOT be promoted to target_replay!
+            (mig / "verification" / "differential-results.json").write_text(
+                json.dumps(
+                    {
+                        "overall_status": "verified",
+                        "results": [
+                            {
+                                "contract_id": "orders.get.happy",
+                                "feature": "orders",
+                                "method": "GET",
+                                "uri": "/api/orders",
+                                "status": "verified",
+                                "evidence_tier": "target_replay",
+                                "source_evidence_tier": "source_live_capture",
+                            },
+                            {
+                                "contract_id": "orders.get.auth",
+                                "feature": "orders",
+                                "method": "GET",
+                                "uri": "/api/orders",
+                                "status": "unverified",
+                                "evidence_tier": "unverified",
+                            },
+                            {
+                                "contract_id": "orders.post.create",
+                                "feature": "billing",
+                                "method": "POST",
+                                "uri": "/api/orders",
+                                "status": "verified",
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (mig / "verification" / "native-gates.json").write_text(json.dumps({"overall_status": "passed"}), encoding="utf-8")
+            (mig / "verification" / "database-parity.json").write_text(json.dumps({"compatible": True, "parity": True}), encoding="utf-8")
+            (mig / "verification" / "deployment-check.json").write_text(json.dumps({"status": "verified", "ready": True, "static_ready": True}), encoding="utf-8")
+
+            # Missing security-scan, migration-history, applied-migrations MUST prevent overall verified
+            rep_incomplete = report_mod.build_parity_report(ws)
+            self.assertEqual(rep_incomplete["gates"]["security_scan"], "unverified")
+            self.assertEqual(rep_incomplete["gates"]["migration_history"], "unverified")
+            self.assertEqual(rep_incomplete["gates"]["applied_migrations"], "unverified")
+            self.assertNotEqual(rep_incomplete["overall_status"], "verified")
+
+            ledger = json.loads((mig / "reports" / "compatibility-ledger.json").read_text(encoding="utf-8"))
+            by_id = {e["id"]: e for e in ledger["entries"]}
+            self.assertEqual(by_id["GET /api/orders"]["verification_status"], "partially_verified")
+            self.assertEqual(by_id["POST /api/orders"]["verification_status"], "unverified")
+            self.assertEqual(by_id["orders"]["verification_status"], "partially_verified")
+
+            # Fallback catalog inspection in database-parity.json must keep database_parity unverified
+            (mig / "verification" / "security-scan.json").write_text(json.dumps({"status": "verified", "passed": True}), encoding="utf-8")
+            (mig / "verification" / "migration-history.json").write_text(json.dumps({"compatible": True}), encoding="utf-8")
+            (mig / "verification" / "applied-migrations.json").write_text(json.dumps({"compatible": True}), encoding="utf-8")
+            (mig / "verification" / "database-parity.json").write_text(
+                json.dumps({"compatible": True, "parity": True, "catalog_inspection": {"status": "fallback", "method": "ddl_fallback"}}),
+                encoding="utf-8",
+            )
+            rep_fallback = report_mod.build_parity_report(ws)
+            self.assertEqual(rep_fallback["gates"]["database_parity"], "unverified")
+            self.assertNotEqual(rep_fallback["overall_status"], "verified")
+
+            # Now satisfy all 8 gates cleanly
+            (mig / "verification" / "database-parity.json").write_text(
+                json.dumps({"compatible": True, "parity": True, "catalog_inspection": {"status": "complete"}}),
+                encoding="utf-8",
+            )
+            rep_full = report_mod.build_parity_report(ws)
+            self.assertEqual(rep_full["overall_status"], "verified")
+
+            # Verify generator Compose DB env & static_ready flag
+            deploy_mod.generate_deployment_artifacts(go_app, "go", "appgo")
+            compose_txt = (go_app / "deployment" / "docker-compose.yml").read_text(encoding="utf-8")
+            env_txt = (go_app / "deployment" / "production.env.example").read_text(encoding="utf-8")
+            self.assertIn("healthcheck:", compose_txt)
+            self.assertIn("DB_HOST=db", env_txt)
+            dep_ver = deploy_mod.verify_deployment(go_app)
+            self.assertTrue(dep_ver["static_ready"])
+            self.assertFalse(dep_ver["runtime_verified"])
 
 
 if __name__ == "__main__":
