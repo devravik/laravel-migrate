@@ -114,7 +114,6 @@ This roadmap tracks pending improvements and hardening items after the initial M
 
 ### 8. Static Security & Pragmatic SOLID Target Scanner + Hermes Plugin Wrapper
 - **Status**: `[x]` Completed — added `engine/target-adapters/security_scan.py` (wired into `skills/verify/SKILL.md`), Hermes native plugin wrapper (`hermes/plugin.yaml`, `hermes/__init__.py`, `scripts/install-agents.sh`), and unit tests.
-- **Status**: `[x]` Completed — added `engine/target-adapters/security_scan.py` (wired into `skills/verify/SKILL.md`) and optional Hermes native plugin wrapper (`hermes/plugin.yaml`, `hermes/__init__.py`, wired into `scripts/install-agents.sh`).
 - **Priority**: Low
 - **Target Files**:
   - `engine/target-adapters/security_scan.py` (new)
