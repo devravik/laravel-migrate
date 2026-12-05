@@ -1507,25 +1507,44 @@ def _resolve_laravel_runtime_driver(
     config_file: str,
     config_keys: tuple[str, ...],
     fallback: str,
-) -> tuple[str, str]:
-    """Resolve driver from .env/.env.example first, then config/*.php env() defaults, then fallback."""
+    runtime_about: dict[str, Any] | None = None,
+    about_driver_key: str = "",
+) -> tuple[str, str, str]:
+    """Resolve driver and explicit provenance tier without overstating static hints as effective runtime config."""
+    drivers_about = (runtime_about or {}).get("drivers") if isinstance(runtime_about, dict) else None
+    runtime_val = str(drivers_about.get(about_driver_key) or "").strip() if isinstance(drivers_about, dict) and about_driver_key else ""
+
+    env_val = ""
     for ek in env_keys:
-        val = (env_meta.get(ek) or "").strip()
-        if val:
-            return val, ".env"
+        v = (env_meta.get(ek) or "").strip()
+        if v:
+            env_val = v
+            break
+
+    static_val = ""
     cfg_path = source_dir / config_file
     if cfg_path.is_file():
         txt = _read_text(cfg_path)
         for ck in config_keys:
+            # Handle literal, env('K', 'default'), and nested env('K1', env('K2', 'default'))
             m = re.search(
-                rf"['\"]{re.escape(ck)}['\"]\s*=>\s*(?:env\s*\([^,)]+,\s*['\"]([^'\"]+)['\"]\s*\)|['\"]([^'\"]+)['\"])",
+                rf"['\"]{re.escape(ck)}['\"]\s*=>\s*(?:env\s*\([^;]+?['\"]([^'\"]+)['\"]\s*\)+|['\"]([^'\"]+)['\"])",
                 txt,
             )
             if m:
                 chosen = (m.group(1) or m.group(2) or "").strip()
                 if chosen:
-                    return chosen, config_file
-    return fallback, "default_fallback"
+                    static_val = chosen
+                    break
+
+    if runtime_val:
+        prov = "effective_config_confirmed" if (not env_val or runtime_val == env_val) else "runtime_config_observed"
+        return runtime_val, f"artisan about ({about_driver_key})", prov
+    if env_val:
+        return env_val, ".env", "environment_config_detected"
+    if static_val:
+        return static_val, config_file, "static_config_detected"
+    return fallback, "default_fallback", "not_resolved"
 
 
 def classify_state_boundaries(
@@ -1536,20 +1555,22 @@ def classify_state_boundaries(
     async_and_infra: dict[str, Any],
     webhooks: dict[str, Any],
     external_integrations: list[dict[str, Any]],
+    runtime_info: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Classify persistent state boundaries, effective drivers, rollback rules, and M37 verification statuses."""
+    """Classify persistent state boundaries, driver provenance tiers, rollback rules, and M37 statuses."""
     env_meta = database.get("env_metadata") or {}
-    db_driver, db_src = _resolve_laravel_runtime_driver(
-        source_dir, env_meta, ("DB_CONNECTION",), "config/database.php", ("default",), "unknown"
+    about = (runtime_info or {}).get("about") if isinstance(runtime_info, dict) else None
+    db_driver, db_src, db_prov = _resolve_laravel_runtime_driver(
+        source_dir, env_meta, ("DB_CONNECTION",), "config/database.php", ("default",), "unknown", about, "database"
     )
-    session_driver, sess_src = _resolve_laravel_runtime_driver(
-        source_dir, env_meta, ("SESSION_DRIVER",), "config/session.php", ("driver",), "file"
+    session_driver, sess_src, sess_prov = _resolve_laravel_runtime_driver(
+        source_dir, env_meta, ("SESSION_DRIVER",), "config/session.php", ("driver",), "file", about, "session"
     )
-    queue_driver, q_src = _resolve_laravel_runtime_driver(
-        source_dir, env_meta, ("QUEUE_CONNECTION",), "config/queue.php", ("default",), "sync"
+    queue_driver, q_src, q_prov = _resolve_laravel_runtime_driver(
+        source_dir, env_meta, ("QUEUE_CONNECTION",), "config/queue.php", ("default",), "sync", about, "queue"
     )
-    cache_driver, cache_src = _resolve_laravel_runtime_driver(
-        source_dir, env_meta, ("CACHE_STORE", "CACHE_DRIVER"), "config/cache.php", ("default",), "file"
+    cache_driver, cache_src, cache_prov = _resolve_laravel_runtime_driver(
+        source_dir, env_meta, ("CACHE_STORE", "CACHE_DRIVER"), "config/cache.php", ("default",), "file", about, "cache"
     )
 
     def _with_gate_fields(item: dict[str, Any], approval_req: bool) -> dict[str, Any]:
@@ -1568,7 +1589,8 @@ def classify_state_boundaries(
             {
                 "boundary_id": "state.database_records",
                 "category": "database_records",
-                "effective_config_source": db_src,
+                "config_source": db_src,
+                "config_provenance": db_prov,
                 "source_format": f"{db_driver}_tables_and_migrations",
                 "source_location": "database/migrations",
                 "target_format": f"{db_driver}_tables_and_migrations",
@@ -1583,7 +1605,7 @@ def classify_state_boundaries(
         )
     ]
 
-    if session_driver != "sync":
+    if session_driver not in ("sync", "array"):
         target_reads_old = session_driver in ("cookie", "jwt")
         strat = "bridge" if session_driver in ("database", "redis") else "invalidate_with_approval"
         boundaries.append(
@@ -1591,7 +1613,8 @@ def classify_state_boundaries(
                 {
                     "boundary_id": "state.sessions_and_auth",
                     "category": "sessions_and_auth",
-                    "effective_config_source": sess_src,
+                    "config_source": sess_src,
+                    "config_provenance": sess_prov,
                     "source_format": f"laravel_session_{session_driver}_php_serialize",
                     "source_location": "config/session.php",
                     "target_format": "target_session_or_token_store",
@@ -1613,7 +1636,8 @@ def classify_state_boundaries(
                 {
                     "boundary_id": "state.queues_and_events",
                     "category": "queues_and_events",
-                    "effective_config_source": q_src,
+                    "config_source": q_src,
+                    "config_provenance": q_prov,
                     "source_format": f"laravel_queue_{queue_driver}_php_serialize",
                     "source_location": "app/Jobs",
                     "target_format": "target_json_job_payload",
@@ -1635,7 +1659,8 @@ def classify_state_boundaries(
                 {
                     "boundary_id": "state.crypt_encrypted_fields",
                     "category": "database_records",
-                    "effective_config_source": ".env",
+                    "config_source": ".env",
+                    "config_provenance": "environment_config_detected",
                     "source_format": "laravel_crypt_aes_cbc_or_gcm_envelope",
                     "source_location": "APP_KEY / APP_PREVIOUS_KEYS",
                     "target_format": "compatible_crypt_envelope",
@@ -1656,7 +1681,8 @@ def classify_state_boundaries(
                 {
                     "boundary_id": "state.cache_and_redis",
                     "category": "cache_and_redis",
-                    "effective_config_source": cache_src,
+                    "config_source": cache_src,
+                    "config_provenance": cache_prov,
                     "source_format": f"laravel_cache_{cache_driver}",
                     "source_location": "config/cache.php",
                     "target_format": "target_json_cache",
@@ -1678,7 +1704,8 @@ def classify_state_boundaries(
                 {
                     "boundary_id": "state.files_and_object_storage",
                     "category": "files_and_object_storage",
-                    "effective_config_source": "config/filesystems.php",
+                    "config_source": "config/filesystems.php",
+                    "config_provenance": "static_config_detected",
                     "source_format": "flysystem_disk_paths",
                     "source_location": "config/filesystems.php",
                     "target_format": "shared_local_or_s3_paths",
@@ -1699,7 +1726,8 @@ def classify_state_boundaries(
                 {
                     "boundary_id": "state.external_integrations",
                     "category": "external_integrations",
-                    "effective_config_source": "config/services.php",
+                    "config_source": "config/services.php",
+                    "config_provenance": "static_config_detected",
                     "source_format": "webhook_hmac_and_provider_callbacks",
                     "source_location": "config/services.php",
                     "target_format": "constant_time_hmac_and_idempotent_callbacks",
@@ -1752,7 +1780,7 @@ def audit_laravel_app(
     runtime_reconciliation = reconcile_source_and_runtime(static_routes, runtime_info, test_cases)
     external_integrations = inspect_external_integrations(src, packages, database.get("env_keys_present"))
     state_compatibility = classify_state_boundaries(
-        src, database, data_compatibility, deep_context, async_and_infra, webhooks, external_integrations
+        src, database, data_compatibility, deep_context, async_and_infra, webhooks, external_integrations, runtime_info=runtime_info
     )
 
     inventory = {

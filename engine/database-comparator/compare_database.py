@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import Counter
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
@@ -541,7 +542,7 @@ def _validate_single_policy(
         return f"{col_key}: unsupported column policy mode '{mode}'", None
 
     protected_why = _protected_column_reason(tbl, col, source_schema, target_schema)
-    if protected_why and mode in ("ignored", "deterministic"):
+    if protected_why and mode in ("ignored", "deterministic", "tolerance"):
         approved_by = str(policy.get("approved_by") or "").strip()
         if not (allow_protected_overrides and approved_by and reason):
             return (
@@ -555,11 +556,13 @@ def _validate_single_policy(
     if mode == "tolerance":
         if "max_delta" not in policy:
             return f"{col_key}: 'tolerance' policy requires numeric 'max_delta'", None
-        try:
-            max_delta = float(policy["max_delta"])
-        except (TypeError, ValueError):
+        if isinstance(policy["max_delta"], bool):
             return f"{col_key}: 'max_delta' must be numeric (got {policy['max_delta']!r})", None
-        if not math.isfinite(max_delta) or max_delta < 0:
+        try:
+            max_delta = Decimal(str(policy["max_delta"]))
+        except (InvalidOperation, ValueError):
+            return f"{col_key}: 'max_delta' must be numeric (got {policy['max_delta']!r})", None
+        if not max_delta.is_finite() or max_delta < 0:
             return f"{col_key}: 'max_delta' must be a finite number >= 0 (got {policy['max_delta']!r})", None
 
     if mode == "deterministic":
@@ -572,6 +575,12 @@ def _validate_single_policy(
                 f"{col_key}: 'deterministic' policy requires an explicit regex 'pattern' or known 'transform' ({sorted(_DETERMINISTIC_TRANSFORMS)})",
                 None,
             )
+        if len(pattern) > 256:
+            return f"{col_key}: 'deterministic' regex pattern exceeds 256-char complexity bound", None
+        try:
+            re.compile(pattern)
+        except re.error as err:
+            return f"{col_key}: invalid regex pattern ({err})", None
         return None, pattern
 
     return None, None
@@ -586,6 +595,7 @@ def _values_equal_with_policy(
     policy: dict[str, Any],
     applied_counts: dict[str, dict[str, Any]],
     policy_errors: list[str],
+    mapping_state: dict[str, dict[str, dict[str, str]]],
     source_schema: dict[str, Any] | None = None,
     target_schema: dict[str, Any] | None = None,
     allow_protected_overrides: bool = False,
@@ -612,35 +622,57 @@ def _values_equal_with_policy(
         {
             "column": col_key,
             "mode": mode,
-            "reason": reason or ("numeric tolerance" if mode == "tolerance" else "deterministic format"),
+            "reason": reason or ("numeric tolerance" if mode == "tolerance" else "deterministic bijective mapping"),
             "affected_row_count": 0,
+            "suppressed_mismatches_count": 0,
+            "suppressed_sample_diffs": [],
             "protected_column": bool(protected_why),
             **({"approved_by": str(policy.get("approved_by"))} if policy.get("approved_by") else {}),
         },
     )
     rec["affected_row_count"] += 1
 
+    def _record_suppression(passed: bool) -> bool:
+        if passed and s_val != t_val:
+            rec["suppressed_mismatches_count"] += 1
+            if len(rec["suppressed_sample_diffs"]) < 5:
+                rec["suppressed_sample_diffs"].append({"source": s_val, "target": t_val})
+        return passed
+
     if mode == "ignored":
-        return True
+        return _record_suppression(True)
 
     if mode == "tolerance":
-        max_delta = float(policy["max_delta"])
         try:
-            s_num = float(s_val)
-            t_num = float(t_val)
-            if not (math.isfinite(s_num) and math.isfinite(t_num)):
+            max_delta = Decimal(str(policy["max_delta"]))
+            s_num = Decimal(str(s_val))
+            t_num = Decimal(str(t_val))
+            if not (s_num.is_finite() and t_num.is_finite()):
                 return False
             ok = abs(s_num - t_num) <= max_delta
-        except (TypeError, ValueError):
+        except (InvalidOperation, ValueError):
             ok = False
         rec["max_delta"] = policy["max_delta"]
-        return ok
+        return _record_suppression(ok)
 
     if mode == "deterministic":
         assert resolved_pattern is not None
         rx = re.compile(resolved_pattern)
         rec["pattern"] = resolved_pattern
-        return s_val is not None and t_val is not None and bool(rx.search(str(s_val))) and bool(rx.search(str(t_val)))
+        if s_val is None or t_val is None:
+            return s_val is None and t_val is None
+        s_str, t_str = str(s_val), str(t_val)
+        if not (rx.fullmatch(s_str) and rx.fullmatch(t_str)):
+            return False
+        # Require consistent 1-to-1 source -> target bijection across rows (not arbitrary matching formats)
+        col_maps = mapping_state.setdefault(col_key, {"s_to_t": {}, "t_to_s": {}})
+        if s_str in col_maps["s_to_t"] and col_maps["s_to_t"][s_str] != t_str:
+            return False
+        if t_str in col_maps["t_to_s"] and col_maps["t_to_s"][t_str] != s_str:
+            return False
+        col_maps["s_to_t"][s_str] = t_str
+        col_maps["t_to_s"][t_str] = s_str
+        return _record_suppression(True)
 
     return s_val == t_val
 
@@ -652,6 +684,7 @@ def _rows_equal_with_policies(
     column_policies: dict[str, dict[str, Any]],
     applied_counts: dict[str, dict[str, Any]],
     policy_errors: list[str],
+    mapping_state: dict[str, dict[str, dict[str, str]]],
     source_schema: dict[str, Any] | None = None,
     target_schema: dict[str, Any] | None = None,
     allow_protected_overrides: bool = False,
@@ -671,6 +704,7 @@ def _rows_equal_with_policies(
                 column_policies[col_key],
                 applied_counts,
                 policy_errors,
+                mapping_state,
                 source_schema=source_schema,
                 target_schema=target_schema,
                 allow_protected_overrides=allow_protected_overrides,
@@ -688,6 +722,7 @@ def _table_deltas_equal_with_policies(
     column_policies: dict[str, dict[str, Any]],
     applied_counts: dict[str, dict[str, Any]],
     policy_errors: list[str],
+    mapping_state: dict[str, dict[str, dict[str, str]]],
     source_schema: dict[str, Any] | None = None,
     target_schema: dict[str, Any] | None = None,
     allow_protected_overrides: bool = False,
@@ -705,6 +740,7 @@ def _table_deltas_equal_with_policies(
                 column_policies,
                 applied_counts,
                 policy_errors,
+                mapping_state,
                 source_schema=source_schema,
                 target_schema=target_schema,
                 allow_protected_overrides=allow_protected_overrides,
@@ -724,6 +760,7 @@ def _table_deltas_equal_with_policies(
             column_policies,
             applied_counts,
             policy_errors,
+            mapping_state,
             source_schema=source_schema,
             target_schema=target_schema,
             allow_protected_overrides=allow_protected_overrides,
@@ -736,6 +773,7 @@ def _table_deltas_equal_with_policies(
             column_policies,
             applied_counts,
             policy_errors,
+            mapping_state,
             source_schema=source_schema,
             target_schema=target_schema,
             allow_protected_overrides=allow_protected_overrides,
@@ -758,6 +796,7 @@ def compare_deltas(
     discrepancies: dict[str, Any] = {}
     applied_counts: dict[str, dict[str, Any]] = {}
     policy_errors: list[str] = []
+    mapping_state: dict[str, dict[str, dict[str, str]]] = {}
 
     for col_key, pol in sorted(policies.items()):
         p_tbl, _, p_col = col_key.partition(".")
@@ -785,6 +824,7 @@ def compare_deltas(
                 policies,
                 applied_counts,
                 policy_errors,
+                mapping_state,
                 source_schema=source_schema,
                 target_schema=target_schema,
                 allow_protected_overrides=allow_protected_overrides,
@@ -1619,7 +1659,11 @@ def snapshot_postgres(dsn: str, output_path: Path | None = None) -> dict[str, An
             elif line_s.startswith("__LARAVEL_MIGRATE_TBL__:"):
                 cur_tbl = line_s.split(":", 1)[1]
             elif cur_tbl is not None and line_s.startswith("{"):
-                data.setdefault(cur_tbl, []).append(json.loads(line_s))
+                try:
+                    data.setdefault(cur_tbl, []).append(json.loads(line_s))
+                except json.JSONDecodeError as err:
+                    inspection_errors.append(f"PostgreSQL row JSON parse error in {cur_tbl}: {err}")
+                    inspection_status = "partial"
         if not schema and not inspection_errors:
             inspection_errors.append("PostgreSQL single-transaction snapshot returned empty catalog payload.")
     else:
@@ -1663,7 +1707,11 @@ def snapshot_postgres(dsn: str, output_path: Path | None = None) -> dict[str, An
                 if line_s.startswith("__LARAVEL_MIGRATE_TBL__:"):
                     cur_tbl = line_s.split(":", 1)[1]
                 elif cur_tbl is not None and line_s.startswith("{"):
-                    data.setdefault(cur_tbl, []).append(json.loads(line_s))
+                    try:
+                        data.setdefault(cur_tbl, []).append(json.loads(line_s))
+                    except json.JSONDecodeError as err:
+                        inspection_errors.append(f"PostgreSQL row JSON parse error in {cur_tbl}: {err}")
+                        inspection_status = "partial"
 
     snap = {
         "schema_version": 1,
@@ -1755,7 +1803,11 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None) -> dict[str,
             if s.startswith("__LARAVEL_MIGRATE_TBL__:"):
                 cur_tbl = s.split(":", 1)[1]
             elif cur_tbl is not None and s.startswith("{"):
-                data.setdefault(cur_tbl, []).append(json.loads(s))
+                try:
+                    data.setdefault(cur_tbl, []).append(json.loads(s))
+                except json.JSONDecodeError as err:
+                    inspection_errors.append(f"MySQL row JSON parse error in {cur_tbl}: {err}")
+                    inspection_status = "partial"
 
     snap = {
         "schema_version": 1,
@@ -1763,6 +1815,8 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None) -> dict[str,
         "catalog_inspection": {
             "status": inspection_status,
             "method": inspection_method,
+            "single_transaction_snapshot": False,
+            "consistency_guarantee": "separate_catalog_and_repeatable_read_rows_requires_ddl_freeze",
             "schemas_inspected": [dsn_or_db],
             "inspection_errors": inspection_errors,
         },

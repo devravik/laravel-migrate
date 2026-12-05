@@ -72,19 +72,41 @@ def _find_bin(name: str, extra_dirs: tuple[Path, ...] = ()) -> str | None:
     return None
 
 
-def _verify_all_audited_state_boundaries(ws: Path, mig: Path) -> None:
+def _verify_audited_database_state(ws: Path, mig: Path, target_dir: Path) -> None:
+    """Verify audited database_records boundary with real database parity + cutover rehearsal artifacts (never rubber-stamp)."""
     inv = json.loads((mig / "audit" / "inventory.json").read_text(encoding="utf-8"))
-    for sb in inv.get("state_compatibility") or []:
-        state_mod.record_state_verification(
-            ws,
-            boundary_id=sb["boundary_id"],
-            strategy_selected=sb["strategy_selected"],
-            implementation_status="implemented",
-            verification_status="verified",
-            rollback_verified=True,
-            approved=True,
-            evidence="e2e verified",
+    boundaries = inv.get("state_compatibility") or []
+    boundary_ids = [sb["boundary_id"] for sb in boundaries]
+    if boundary_ids != ["state.database_records"]:
+        raise AssertionError(
+            f"Stateless E2E fixture expected only ['state.database_records'], got {boundary_ids}; add dedicated tests before verifying extra boundaries"
         )
+    rehearsal_path = mig / "verification" / "cutover-rehearsal.json"
+    rehearsal = deploy_mod.verify_cutover_rehearsal(
+        target_dir,
+        pending_php_jobs=0,
+        sequence_check_passed=True,
+        backup_verified=True,
+    )
+    if not rehearsal.get("cutover_ready"):
+        raise AssertionError(f"Cutover rehearsal failed: {rehearsal}")
+    rehearsal_path.write_text(json.dumps(rehearsal, indent=2), encoding="utf-8")
+    db_parity_path = mig / "verification" / "database-parity.json"
+    state_mod.record_state_verification(
+        ws,
+        boundary_id="state.database_records",
+        strategy_selected=boundaries[0].get("strategy_selected", "preserve"),
+        implementation_status="implemented",
+        verification_status="verified",
+        rollback_verified=True,
+        approved=True,
+        evidence_artifact=db_parity_path,
+        rollback_artifact=rehearsal_path,
+        test_suite="e2e-sqlite-parity",
+        command="compare_schemas + compute_delta + verify_cutover_rehearsal",
+        exit_code=0,
+        approved_by="e2e-suite",
+    )
 
 
 def _init_fixture_db(db_path: Path) -> None:
@@ -127,7 +149,10 @@ class TestRealCompiledE2EMigration(unittest.TestCase):
                 encoding="utf-8",
             )
             (php_app / "artisan").write_text("#!/usr/bin/env php\n", encoding="utf-8")
-            (php_app / ".env.example").write_text("DB_CONNECTION=sqlite\nQUEUE_CONNECTION=sync\nSESSION_DRIVER=file\n", encoding="utf-8")
+            (php_app / ".env.example").write_text(
+                "DB_CONNECTION=sqlite\nQUEUE_CONNECTION=sync\nSESSION_DRIVER=sync\nCACHE_STORE=array\n",
+                encoding="utf-8",
+            )
             (php_app / "routes" / "api.php").write_text(
                 "<?php\nRoute::get('/orders', [OrderController::class, 'index']);\n"
                 "Route::post('/orders', [OrderController::class, 'store']);\n",
@@ -405,7 +430,7 @@ class TestRealCompiledE2EMigration(unittest.TestCase):
                     self.assertTrue(dep_ver["ready"], dep_ver)
                     self.assertTrue(dep_ver["observability"]["target_health_route_detected"])
                     (mig / "verification" / "deployment-check.json").write_text(json.dumps(dep_ver), encoding="utf-8")
-                    _verify_all_audited_state_boundaries(ws, mig)
+                    _verify_audited_database_state(ws, mig, go_app)
 
                     final = report_mod.build_parity_report(ws, update_state=True)
                     self.assertEqual(final["overall_status"], "verified", final)
@@ -617,6 +642,10 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
             (php_app / "routes").mkdir(parents=True)
             (php_app / "database" / "migrations").mkdir(parents=True)
             (php_app / "composer.json").write_text(json.dumps({"require": {"laravel/framework": "^12.0"}}), encoding="utf-8")
+            (php_app / ".env.example").write_text(
+                "DB_CONNECTION=sqlite\nQUEUE_CONNECTION=sync\nSESSION_DRIVER=sync\nCACHE_STORE=array\n",
+                encoding="utf-8",
+            )
             (php_app / "database" / "migrations" / "2024_01_01_000000_create_orders_table.php").write_text(
                 "<?php\nSchema::create('orders', function ($t) { $t->id(); $t->string('code'); });\n",
                 encoding="utf-8",
@@ -756,7 +785,7 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
                 dep = deploy_mod.verify_deployment(go_app, audit_inventory_json=mig / "audit" / "inventory.json")
                 self.assertTrue(dep["static_ready"], dep)
                 (mig / "verification" / "deployment-check.json").write_text(json.dumps(dep), encoding="utf-8")
-                _verify_all_audited_state_boundaries(ws, mig)
+                _verify_audited_database_state(ws, mig, go_app)
 
                 rep = report_mod.build_parity_report(ws, update_state=True)
                 self.assertEqual(rep["overall_status"], "verified", rep)
@@ -784,6 +813,10 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
             (php_app / "routes").mkdir(parents=True)
             (php_app / "database" / "migrations").mkdir(parents=True)
             (php_app / "composer.json").write_text(json.dumps({"require": {"laravel/framework": "^12.0"}}), encoding="utf-8")
+            (php_app / ".env.example").write_text(
+                "DB_CONNECTION=sqlite\nQUEUE_CONNECTION=sync\nSESSION_DRIVER=sync\nCACHE_STORE=array\n",
+                encoding="utf-8",
+            )
             (php_app / "database" / "migrations" / "2024_01_01_000000_create_orders_table.php").write_text(
                 "<?php\nSchema::create('orders', function ($t) { $t->id(); $t->string('code'); });\n",
                 encoding="utf-8",
@@ -898,7 +931,7 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
                 dep = deploy_mod.verify_deployment(rust_app, audit_inventory_json=mig / "audit" / "inventory.json")
                 self.assertTrue(dep["static_ready"], dep)
                 (mig / "verification" / "deployment-check.json").write_text(json.dumps(dep), encoding="utf-8")
-                _verify_all_audited_state_boundaries(ws, mig)
+                _verify_audited_database_state(ws, mig, rust_app)
 
                 rep = report_mod.build_parity_report(ws, update_state=True)
                 self.assertEqual(rep["overall_status"], "verified", rep)

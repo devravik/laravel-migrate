@@ -1,0 +1,31 @@
+[tool.pyrefly]
+search-path = [
+  "engine/behaviour-capture",
+  "engine/checkpoint-manager",
+  "engine/contract-store",
+  "engine/database-comparator",
+  "engine/deployment-generator",
+  "engine/differential-runner",
+  "engine/framework-intelligence",
+  "engine/migration-planner",
+  "engine/project-discovery",
+  "engine/reporting",
+  "engine/source-analysis",
+  "engine/target-adapters",
+]
+
+[tool.pyright]
+extraPaths = [
+  "engine/behaviour-capture",
+  "engine/checkpoint-manager",
+  "engine/contract-store",
+  "engine/database-comparator",
+  "engine/deployment-generator",
+  "engine/differential-runner",
+  "engine/framework-intelligence",
+  "engine/migration-planner",
+  "engine/project-discovery",
+  "engine/reporting",
+  "engine/source-analysis",
+  "engine/target-adapters",
+]

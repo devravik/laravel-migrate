@@ -496,13 +496,28 @@ class TestM4ToM6Pipeline(unittest.TestCase):
                         "routes": [
                             {"file": "routes/api.php", "method": "get", "uri": "/api/orders"},
                             {"file": "routes/api.php", "method": "post", "uri": "/api/orders"},
-                        ]
+                        ],
+                        "state_compatibility": [
+                            {
+                                "boundary_id": "state.database_records",
+                                "strategy": "preserve",
+                                "strategy_selected": "preserve",
+                                "cutover_requirement": "sqlite schema parity",
+                            }
+                        ],
                     }
                 ),
                 encoding="utf-8",
             )
             (mig / "plans" / "go" / "plan.json").write_text(
-                json.dumps({"features": [{"feature": "orders", "target_artifacts": []}]}),
+                json.dumps(
+                    {
+                        "features": [{"feature": "orders", "target_artifacts": []}],
+                        "state_boundaries": [
+                            {"boundary_id": "state.database_records", "strategy_selected": "preserve"}
+                        ],
+                    }
+                ),
                 encoding="utf-8",
             )
             # Route GET has ONE verified contract + ONE unverified contract -> must NOT become verified!
@@ -563,7 +578,9 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             (mig / "verification" / "security-scan.json").write_text(json.dumps({"status": "verified", "passed": True}), encoding="utf-8")
             (mig / "verification" / "migration-history.json").write_text(json.dumps({"compatible": True}), encoding="utf-8")
             (mig / "verification" / "applied-migrations.json").write_text(json.dumps({"compatible": True}), encoding="utf-8")
-            state_mod.record_state_verification(ws, "state.database_records", "preserve", rollback_verified=True, approved=True, evidence="sqlite schema parity")
+            (mig / "verification" / "cutover-rehearsal.json").write_text(
+                json.dumps({"cutover_ready": True, "status": "verified"}), encoding="utf-8"
+            )
             (mig / "verification" / "database-parity.json").write_text(
                 json.dumps({"compatible": True, "parity": True, "catalog_inspection": {"status": "fallback", "method": "ddl_fallback"}}),
                 encoding="utf-8",
@@ -572,14 +589,76 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertEqual(rep_fallback["gates"]["database_parity"], "unverified")
             self.assertNotEqual(rep_fallback["overall_status"], "verified")
 
-            # Now satisfy all 9 gates cleanly
+            # Now satisfy all 9 gates cleanly with artifact-backed state verification & rollback proof
             (mig / "verification" / "database-parity.json").write_text(
                 json.dumps({"compatible": True, "parity": True, "catalog_inspection": {"status": "complete"}}),
                 encoding="utf-8",
             )
+            state_mod.record_state_verification(
+                ws,
+                "state.database_records",
+                "preserve",
+                implementation_status="implemented",
+                verification_status="verified",
+                rollback_verified=True,
+                approved=True,
+                evidence_artifact=mig / "verification" / "database-parity.json",
+                rollback_artifact=mig / "verification" / "cutover-rehearsal.json",
+                test_suite="m18-parity",
+                command="compare_schemas + verify_cutover_rehearsal",
+                exit_code=0,
+                approved_by="qa",
+            )
             rep_full = report_mod.build_parity_report(ws)
             self.assertEqual(rep_full["gates"]["state_compatibility"], "verified")
             self.assertEqual(rep_full["overall_status"], "verified")
+
+            # M37.1 hardening checks:
+            # 1) Text-only / missing evidence or rollback artifacts must fail
+            with self.assertRaises(ValueError):
+                state_mod.record_state_verification(
+                    ws, "state.database_records", "preserve", implementation_status="implemented", verification_status="verified", approved=True
+                )
+            # 2) Unknown boundary ID must fail
+            with self.assertRaises(ValueError):
+                state_mod.record_state_verification(
+                    ws,
+                    "state.unknown_boundary",
+                    "preserve",
+                    implementation_status="implemented",
+                    verification_status="verified",
+                    rollback_verified=True,
+                    approved=True,
+                    evidence_artifact=mig / "verification" / "database-parity.json",
+                    rollback_artifact=mig / "verification" / "cutover-rehearsal.json",
+                    exit_code=0,
+                )
+            # 3) Strategy conflicting with plan without explicit override must fail
+            with self.assertRaises(ValueError):
+                state_mod.record_state_verification(
+                    ws,
+                    "state.database_records",
+                    "drain",
+                    implementation_status="implemented",
+                    verification_status="verified",
+                    rollback_verified=True,
+                    approved=True,
+                    evidence_artifact=mig / "verification" / "database-parity.json",
+                    rollback_artifact=mig / "verification" / "cutover-rehearsal.json",
+                    exit_code=0,
+                )
+            # 4) Tampered evidence artifact must break state_compatibility gate via SHA-256 mismatch
+            (mig / "verification" / "database-parity.json").write_text(
+                json.dumps({"compatible": True, "parity": True, "tampered": True, "catalog_inspection": {"status": "complete"}}),
+                encoding="utf-8",
+            )
+            rep_tampered = report_mod.build_parity_report(ws)
+            self.assertEqual(rep_tampered["gates"]["state_compatibility"], "failed")
+            self.assertNotEqual(rep_tampered["overall_status"], "verified")
+            # 5) Missing audit/inventory.json must never fall back to verified state_compatibility
+            (mig / "audit" / "inventory.json").unlink()
+            rep_no_audit = report_mod.build_parity_report(ws)
+            self.assertEqual(rep_no_audit["gates"]["state_compatibility"], "unverified")
 
             # Verify generator Compose DB env & static_ready flag
             deploy_mod.generate_deployment_artifacts(go_app, "go", "appgo")

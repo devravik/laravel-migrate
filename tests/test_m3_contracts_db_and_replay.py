@@ -279,7 +279,7 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             self.assertEqual(delta_cmp["applied_column_policies"][0]["column"], "orders.updated_at")
             self.assertEqual(delta_cmp["applied_column_policies"][0]["affected_row_count"], 1)
 
-            # Protected columns (PK/FK/tenant/financial) cannot be ignored without explicit override + approver
+            # Protected columns (PK/FK/tenant/financial) cannot be ignored or tolerance-smoothed without explicit override + approver
             prot_src = {"orders": {"inserted": [{"id": 1, "tenant_id": 100, "total": "10.00", "updated_at": "2026-01-01T00:00:00Z"}], "updated": [], "deleted": []}}
             prot_tgt = {"orders": {"inserted": [{"id": 1, "tenant_id": 200, "total": "10.00", "updated_at": "2026-01-01T00:00:00Z"}], "updated": [], "deleted": []}}
             prot_fail = db_mod.compare_deltas(
@@ -287,6 +287,32 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             )
             self.assertFalse(prot_fail["parity"])
             self.assertTrue(prot_fail["policy_errors"])
+
+            prot_tol_fail = db_mod.compare_deltas(
+                {"orders": {"inserted": [{"id": 1, "total": "10.00"}], "updated": [], "deleted": []}},
+                {"orders": {"inserted": [{"id": 1, "total": "10.01"}], "updated": [], "deleted": []}},
+                column_policies={"orders.total": {"mode": "tolerance", "max_delta": "0.02", "reason": "trying to hide cent drift"}},
+            )
+            self.assertFalse(prot_tol_fail["parity"])
+            self.assertTrue(prot_tol_fail["policy_errors"])
+
+            # Decimal monetary tolerance works ONLY with explicit allow_protected_overrides=True + approved_by, and records suppressed diffs
+            prot_tol_ok = db_mod.compare_deltas(
+                {"orders": {"inserted": [{"id": 1, "total": "10.00"}], "updated": [], "deleted": []}},
+                {"orders": {"inserted": [{"id": 1, "total": "10.01"}], "updated": [], "deleted": []}},
+                allow_protected_overrides=True,
+                column_policies={
+                    "orders.total": {
+                        "mode": "tolerance",
+                        "max_delta": "0.02",
+                        "reason": "fx rounding explicitly approved",
+                        "approved_by": "finance-lead",
+                    }
+                },
+            )
+            self.assertTrue(prot_tol_ok["parity"], prot_tol_ok)
+            self.assertEqual(prot_tol_ok["applied_column_policies"][0]["suppressed_mismatches_count"], 1)
+            self.assertEqual(len(prot_tol_ok["applied_column_policies"][0]["suppressed_sample_diffs"]), 1)
 
             # Patternless deterministic policy & negative/NaN tolerance must also fail
             bad_det = db_mod.compare_deltas(
@@ -300,13 +326,40 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             self.assertFalse(bad_tol["parity"])
             self.assertTrue(bad_tol["policy_errors"])
 
-            # Transform/regex deterministic policy works cleanly when format matches
+            # Transform/regex deterministic policy uses fullmatch + 1-to-1 bijection across rows
             det_ok = db_mod.compare_deltas(
                 src_delta,
                 {"orders": {"inserted": [{"id": 2, "sku": "SKU-2", "qty": 5, "updated_at": "2026-02-09"}], "updated": [], "deleted": []}},
                 column_policies={"orders.updated_at": {"mode": "deterministic", "pattern": r"^\d{4}-\d{2}-\d{2}$", "reason": "date stamp"}},
             )
             self.assertTrue(det_ok["parity"], det_ok)
+            self.assertEqual(det_ok["applied_column_policies"][0]["suppressed_mismatches_count"], 1)
+
+            # Many-to-one mapping in deterministic policy must fail bijection check
+            det_non_bijective = db_mod.compare_deltas(
+                {
+                    "orders": {
+                        "inserted": [
+                            {"id": 1, "ext_ref": "A1"},
+                            {"id": 2, "ext_ref": "A2"},
+                        ],
+                        "updated": [],
+                        "deleted": [],
+                    }
+                },
+                {
+                    "orders": {
+                        "inserted": [
+                            {"id": 1, "ext_ref": "B1"},
+                            {"id": 2, "ext_ref": "B1"},
+                        ],
+                        "updated": [],
+                        "deleted": [],
+                    }
+                },
+                column_policies={"orders.ext_ref": {"mode": "deterministic", "pattern": r"^[A-Z]\d+$", "reason": "re-indexed external ref"}},
+            )
+            self.assertFalse(det_non_bijective["parity"])
 
             # Introduce schema drift on another DB and confirm detection
             drifted_db = ws / "drifted.sqlite"
