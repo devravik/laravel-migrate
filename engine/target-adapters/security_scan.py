@@ -34,10 +34,21 @@ NON_CONST_SIG_CMP_RE = re.compile(
 )
 
 
-def scan_target(target_dir: Path, kind: str) -> dict[str, Any]:
+def scan_target(
+    target_dir: Path,
+    kind: str,
+    audit_inventory_json: Path | None = None,
+) -> dict[str, Any]:
     """Scan Go or Rust target source files for security anti-patterns and SOLID smells."""
     if kind not in ("go", "rust"):
         raise ValueError(f"Unsupported kind: {kind}")
+
+    multi_tenant_tables: list[str] = []
+    if audit_inventory_json and audit_inventory_json.is_file():
+        inv = json.loads(audit_inventory_json.read_text(encoding="utf-8"))
+        mt = (inv.get("tenancy_and_databases") or {}).get("multi_tenancy") or {}
+        if mt.get("detected"):
+            multi_tenant_tables = [str(t) for t in (mt.get("tenant_scoped_tables") or [])]
 
     root = target_dir.resolve()
     ext = ".go" if kind == "go" else ".rs"
@@ -126,6 +137,17 @@ def scan_target(target_dir: Path, kind: str) -> dict[str, Any]:
                     }
                 )
 
+            if multi_tenant_tables and not is_test and ("handlers/" in rel or "/handlers/" in rel):
+                mentions_tenant_tbl = any(tbl in text for tbl in multi_tenant_tables)
+                if mentions_tenant_tbl and "tenant" not in text.lower():
+                    advisory.append(
+                        {
+                            "rule": "tenant_scope_missing",
+                            "file": rel,
+                            "note": f"Queries tenant-scoped table without visible tenant filter ({multi_tenant_tables}).",
+                        }
+                    )
+
     passed = len(blocking) == 0
     return {
         "framework": f"laravel-{kind}",
@@ -142,10 +164,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Static security & Pragmatic SOLID scanner.")
     parser.add_argument("--target", required=True)
     parser.add_argument("--kind", required=True, choices=["go", "rust"])
+    parser.add_argument("--audit-inventory")
     parser.add_argument("--output")
     args = parser.parse_args(argv)
 
-    res = scan_target(Path(args.target), args.kind)
+    res = scan_target(
+        Path(args.target),
+        args.kind,
+        audit_inventory_json=Path(args.audit_inventory) if args.audit_inventory else None,
+    )
     encoded = json.dumps(res, indent=2) + "\n"
     if args.output:
         out_p = Path(args.output)

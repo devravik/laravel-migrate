@@ -873,6 +873,63 @@ def inspect_config_frontend_and_queries(
     }
 
 
+def inspect_tenancy_and_connections(
+    source_dir: Path,
+    packages: dict[str, Any],
+    database: dict[str, Any],
+) -> dict[str, Any]:
+    """Inspect config/database.php multi-DB/read-write connections and multi-tenancy scoping."""
+    composer_req = (packages.get("composer") or {}).get("require") or {}
+    db_cfg_path = source_dir / "config" / "database.php"
+    db_cfg_text = _read_text(db_cfg_path) if db_cfg_path.is_file() else ""
+    configured_connections = _extract_array_keys(db_cfg_text, "connections")
+    read_write_split = bool(
+        re.search(r"['\"]read['\"]\s*=>\s*\[", db_cfg_text)
+        and re.search(r"['\"]write['\"]\s*=>\s*\[", db_cfg_text)
+    )
+
+    php_trees = _scan_php_trees(source_dir, ("app", "routes", "bootstrap"))
+    db_connection_calls: list[dict[str, str]] = []
+    model_connection_overrides: list[dict[str, str]] = []
+    tenancy_files: set[str] = set()
+
+    for rel, text in php_trees:
+        for conn in sorted(set(re.findall(r"DB::connection\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", text))):
+            db_connection_calls.append({"file": rel, "connection": conn})
+        if rel.startswith("app/Models/"):
+            conn_m = re.search(r"\$connection\s*=\s*['\"]([^'\"]+)['\"]", text)
+            if conn_m:
+                model_connection_overrides.append({"model": rel, "connection": conn_m.group(1)})
+        if re.search(r"(BelongsToTenant|TenantScope|InitializeTenancy|IdentifyTenant|NeedsTenant)", text):
+            tenancy_files.add(rel)
+
+    tenancy_packages = [
+        p
+        for p in ("stancl/tenancy", "spatie/laravel-multitenancy", "tenancy/tenancy")
+        if p in composer_req
+    ]
+    effective_schema = database.get("effective_schema") or {}
+    tenant_scoped_tables = sorted(
+        tbl for tbl, tmeta in effective_schema.items() if "tenant_id" in (tmeta.get("columns") or {})
+    )
+    tenancy_detected = bool(tenancy_packages or tenancy_files or tenant_scoped_tables)
+
+    return {
+        "database_connections": {
+            "configured_connections": configured_connections,
+            "read_write_split_detected": read_write_split,
+            "db_connection_calls": db_connection_calls,
+            "model_connection_overrides": model_connection_overrides,
+        },
+        "multi_tenancy": {
+            "detected": tenancy_detected,
+            "packages": tenancy_packages,
+            "tenancy_files": sorted(tenancy_files),
+            "tenant_scoped_tables": tenant_scoped_tables,
+        },
+    }
+
+
 def _extract_up_body(text: str) -> str:
     """Return only the forward up() migration body so down() does not pollute schema state."""
     up_m = re.search(r"function\s+up\s*\([^)]*\)[^{]*\{", text)
@@ -1172,6 +1229,7 @@ def audit_laravel_app(
     async_and_infra = inspect_events_observers_channels_storage(src)
     data_compatibility = inspect_data_compatibility(src, database, model_details, packages)
     deep_context = inspect_config_frontend_and_queries(src, packages, blade_views)
+    tenancy_and_databases = inspect_tenancy_and_connections(src, packages, database)
 
     inventory = {
         "source_path": str(src),
@@ -1216,6 +1274,7 @@ def audit_laravel_app(
         "seeder_details": deep_context["seeder_details"],
         "localization": deep_context["localization"],
         "raw_sql_and_db_objects": deep_context["raw_sql_and_db_objects"],
+        "tenancy_and_databases": tenancy_and_databases,
         "tests": {
             "feature": _list_php_files(src, "tests/Feature"),
             "unit": _list_php_files(src, "tests/Unit"),
@@ -1246,6 +1305,8 @@ def audit_laravel_app(
         "frontend_stack": deep_context["frontend_stack"]["primary_stack"],
         "rate_limiters": len(deep_context["rate_limiters"]),
         "raw_sql_files": len(deep_context["raw_sql_and_db_objects"]),
+        "multi_tenancy_detected": tenancy_and_databases["multi_tenancy"]["detected"],
+        "database_connections": len(tenancy_and_databases["database_connections"]["configured_connections"]),
         "feature_tests": len(inventory["tests"]["feature"]),
         "unit_tests": len(inventory["tests"]["unit"]),
         "composer_packages": len(packages["composer"]["require"]),
@@ -1330,6 +1391,8 @@ def audit_laravel_app(
             f"- **Locales**: {', '.join(f'`{l}`' for l in deep_context['localization']['locales']) or 'default'}",
             f"- **Raw SQL / DB Views & Triggers Files**: {len(deep_context['raw_sql_and_db_objects'])}",
             f"- **API Resources (`app/Http/Resources`)**: {len(resource_details)}",
+            f"- **DB Connections / Read-Write Split**: {', '.join(f'`{c}`' for c in tenancy_and_databases['database_connections']['configured_connections']) or 'default'} (rw_split: `{tenancy_and_databases['database_connections']['read_write_split_detected']}`)",
+            f"- **Multi-Tenancy Detected**: `{tenancy_and_databases['multi_tenancy']['detected']}` (tables: {tenancy_and_databases['multi_tenancy']['tenant_scoped_tables']})",
         ]
     )
 

@@ -354,6 +354,17 @@ def generate_migration_plan(
         )
         subsystem_specs.append(("reference_seeders", ref_files, ["database-and-models"], t_files))
 
+    tenancy_db = inventory.get("tenancy_and_databases") or {}
+    mt = tenancy_db.get("multi_tenancy") or {}
+    if mt.get("detected"):
+        mt_files = list(mt.get("tenancy_files") or [])
+        t_files = (
+            ["http/middleware/tenant.go", "models/", "tests/feature/tenancy_test.go"]
+            if target_kind == "go"
+            else ["src/http/middleware/tenant.rs", "src/models/", "tests/tenancy_test.rs"]
+        )
+        subsystem_specs.append(("multi_tenancy", sorted(set(mt_files)), ["auth-and-authorization", "database-and-models"], t_files))
+
     for sub_name, sub_files, skill_hints, sub_targets in subsystem_specs:
         filtered_skills = [s for s in skill_hints if s in discovered_skill_names] or discovered_skill_names
         sub_contracts = [str(c["contract_id"]) for c in contracts if c.get("feature") == sub_name] or [f"{sub_name}.baseline.v1"]
@@ -433,6 +444,7 @@ def generate_migration_plan(
         "rate_limiters": list(inventory.get("rate_limiters") or []),
         "raw_sql_hazards": list(inventory.get("raw_sql_and_db_objects") or []),
         "api_serialization_contracts": serialization_contracts,
+        "tenancy_and_databases": tenancy_db,
         "discovered_target_skills": discovered_skill_names,
         "package_compatibility": pkg_assessments,
         "features": entries,
@@ -512,6 +524,17 @@ def generate_migration_plan(
         for m, mrule in ser_c.get("model_rules", {}).items():
             md_lines.append(
                 f"- Model `{m}`: key_strategy=`{mrule['key_strategy']}`, hidden={mrule['hidden']}, appends={mrule['appends']}, with={mrule['with']}"
+            )
+
+    db_conns = (tenancy_db.get("database_connections") or {})
+    if mt.get("detected") or len(db_conns.get("configured_connections") or []) > 1 or db_conns.get("read_write_split_detected"):
+        md_lines.extend(["", "## Multi-Tenancy & Multi-DB Connections", ""])
+        md_lines.append(
+            f"- Configured connections: {', '.join(f'`{c}`' for c in (db_conns.get('configured_connections') or [])) or 'default'} (read/write split: `{db_conns.get('read_write_split_detected', False)}`)"
+        )
+        if mt.get("detected"):
+            md_lines.append(
+                f"- Multi-tenancy active (packages={mt.get('packages', [])}, tables={mt.get('tenant_scoped_tables', [])}) -> enforce tenant scoping on all tenant queries."
             )
 
     md_lines.extend(

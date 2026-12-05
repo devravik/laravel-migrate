@@ -317,7 +317,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Audit reports Resource wire fields, `$hidden`/`$appends` serialization rules, and UUID/ULID key strategies accurately without modifying source PHP files.
 
 ### 21. Multi-Tenancy, Multi-DB Connections & Read/Write Splitting Audit
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — added `inspect_tenancy_and_connections` in `audit_laravel.py`, `multi_tenancy` planning in `planner.py`, `tenant_scope_missing` advisory scan in `security_scan.py`, and unit tests.
 - **Priority**: High
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`

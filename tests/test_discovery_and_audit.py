@@ -544,6 +544,85 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             self.assertEqual(res["when_loaded"], ["user"])
             self.assertTrue(res["has_conditional_when"])
 
+    def test_multi_tenancy_multi_db_and_read_write_audit_plus_security_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_app = ws / "tenant-saas"
+            _create_sample_laravel_php(php_app)
+            (php_app / "app" / "Services").mkdir(parents=True, exist_ok=True)
+            (php_app / "composer.json").write_text(
+                json.dumps(
+                    {
+                        "name": "acme/saas",
+                        "require": {
+                            "php": "^8.3",
+                            "laravel/framework": "^12.0",
+                            "spatie/laravel-multitenancy": "^3.0",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (php_app / "config" / "database.php").write_text(
+                "<?php return [\n"
+                "  'connections' => [\n"
+                "    'pgsql' => ['read' => ['host' => ['10.0.0.2']], 'write' => ['host' => ['10.0.0.1']]],\n"
+                "    'analytics' => ['driver' => 'pgsql'],\n"
+                "  ],\n"
+                "];\n",
+                encoding="utf-8",
+            )
+            (php_app / "database" / "migrations" / "2025_01_01_000000_create_invoices_table.php").write_text(
+                "<?php\nreturn new class extends Migration {\n"
+                "  public function up(): void {\n"
+                "    Schema::create('invoices', function (Blueprint $table) {\n"
+                "      $table->id();\n"
+                "      $table->foreignId('tenant_id')->constrained();\n"
+                "    });\n"
+                "  }\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Models" / "Invoice.php").write_text(
+                "<?php\nclass Invoice { use BelongsToTenant; protected $connection = 'pgsql'; }\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Services" / "ReportQuery.php").write_text(
+                "<?php\nclass ReportQuery { public function run() { return DB::connection('analytics')->select('1'); } }\n",
+                encoding="utf-8",
+            )
+
+            out_dir = ws / "audit"
+            report = audit_mod.audit_laravel_app(php_app, output_dir=out_dir)
+            td = report["inventory"]["tenancy_and_databases"]
+            self.assertEqual(td["database_connections"]["configured_connections"], ["analytics", "pgsql"])
+            self.assertTrue(td["database_connections"]["read_write_split_detected"])
+            self.assertEqual(td["database_connections"]["db_connection_calls"][0]["connection"], "analytics")
+            self.assertEqual(td["database_connections"]["model_connection_overrides"][0]["connection"], "pgsql")
+            self.assertTrue(td["multi_tenancy"]["detected"])
+            self.assertEqual(td["multi_tenancy"]["packages"], ["spatie/laravel-multitenancy"])
+            self.assertEqual(td["multi_tenancy"]["tenant_scoped_tables"], ["invoices"])
+
+            # Verify security_scan.py flags Go handler accessing tenant table `invoices` without tenant filter
+            import importlib.util
+            repo_root = Path(__file__).resolve().parent.parent
+            sec_spec = importlib.util.spec_from_file_location(
+                "security_scan", repo_root / "engine" / "target-adapters" / "security_scan.py"
+            )
+            sec_mod = importlib.util.module_from_spec(sec_spec)
+            assert sec_spec.loader is not None
+            sec_spec.loader.exec_module(sec_mod)
+
+            go_app = ws / "go-target"
+            (go_app / "handlers").mkdir(parents=True)
+            (go_app / "handlers" / "invoices.go").write_text(
+                'package handlers\nfunc List() { db.Query("SELECT id FROM invoices") }\n',
+                encoding="utf-8",
+            )
+            scan_res = sec_mod.scan_target(go_app, "go", audit_inventory_json=out_dir / "inventory.json")
+            rules = [w["rule"] for w in scan_res["advisory_warnings"]]
+            self.assertIn("tenant_scope_missing", rules)
+
 
 if __name__ == "__main__":
     unittest.main()
