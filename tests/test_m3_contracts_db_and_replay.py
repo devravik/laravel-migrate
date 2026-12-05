@@ -1,0 +1,187 @@
+"""Tests for M3 behaviour capture, database continuity/deltas, and differential replay."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sqlite3
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_module(name: str, rel_path: str):
+    spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+capture_mod = _load_module("behaviour_capture", "engine/behaviour-capture/capture.py")
+db_mod = _load_module("db_comparator", "engine/database-comparator/compare_database.py")
+runner_mod = _load_module("diff_runner", "engine/differential-runner/runner.py")
+
+
+class _MockServerHandler(BaseHTTPRequestHandler):
+    mode = "source"
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/api/orders":
+            payload = {
+                "data": [{"id": 1 if self.mode == "source" else 99, "total": 42, "created_at": "2026-01-01"}],
+                "count": 1,
+            }
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Set-Cookie", "laravel_session=TOP_SECRET_COOKIE")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if self.path == "/old-home":
+            self.send_response(302)
+            self.send_header("Location", "/dashboard")
+            self.end_headers()
+            return
+
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path == "/api/orders":
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b"{}"
+            req_json = json.loads(raw.decode("utf-8"))
+            if not req_json.get("sku"):
+                err = {"message": "Validation error", "errors": {"sku": ["required"], "qty": ["min"]}}
+                body = json.dumps(err).encode("utf-8")
+                self.send_response(422)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+        self.send_response(201)
+        self.end_headers()
+
+
+def _init_sqlite_db(path: Path, extra_col: bool = False) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        cols = "id INTEGER PRIMARY KEY, sku TEXT NOT NULL, qty INTEGER NOT NULL, updated_at TEXT"
+        if extra_col:
+            cols += ", note TEXT"
+        conn.execute(f"CREATE TABLE orders ({cols})")
+        conn.execute("INSERT INTO orders (id, sku, qty, updated_at) VALUES (1, 'SKU-1', 2, '2026-01-01')")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestM3ContractsDbAndReplay(unittest.TestCase):
+    def test_live_http_capture_and_differential_replay(self) -> None:
+        class SourceHandler(_MockServerHandler):
+            mode = "source"
+
+        class TargetHandler(_MockServerHandler):
+            mode = "target"
+
+        src_srv = ThreadingHTTPServer(("127.0.0.1", 0), SourceHandler)
+        tgt_srv = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        src_thread = threading.Thread(target=src_srv.serve_forever, daemon=True)
+        tgt_thread = threading.Thread(target=tgt_srv.serve_forever, daemon=True)
+        src_thread.start()
+        tgt_thread.start()
+
+        try:
+            src_url = f"http://127.0.0.1:{src_srv.server_port}"
+            tgt_url = f"http://127.0.0.1:{tgt_srv.server_port}"
+            with tempfile.TemporaryDirectory() as tmp:
+                contracts_dir = Path(tmp) / "contracts"
+
+                capture_mod.capture_http_scenario(
+                    src_url,
+                    {"contract_id": "orders.index.v1", "method": "GET", "uri": "/api/orders"},
+                    contracts_dir,
+                )
+                capture_mod.capture_http_scenario(
+                    src_url,
+                    {"contract_id": "home.redirect.v1", "method": "GET", "uri": "/old-home"},
+                    contracts_dir,
+                )
+                capture_mod.capture_http_scenario(
+                    src_url,
+                    {
+                        "contract_id": "orders.invalid.v1",
+                        "method": "POST",
+                        "uri": "/api/orders",
+                        "json_body": {},
+                    },
+                    contracts_dir,
+                )
+
+                # Verify Set-Cookie secret was redacted in stored contract
+                saved_text = (contracts_dir / "orders.index.v1.json").read_text(encoding="utf-8")
+                self.assertNotIn("TOP_SECRET_COOKIE", saved_text)
+
+                diff_out = Path(tmp) / "verification" / "differential-results.json"
+                summary = runner_mod.replay_all(contracts_dir, tgt_url, diff_out)
+                self.assertEqual(summary["overall_status"], "verified")
+                self.assertEqual(summary["total"], 3)
+                self.assertTrue(diff_out.is_file())
+        finally:
+            src_srv.shutdown()
+            tgt_srv.shutdown()
+            src_srv.server_close()
+            tgt_srv.server_close()
+
+    def test_sqlite_schema_continuity_and_delta_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            src_db = ws / "src.sqlite"
+            tgt_db = ws / "tgt.sqlite"
+            _init_sqlite_db(src_db)
+            _init_sqlite_db(tgt_db)
+
+            src_before = db_mod.snapshot_sqlite(src_db)
+            tgt_before = db_mod.snapshot_sqlite(tgt_db)
+            self.assertTrue(db_mod.compare_schemas(src_before["schema"], tgt_before["schema"])["compatible"])
+
+            # Apply identical logical insert with different updated_at timestamp
+            for db_file, ts in ((src_db, "2026-02-01"), (tgt_db, "2026-02-02")):
+                conn = sqlite3.connect(db_file)
+                conn.execute(
+                    "INSERT INTO orders (id, sku, qty, updated_at) VALUES (2, 'SKU-2', 5, ?)",
+                    (ts,),
+                )
+                conn.commit()
+                conn.close()
+
+            src_after = db_mod.snapshot_sqlite(src_db)
+            tgt_after = db_mod.snapshot_sqlite(tgt_db)
+            delta_cmp = db_mod.compare_deltas(
+                db_mod.compute_delta(src_before, src_after),
+                db_mod.compute_delta(tgt_before, tgt_after),
+            )
+            self.assertTrue(delta_cmp["parity"])
+
+            # Introduce schema drift on another DB and confirm detection
+            drifted_db = ws / "drifted.sqlite"
+            _init_sqlite_db(drifted_db, extra_col=True)
+            drifted_snap = db_mod.snapshot_sqlite(drifted_db)
+            schema_cmp = db_mod.compare_schemas(src_before["schema"], drifted_snap["schema"])
+            self.assertFalse(schema_cmp["compatible"])
+            self.assertIn("orders", schema_cmp["table_diffs"])
+
+
+if __name__ == "__main__":
+    unittest.main()
