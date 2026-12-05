@@ -1000,6 +1000,48 @@ def verify_deployment_runtime(
     }
 
 
+def verify_cutover_rehearsal(
+    target_dir: Path,
+    pending_php_jobs: int = 0,
+    queue_bridge_enabled: bool = False,
+    sequence_check_passed: bool = True,
+    backup_verified: bool = True,
+) -> dict[str, Any]:
+    """M29: Validate rolling cutover readiness, queue drain/bridge safety, sequence sync & rollback artifacts."""
+    root = target_dir.resolve()
+    dep_dir = root / "deployment"
+    has_rollback = (dep_dir / "rollback.md").is_file()
+    has_checklist = (dep_dir / "cutover-checklist.md").is_file()
+    queue_safe = (pending_php_jobs == 0) or queue_bridge_enabled
+
+    blockers: list[str] = []
+    if not has_rollback:
+        blockers.append("missing deployment/rollback.md runbook")
+    if not has_checklist:
+        blockers.append("missing deployment/cutover-checklist.md")
+    if not backup_verified:
+        blockers.append("backup restoration not verified on staging")
+    if not sequence_check_passed:
+        blockers.append("target auto-increment/sequence state lags behind source database")
+    if not queue_safe:
+        blockers.append(
+            f"{pending_php_jobs} pending PHP-serialized queue jobs remain without drain or bridge"
+        )
+
+    ready = len(blockers) == 0
+    return {
+        "cutover_ready": ready,
+        "status": "verified" if ready else "blocked",
+        "has_rollback_runbook": has_rollback,
+        "has_cutover_checklist": has_checklist,
+        "pending_php_jobs": pending_php_jobs,
+        "queue_bridge_enabled": queue_bridge_enabled,
+        "sequence_check_passed": sequence_check_passed,
+        "backup_verified": backup_verified,
+        "blockers": blockers,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate or verify target deployment artifacts.")
     sub = parser.add_subparsers(dest="command", required=True)

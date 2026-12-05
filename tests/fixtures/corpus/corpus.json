@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "fixtures": [
+    {
+      "id": "laravel-api-shop",
+      "description": "API e-commerce backend with Sanctum auth, orders transactions, validation & Stripe billing",
+      "composer": {
+        "php": "^8.3",
+        "laravel/framework": "^12.0",
+        "laravel/sanctum": "^4.0",
+        "laravel/cashier": "^15.0"
+      },
+      "env": "DB_CONNECTION=pgsql\nQUEUE_CONNECTION=database\n",
+      "routes": {
+        "routes/api.php": "<?php\nRoute::middleware('auth:sanctum')->group(function () {\n  Route::apiResource('/orders', OrderController::class);\n});\n"
+      },
+      "migrations": {
+        "2024_01_01_000001_create_orders_table.php": "<?php\nSchema::create('orders', function ($t) { $t->id(); $t->foreignId('user_id'); $t->decimal('total', 10, 2); $t->timestamps(); });\n"
+      },
+      "files": {
+        "app/Services/CheckoutService.php": "<?php\n// Stripe PaymentIntent timeout retry Idempotency-Key\n$pi = PaymentIntent::create([]);\n"
+      },
+      "expected": {
+        "tables": ["orders"],
+        "min_routes": 5,
+        "integration_categories": ["payment"],
+        "plan_features_include": ["database_migrations", "orders"]
+      }
+    },
+    {
+      "id": "laravel-saas",
+      "description": "Multi-tenant SaaS with Spatie RBAC, webhooks, queues & scoped models",
+      "composer": {
+        "php": "^8.3",
+        "laravel/framework": "^12.0",
+        "spatie/laravel-multitenancy": "^3.0",
+        "spatie/laravel-permission": "^6.0",
+        "spatie/laravel-webhook-server": "^3.0"
+      },
+      "env": "DB_CONNECTION=pgsql\nQUEUE_CONNECTION=redis\n",
+      "routes": {
+        "routes/api.php": "<?php\nRoute::post('/webhooks/billing', WebhookController::class);\n"
+      },
+      "migrations": {
+        "2024_01_01_000001_create_workspaces_table.php": "<?php\nSchema::create('workspaces', function ($t) { $t->id(); $t->string('slug'); });\n"
+      },
+      "files": {
+        "app/Models/User.php": "<?php\nclass User { use HasRoles; }\n",
+        "app/Models/Invoice.php": "<?php\nclass Invoice { protected $fillable = ['workspace_id']; }\n",
+        "app/Jobs/DispatchWebhookJob.php": "<?php\nclass DispatchWebhookJob implements ShouldQueue { public $queue = 'webhooks'; }\n"
+      },
+      "expected": {
+        "tables": ["workspaces"],
+        "multi_tenancy_detected": true,
+        "plan_features_include": ["multi_tenancy", "roles_permissions", "webhooks"]
+      }
+    },
+    {
+      "id": "laravel-admin",
+      "description": "Inertia + Vite dashboard with encrypted settings, sessions, uploads & CSV exports",
+      "composer": {
+        "php": "^8.3",
+        "laravel/framework": "^12.0",
+        "inertiajs/inertia-laravel": "^2.0"
+      },
+      "package_json": {
+        "dependencies": {
+          "@inertiajs/react": "^2.0.0",
+          "vite": "^6.0.0"
+        }
+      },
+      "env": "DB_CONNECTION=mysql\nSESSION_DRIVER=database\n",
+      "routes": {
+        "routes/web.php": "<?php\nRoute::get('/admin/exports', ExportController::class);\n"
+      },
+      "migrations": {
+        "2024_01_01_000001_create_settings_table.php": "<?php\nSchema::create('settings', function ($t) { $t->id(); $t->text('secret_token'); });\n"
+      },
+      "files": {
+        "app/Models/Setting.php": "<?php\nclass Setting { protected $casts = ['secret_token' => 'encrypted']; }\n",
+        "resources/js/pages/Admin.tsx": "export default function Admin() { return null; }\n"
+      },
+      "expected": {
+        "tables": ["settings"],
+        "primary_frontend": "inertia",
+        "plan_features_include": ["frontend_inertia", "data_compatibility"]
+      }
+    },
+    {
+      "id": "laravel-heavy-queue",
+      "description": "High-volume background processing app with multiple queues, events, mailables & scheduler",
+      "composer": {
+        "php": "^8.3",
+        "laravel/framework": "^12.0"
+      },
+      "env": "DB_CONNECTION=pgsql\nQUEUE_CONNECTION=redis\n",
+      "routes": {
+        "routes/console.php": "<?php\nSchedule::command('reports:daily')->daily();\n"
+      },
+      "migrations": {
+        "2024_01_01_000001_create_jobs_table.php": "<?php\nSchema::create('jobs', function ($t) { $t->id(); $t->string('queue'); });\n"
+      },
+      "files": {
+        "app/Jobs/HeavyReportJob.php": "<?php\nclass HeavyReportJob implements ShouldQueue { public $queue = 'reports'; }\n",
+        "app/Mail/DailySummaryMail.php": "<?php\nclass DailySummaryMail extends Mailable {}\n",
+        "app/Console/Commands/DailyReportCommand.php": "<?php\nclass DailyReportCommand { protected $signature = 'reports:daily'; }\n"
+      },
+      "expected": {
+        "tables": ["jobs"],
+        "plan_features_include": ["console", "scheduler", "notifications_mail"]
+      }
+    },
+    {
+      "id": "laravel-integration",
+      "description": "Service-heavy app integrating S3 storage, Socialite OAuth, Mailgun & Scout/MeiliSearch",
+      "composer": {
+        "php": "^8.3",
+        "laravel/framework": "^12.0",
+        "laravel/socialite": "^5.0",
+        "laravel/scout": "^10.0",
+        "league/flysystem-aws-s3-v3": "^3.0"
+      },
+      "env": "DB_CONNECTION=pgsql\nFILESYSTEM_DISK=s3\n",
+      "routes": {
+        "routes/web.php": "<?php\nRoute::get('/auth/github', fn() => Socialite::driver('github')->redirect());\n"
+      },
+      "migrations": {
+        "2024_01_01_000001_create_assets_table.php": "<?php\nSchema::create('assets', function ($t) { $t->id(); $t->string('s3_key'); });\n"
+      },
+      "files": {
+        "config/filesystems.php": "<?php\nreturn [\n  'disks' => [\n    's3' => ['driver' => 's3'],\n  ],\n];\n",
+        "app/Services/StorageSync.php": "<?php\nStorage::disk('s3')->put('a.txt', '1');\n// MeiliSearch index timeout=5 retry=2\n$s = new MeiliSearch();\n"
+      },
+      "expected": {
+        "tables": ["assets"],
+        "integration_categories": ["oauth", "search", "storage"],
+        "plan_features_include": ["storage"]
+      }
+    },
+    {
+      "id": "laravel-legacy",
+      "description": "Older Laravel codebase using custom service providers, DB::raw queries & polymorphic relations",
+      "composer": {
+        "php": "^8.1",
+        "laravel/framework": "^10.0"
+      },
+      "env": "DB_CONNECTION=mysql\n",
+      "routes": {
+        "routes/api/v1/legacy.php": "<?php\nRoute::get('/legacy-items', [LegacyCtrl::class, 'index']);\n"
+      },
+      "migrations": {
+        "2020_01_01_000001_create_notes_table.php": "<?php\nSchema::create('notes', function ($t) { $t->id(); $t->morphs('noteable'); $t->softDeletes(); });\n"
+      },
+      "files": {
+        "app/Services/LegacyQuery.php": "<?php\n$rows = DB::select(DB::raw('SELECT * FROM notes'));\n"
+      },
+      "expected": {
+        "tables": ["notes"],
+        "raw_sql_min": 1,
+        "min_routes": 1
+      }
+    }
+  ]
+}

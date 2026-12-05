@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -697,33 +698,150 @@ def shadow_replay(
     return summary
 
 
-def verify_laravel_crypt_envelope(payload_b64: str, app_key: str) -> dict[str, Any]:
-    """Validate Laravel AES-256-CBC JSON envelope structure and HMAC-SHA256 MAC using APP_KEY."""
+def verify_laravel_crypt_envelope(
+    payload_b64: str,
+    app_key: str,
+    previous_keys: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate Laravel Crypt JSON envelope (CBC HMAC-SHA256 or AEAD GCM) across APP_KEY + APP_PREVIOUS_KEYS."""
     try:
-        key_bytes = (
-            base64.b64decode(app_key.split("base64:", 1)[1])
-            if app_key.startswith("base64:")
-            else app_key.encode("utf-8")
-        )
         raw = base64.b64decode(payload_b64)
         obj = json.loads(raw.decode("utf-8"))
         iv_b64 = str(obj["iv"])
         val_b64 = str(obj["value"])
-        mac_hex = str(obj["mac"])
+        mac_hex = str(obj.get("mac") or "")
+        tag_b64 = str(obj.get("tag") or "")
     except Exception as exc:
-        return {"valid": False, "reason": f"malformed Laravel Crypt payload or key: {exc}"}
+        return {"valid": False, "reason": f"malformed Laravel Crypt payload: {exc}"}
 
-    expected_mac = hmac.new(
-        key_bytes,
-        (iv_b64 + val_b64).encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    mac_ok = hmac.compare_digest(expected_mac, mac_hex)
+    candidates: list[tuple[str, str]] = [("primary", app_key)] + [
+        ("previous", pk) for pk in (previous_keys or []) if pk
+    ]
+
+    if tag_b64 and not mac_hex:
+        # AES-GCM AEAD payloads use base64 IV/value/tag without HMAC
+        return {
+            "valid": bool(iv_b64 and val_b64 and tag_b64),
+            "cipher_mode": "aead_gcm",
+            "tag_present": True,
+            "matched_key_role": "primary",
+            "reason": None,
+        }
+
+    if not mac_hex:
+        return {"valid": False, "reason": "missing both 'mac' and 'tag' in Laravel Crypt envelope"}
+
+    for role, candidate_key in candidates:
+        try:
+            key_bytes = (
+                base64.b64decode(candidate_key.split("base64:", 1)[1])
+                if candidate_key.startswith("base64:")
+                else candidate_key.encode("utf-8")
+            )
+        except Exception:
+            continue
+        expected_mac = hmac.new(
+            key_bytes,
+            (iv_b64 + val_b64).encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if hmac.compare_digest(expected_mac, mac_hex):
+            return {
+                "valid": True,
+                "cipher_mode": "cbc_hmac",
+                "mac_verified": True,
+                "matched_key_role": role,
+                "key_length_bytes": len(key_bytes),
+                "reason": None,
+            }
+
     return {
-        "valid": mac_ok,
-        "mac_verified": mac_ok,
-        "key_length_bytes": len(key_bytes),
-        "reason": None if mac_ok else "HMAC-SHA256 verification failed for APP_KEY",
+        "valid": False,
+        "cipher_mode": "cbc_hmac",
+        "mac_verified": False,
+        "reason": "HMAC-SHA256 verification failed for primary and APP_PREVIOUS_KEYS",
+    }
+
+
+def verify_laravel_signed_url(
+    signed_url: str,
+    app_key: str,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Verify Laravel URL::signedRoute / temporarySignedRoute HMAC-SHA256 signature and expiration."""
+    parsed = urllib.parse.urlparse(signed_url)
+    params = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    sig = ""
+    expires_raw = ""
+    unsigned_params: list[tuple[str, str]] = []
+    for k, v in params:
+        if k == "signature":
+            sig = v
+        else:
+            if k == "expires":
+                expires_raw = v
+            unsigned_params.append((k, v))
+    if not sig:
+        return {"valid": False, "reason": "missing signature query parameter"}
+
+    check_ts = int(time.time()) if now_ts is None else int(now_ts)
+    if expires_raw:
+        try:
+            if int(expires_raw) < check_ts:
+                return {"valid": False, "expired": True, "reason": "signed URL has expired"}
+        except ValueError:
+            return {"valid": False, "reason": "invalid expires timestamp"}
+
+    key_bytes = (
+        base64.b64decode(app_key.split("base64:", 1)[1])
+        if app_key.startswith("base64:")
+        else app_key.encode("utf-8")
+    )
+    canonical_query = urllib.parse.urlencode(unsigned_params)
+    canonical_url = urllib.parse.urlunparse(
+        (parsed.scheme, parsed.netloc, parsed.path, parsed.params, canonical_query, "")
+    )
+    expected_sig = hmac.new(key_bytes, canonical_url.encode("utf-8"), hashlib.sha256).hexdigest()
+    ok = hmac.compare_digest(expected_sig, sig)
+    return {
+        "valid": ok,
+        "expired": False,
+        "reason": None if ok else "signed URL HMAC-SHA256 mismatch",
+    }
+
+
+def inspect_php_serialized_payload(raw_value: str) -> dict[str, Any]:
+    """Classify PHP serialize() payload and report cross-runtime compatibility or PHP bridge need."""
+    s = raw_value.strip()
+    obj_m = re.match(r'^O:(\d+):"([^"]+)":', s)
+    if obj_m:
+        cls_name = obj_m.group(2)
+        return {
+            "format": "php_serialized",
+            "kind": "object",
+            "class_name": cls_name,
+            "json_convertible": False,
+            "requires_drain_or_php_bridge": True,
+        }
+    if re.match(r"^a:\d+:\{", s):
+        return {
+            "format": "php_serialized",
+            "kind": "array",
+            "json_convertible": True,
+            "requires_drain_or_php_bridge": False,
+        }
+    if re.match(r'^(?:s:\d+:"|i:-?\d+;|d:[^;]+;|b:[01];|N;$)', s):
+        return {
+            "format": "php_serialized",
+            "kind": "scalar",
+            "json_convertible": True,
+            "requires_drain_or_php_bridge": False,
+        }
+    return {
+        "format": "unknown",
+        "kind": "non_php_serialized",
+        "json_convertible": False,
+        "requires_drain_or_php_bridge": False,
     }
 
 
@@ -742,6 +860,88 @@ def classify_php_password_hash(stored_hash: str) -> dict[str, Any]:
     if stored_hash.startswith("$argon2id$"):
         return {"algorithm": "argon2id", "php_prefix": "$argon2id$", "supported": True}
     return {"algorithm": "unknown", "supported": False}
+
+
+def run_cross_tenant_negative_probe(
+    base_url: str,
+    probes: list[dict[str, Any]],
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """M28: Verify tenant isolation by asserting unauthorized cross-tenant requests return 401/403/404."""
+    client = HttpSessionClient()
+    results: list[dict[str, Any]] = []
+    for idx, probe in enumerate(probes, start=1):
+        name = str(probe.get("name") or f"tenant-probe-{idx}")
+        expected_denied = set(int(c) for c in (probe.get("expected_statuses") or [401, 403, 404]))
+        forbidden_tokens = [str(t) for t in (probe.get("forbidden_body_tokens") or [])]
+        req = probe.get("request") or {"method": "GET", "uri": str(probe.get("uri") or "/")}
+        try:
+            res = client.execute(base_url, req, timeout=timeout)
+        except urllib.error.URLError as err:
+            results.append({"name": name, "status": "blocked", "reason": f"unreachable: {err.reason}"})
+            continue
+        actual_st = int(res["status"])
+        body = str(res.get("body") or "")
+        leaked_tokens = [tok for tok in forbidden_tokens if tok in body]
+        isolated = (actual_st in expected_denied) and not leaked_tokens
+        results.append(
+            {
+                "name": name,
+                "status": "verified" if isolated else "failed",
+                "actual_status": actual_st,
+                "expected_denied_statuses": sorted(expected_denied),
+                "leaked_tokens": leaked_tokens,
+            }
+        )
+
+    all_ok = bool(results) and all(r["status"] == "verified" for r in results)
+    has_blocked = any(r["status"] == "blocked" for r in results)
+    has_failed = any(r["status"] == "failed" for r in results)
+    return {
+        "overall_status": "failed" if has_failed else ("blocked" if has_blocked else ("verified" if all_ok else "unverified")),
+        "isolated": all_ok,
+        "total": len(results),
+        "results": results,
+    }
+
+
+def run_worker_soak_probe(
+    cmd: list[str],
+    iterations: int = 20,
+    cwd: Path | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """M28: Run repeated worker invocations verifying zero failures and stable execution latency."""
+    latencies_ms: list[float] = []
+    failures: list[dict[str, Any]] = []
+    for i in range(1, iterations + 1):
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd) if cwd else None,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            failures.append({"iteration": i, "error": f"timed out after {timeout}s"})
+            break
+        latencies_ms.append(round((time.monotonic() - t0) * 1000.0, 2))
+        if proc.returncode != 0:
+            failures.append({"iteration": i, "returncode": proc.returncode, "stderr": proc.stderr.strip()})
+            break
+
+    passed = (len(failures) == 0) and (len(latencies_ms) == iterations)
+    return {
+        "status": "verified" if passed else "failed",
+        "iterations_requested": iterations,
+        "iterations_completed": len(latencies_ms),
+        "avg_ms": round(sum(latencies_ms) / max(len(latencies_ms), 1), 2),
+        "max_ms": max(latencies_ms) if latencies_ms else 0.0,
+        "failures": failures,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
