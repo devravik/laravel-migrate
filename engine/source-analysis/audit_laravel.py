@@ -1079,7 +1079,21 @@ def _parse_blueprint_operations(block: str) -> list[dict[str, Any]]:
             r"\$table->foreign\s*\(\s*['\"]([^'\"]+)['\"]\s*\)->references\s*\(\s*['\"]([^'\"]+)['\"]\s*\)->on\s*\(\s*['\"]([^'\"]+)['\"]\s*\)",
             stmt,
         ):
-            ops.append({"op": "add_fk", "from": m.group(1), "to": m.group(2), "table": m.group(3)})
+            on_del = "NO ACTION"
+            on_upd = "NO ACTION"
+            if "->cascadeOnDelete()" in stmt:
+                on_del = "CASCADE"
+            elif "->nullOnDelete()" in stmt:
+                on_del = "SET NULL"
+            elif "->restrictOnDelete()" in stmt:
+                on_del = "RESTRICT"
+            elif dm := re.search(r"->onDelete\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", stmt):
+                on_del = dm.group(1).upper()
+            if "->cascadeOnUpdate()" in stmt:
+                on_upd = "CASCADE"
+            elif um := re.search(r"->onUpdate\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", stmt):
+                on_upd = um.group(1).upper()
+            ops.append({"op": "add_fk", "from": m.group(1), "to": m.group(2), "table": m.group(3), "on_delete": on_del, "on_update": on_upd})
             continue
 
         col_m = re.search(
@@ -1132,7 +1146,21 @@ def _parse_blueprint_operations(block: str) -> list[dict[str, Any]]:
                 inferred_tbl = (ref_m.group(1) if ref_m and ref_m.group(1) else None) or (
                     col_name[:-3] + "s" if col_name.endswith("_id") else col_name + "s"
                 )
-                ops.append({"op": "add_fk", "from": col_name, "to": "id", "table": inferred_tbl})
+                on_del = "NO ACTION"
+                on_upd = "NO ACTION"
+                if "->cascadeOnDelete()" in stmt:
+                    on_del = "CASCADE"
+                elif "->nullOnDelete()" in stmt:
+                    on_del = "SET NULL"
+                elif "->restrictOnDelete()" in stmt:
+                    on_del = "RESTRICT"
+                elif dm := re.search(r"->onDelete\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", stmt):
+                    on_del = dm.group(1).upper()
+                if "->cascadeOnUpdate()" in stmt:
+                    on_upd = "CASCADE"
+                elif um := re.search(r"->onUpdate\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", stmt):
+                    on_upd = um.group(1).upper()
+                ops.append({"op": "add_fk", "from": col_name, "to": "id", "table": inferred_tbl, "on_delete": on_del, "on_update": on_upd})
     return ops
 
 
@@ -1202,13 +1230,23 @@ def parse_migration_timeline(
                     }
                     if op.get("pk") and col_name not in tbl_state["primary_key"]:
                         tbl_state["primary_key"].append(col_name)
+                    if op.get("unique"):
+                        uq_entry = {"kind": "unique", "columns": [col_name]}
+                        if uq_entry not in tbl_state["indexes"]:
+                            tbl_state["indexes"].append(uq_entry)
                 elif kind == "drop_column":
                     tbl_state["columns"].pop(op["name"], None)
                 elif kind == "rename_column":
                     if op["from"] in tbl_state["columns"]:
                         tbl_state["columns"][op["to"]] = tbl_state["columns"].pop(op["from"])
                 elif kind == "add_fk":
-                    fk = {"from": op["from"], "table": op["table"], "to": op["to"]}
+                    fk = {
+                        "from": op["from"],
+                        "table": op["table"],
+                        "to": op["to"],
+                        "on_delete": op.get("on_delete", "NO ACTION"),
+                        "on_update": op.get("on_update", "NO ACTION"),
+                    }
                     if fk not in tbl_state["foreign_keys"]:
                         tbl_state["foreign_keys"].append(fk)
                 elif kind == "add_index":
@@ -1462,6 +1500,146 @@ def inspect_external_integrations(
     return integrations
 
 
+def classify_state_boundaries(
+    database: dict[str, Any],
+    data_compatibility: dict[str, Any],
+    deep_context: dict[str, Any],
+    async_and_infra: dict[str, Any],
+    webhooks: dict[str, Any],
+    external_integrations: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Classify persistent state boundaries, compatibility formats, and rollback/cutover rules."""
+    env_meta = database.get("env_metadata") or {}
+    db_driver = str(env_meta.get("DB_CONNECTION") or "unknown")
+    session_driver = str(env_meta.get("SESSION_DRIVER") or "file")
+    queue_driver = str(env_meta.get("QUEUE_CONNECTION") or "sync")
+    cache_driver = str(env_meta.get("CACHE_STORE") or env_meta.get("CACHE_DRIVER") or "file")
+
+    boundaries: list[dict[str, Any]] = [
+        {
+            "boundary_id": "state.database_records",
+            "category": "database_records",
+            "source_format": f"{db_driver}_tables_and_migrations",
+            "source_location": "database/migrations",
+            "target_format": f"{db_driver}_tables_and_migrations",
+            "target_reads_old": True,
+            "old_reads_new": True,
+            "strategy": "preserve",
+            "rollback_implication": "Schema rollback must preserve backward-compatible columns during rolling expand-contract cutover.",
+            "verification_test": "compare_schemas + compute_delta + check_sequence_continuity",
+            "cutover_requirement": "Sequences synced >= source and zero unapproved schema/row diffs",
+        }
+    ]
+
+    if session_driver != "sync":
+        target_reads_old = session_driver in ("cookie", "jwt")
+        boundaries.append(
+            {
+                "boundary_id": "state.sessions_and_auth",
+                "category": "sessions_and_auth",
+                "source_format": f"laravel_session_{session_driver}_php_serialize",
+                "source_location": "config/session.php",
+                "target_format": "target_session_or_token_store",
+                "target_reads_old": target_reads_old,
+                "old_reads_new": False,
+                "strategy": "bridge" if session_driver in ("database", "redis") else "invalidate_with_approval",
+                "rollback_implication": "Users with target-only sessions lose session state on rollback unless shared store/bridge reads both formats.",
+                "verification_test": "authenticated workflow + signed/Sanctum token parity probe",
+                "cutover_requirement": "Either dual-read session bridge verified or session invalidation approved",
+            }
+        )
+
+    jobs = async_and_infra.get("job_details") or []
+    if jobs or queue_driver != "sync":
+        boundaries.append(
+            {
+                "boundary_id": "state.queues_and_events",
+                "category": "queues_and_events",
+                "source_format": f"laravel_queue_{queue_driver}_php_serialize",
+                "source_location": "app/Jobs",
+                "target_format": "target_json_job_payload",
+                "target_reads_old": False,
+                "old_reads_new": False,
+                "strategy": "drain",
+                "rollback_implication": "Target-enqueued JSON jobs cannot be unserialized by legacy PHP workers during rollback without a bridge.",
+                "verification_test": "inspect_php_serialized_payload + verify_cutover_rehearsal(pending_php_jobs=0)",
+                "cutover_requirement": "Drain pending PHP serialized jobs to 0 or enable explicit queue bridge",
+            }
+        )
+
+    dc_warnings = " ".join(str(w) for w in (data_compatibility.get("warnings") or []))
+    if "Crypt" in dc_warnings or "encrypted" in dc_warnings.lower():
+        boundaries.append(
+            {
+                "boundary_id": "state.crypt_encrypted_fields",
+                "category": "database_records",
+                "source_format": "laravel_crypt_aes_cbc_or_gcm_envelope",
+                "source_location": "APP_KEY / APP_PREVIOUS_KEYS",
+                "target_format": "compatible_crypt_envelope",
+                "target_reads_old": True,
+                "old_reads_new": True,
+                "strategy": "preserve",
+                "rollback_implication": "Re-encrypted rows with a target-only key break PHP rollback unless shared via APP_PREVIOUS_KEYS.",
+                "verification_test": "verify_laravel_crypt_envelope (bidirectional PHP & target keys)",
+                "cutover_requirement": "Share active & previous APP_KEY secrets identically across both runtimes",
+            }
+        )
+
+    if cache_driver != "array":
+        boundaries.append(
+            {
+                "boundary_id": "state.cache_and_redis",
+                "category": "cache_and_redis",
+                "source_format": f"laravel_cache_{cache_driver}",
+                "source_location": "config/cache.php",
+                "target_format": "target_json_cache",
+                "target_reads_old": False,
+                "old_reads_new": False,
+                "strategy": "invalidate_with_approval",
+                "rollback_implication": "Cache keys using PHP serialize() cause decode errors on rollback if key prefix collides.",
+                "verification_test": "namespace_prefix_isolation_check",
+                "cutover_requirement": "Use distinct target cache key prefix or flush cache at cutover",
+            }
+        )
+
+    disks = async_and_infra.get("storage_disks") or []
+    if disks:
+        boundaries.append(
+            {
+                "boundary_id": "state.files_and_object_storage",
+                "category": "files_and_object_storage",
+                "source_format": "flysystem_disk_paths",
+                "source_location": "config/filesystems.php",
+                "target_format": "shared_local_or_s3_paths",
+                "target_reads_old": True,
+                "old_reads_new": True,
+                "strategy": "preserve",
+                "rollback_implication": "Uploaded objects in target remain readable by PHP as long as object key paths stay identical.",
+                "verification_test": "upload/download parity + path preservation check",
+                "cutover_requirement": "Preserve disk roots/buckets and signed download paths",
+            }
+        )
+
+    if external_integrations or (webhooks.get("inbound_routes") or []):
+        boundaries.append(
+            {
+                "boundary_id": "state.external_integrations",
+                "category": "external_integrations",
+                "source_format": "webhook_hmac_and_provider_callbacks",
+                "source_location": "config/services.php",
+                "target_format": "constant_time_hmac_and_idempotent_callbacks",
+                "target_reads_old": True,
+                "old_reads_new": True,
+                "strategy": "preserve",
+                "rollback_implication": "Duplicate webhook/payment callbacks during cutover require idempotency key preservation.",
+                "verification_test": "webhook HMAC signature + idempotent replay contract",
+                "cutover_requirement": "Sandbox credentials tested and webhook secrets unchanged",
+            }
+        )
+
+    return boundaries
+
+
 def audit_laravel_app(
     source_dir: Path,
     output_dir: Path | None = None,
@@ -1496,6 +1674,9 @@ def audit_laravel_app(
     test_cases = inspect_test_cases(src)
     runtime_reconciliation = reconcile_source_and_runtime(static_routes, runtime_info, test_cases)
     external_integrations = inspect_external_integrations(src, packages, database.get("env_keys_present"))
+    state_compatibility = classify_state_boundaries(
+        database, data_compatibility, deep_context, async_and_infra, webhooks, external_integrations
+    )
 
     inventory = {
         "source_path": str(src),
@@ -1544,6 +1725,7 @@ def audit_laravel_app(
         "runtime_info": runtime_info,
         "runtime_reconciliation": runtime_reconciliation,
         "external_integrations": external_integrations,
+        "state_compatibility": state_compatibility,
         "tests": {
             "feature": _list_php_files(src, "tests/Feature"),
             "unit": _list_php_files(src, "tests/Unit"),
@@ -1577,6 +1759,7 @@ def audit_laravel_app(
         "raw_sql_files": len(deep_context["raw_sql_and_db_objects"]),
         "multi_tenancy_detected": tenancy_and_databases["multi_tenancy"]["detected"],
         "database_connections": len(tenancy_and_databases["database_connections"]["configured_connections"]),
+        "state_boundaries": len(state_compatibility),
         "feature_tests": len(inventory["tests"]["feature"]),
         "unit_tests": len(inventory["tests"]["unit"]),
         "test_cases": len(test_cases),

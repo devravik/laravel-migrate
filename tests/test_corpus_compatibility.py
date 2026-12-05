@@ -106,6 +106,24 @@ class TestCompatibilityCorpusAndDeepParity(unittest.TestCase):
                     ledger = report_mod.build_compatibility_ledger(ws)
                     self.assertGreaterEqual(ledger["summary"]["total_entries"], 1)
 
+                    state_bounds = inv.get("state_compatibility") or []
+                    self.assertTrue(any(b["category"] == "database_records" for b in state_bounds))
+                    for b in state_bounds:
+                        for req_key in (
+                            "boundary_id",
+                            "source_format",
+                            "target_format",
+                            "target_reads_old",
+                            "old_reads_new",
+                            "strategy",
+                            "rollback_implication",
+                            "verification_test",
+                            "cutover_requirement",
+                        ):
+                            self.assertIn(req_key, b)
+                    rep = report_mod.build_parity_report(ws)
+                    self.assertEqual(len(rep["state_compatibility"]), len(state_bounds))
+
     def test_m26_crypt_key_rotation_gcm_signed_url_and_php_serialize(self) -> None:
         old_raw = b"oldkey01234567890123456789012345"
         new_raw = b"newkey01234567890123456789012345"

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 
-DEFAULT_VOLATILE_COLS = ("created_at", "updated_at")
+DEFAULT_VOLATILE_COLS: tuple[str, ...] = ()
 IGNORED_SQLITE_TABLES = {"sqlite_sequence"}
 
 
@@ -461,25 +461,239 @@ def compute_delta(
     return deltas
 
 
+def _values_equal_with_policy(
+    col_key: str,
+    s_val: Any,
+    t_val: Any,
+    policy: dict[str, Any],
+    applied_policies: list[dict[str, Any]],
+    policy_errors: list[str],
+) -> bool:
+    mode = str(policy.get("mode") or "exact").strip().lower()
+    reason = str(policy.get("reason") or "").strip()
+    if mode not in {"exact", "tolerance", "deterministic", "ignored"}:
+        policy_errors.append(f"{col_key}: unsupported column policy mode '{mode}'")
+        return s_val == t_val
+
+    if mode == "ignored":
+        if not reason:
+            policy_errors.append(f"{col_key}: 'ignored' policy requires a non-empty 'reason'")
+            return False
+        applied_policies.append({"column": col_key, "mode": mode, "reason": reason})
+        return True
+
+    if mode == "tolerance":
+        if "max_delta" not in policy:
+            policy_errors.append(f"{col_key}: 'tolerance' policy requires numeric 'max_delta'")
+            return False
+        try:
+            max_delta = float(policy["max_delta"])
+            ok = abs(float(s_val) - float(t_val)) <= max_delta
+        except (TypeError, ValueError):
+            ok = False
+        applied_policies.append({"column": col_key, "mode": mode, "max_delta": policy["max_delta"], "reason": reason or "numeric tolerance"})
+        return ok
+
+    if mode == "deterministic":
+        pattern = str(policy.get("pattern") or "").strip()
+        if pattern:
+            rx = re.compile(pattern)
+            ok = s_val is not None and t_val is not None and bool(rx.search(str(s_val))) and bool(rx.search(str(t_val)))
+        else:
+            ok = (s_val is None and t_val is None) or (s_val is not None and t_val is not None and str(s_val) != "" and str(t_val) != "")
+        applied_policies.append({"column": col_key, "mode": mode, "pattern": pattern or None, "reason": reason or "deterministic generated value"})
+        return ok
+
+    return s_val == t_val
+
+
+def _rows_equal_with_policies(
+    tbl: str,
+    s_row: Any,
+    t_row: Any,
+    column_policies: dict[str, dict[str, Any]],
+    applied_policies: list[dict[str, Any]],
+    policy_errors: list[str],
+) -> bool:
+    if not isinstance(s_row, dict) or not isinstance(t_row, dict):
+        return s_row == t_row
+    all_cols = sorted(set(s_row.keys()) | set(t_row.keys()))
+    for col in all_cols:
+        col_key = f"{tbl}.{col}"
+        if col_key in column_policies:
+            if not _values_equal_with_policy(
+                col_key, s_row.get(col), t_row.get(col), column_policies[col_key], applied_policies, policy_errors
+            ):
+                return False
+        elif s_row.get(col) != t_row.get(col):
+            return False
+    return True
+
+
+def _table_deltas_equal_with_policies(
+    tbl: str,
+    s_tbl: dict[str, Any],
+    t_tbl: dict[str, Any],
+    column_policies: dict[str, dict[str, Any]],
+    applied_policies: list[dict[str, Any]],
+    policy_errors: list[str],
+) -> bool:
+    for op in ("inserted", "deleted"):
+        s_list = s_tbl.get(op) or []
+        t_list = t_tbl.get(op) or []
+        if len(s_list) != len(t_list):
+            return False
+        for sr, tr in zip(s_list, t_list):
+            if not _rows_equal_with_policies(tbl, sr, tr, column_policies, applied_policies, policy_errors):
+                return False
+    s_upd = s_tbl.get("updated") or []
+    t_upd = t_tbl.get("updated") or []
+    if len(s_upd) != len(t_upd):
+        return False
+    for su, tu in zip(s_upd, t_upd):
+        if su.get("key") != tu.get("key"):
+            return False
+        if not _rows_equal_with_policies(tbl, su.get("before"), tu.get("before"), column_policies, applied_policies, policy_errors):
+            return False
+        if not _rows_equal_with_policies(tbl, su.get("after"), tu.get("after"), column_policies, applied_policies, policy_errors):
+            return False
+    return True
+
+
 def compare_deltas(
     source_delta: dict[str, Any],
     target_delta: dict[str, Any],
+    column_policies: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Verify whether target DB transitions match source PHP DB transitions."""
+    """Verify whether target DB transitions match source PHP DB transitions strictly or via explicit column policies."""
+    policies = column_policies or {}
     all_tables = sorted(set(source_delta.keys()) | set(target_delta.keys()))
     discrepancies: dict[str, Any] = {}
+    applied_policies: list[dict[str, Any]] = []
+    policy_errors: list[str] = []
 
     for tbl in all_tables:
         s_tbl = source_delta.get(tbl, {"inserted": [], "updated": [], "deleted": []})
         t_tbl = target_delta.get(tbl, {"inserted": [], "updated": [], "deleted": []})
-        if s_tbl != t_tbl:
+        if policies:
+            matched = _table_deltas_equal_with_policies(tbl, s_tbl, t_tbl, policies, applied_policies, policy_errors)
+        else:
+            matched = s_tbl == t_tbl
+        if not matched:
             discrepancies[tbl] = {"source": s_tbl, "target": t_tbl}
 
+    # Deduplicate applied_policies deterministically
+    unique_applied = list({json.dumps(p, sort_keys=True): p for p in applied_policies}.values())
+
     return {
-        "parity": len(discrepancies) == 0,
+        "parity": len(discrepancies) == 0 and len(policy_errors) == 0,
         "tables_compared": all_tables,
         "discrepancies": discrepancies,
+        "applied_column_policies": unique_applied,
+        "policy_errors": policy_errors,
     }
+
+
+def _map_canonical_type_to_postgres(col_name: str, col_type: str, is_pk: bool, auto_inc: bool = False) -> str:
+    t = col_type.upper().strip()
+    if is_pk and (auto_inc or t in {"BIGINT", "INTEGER", "INT"} and col_name == "id"):
+        return "BIGSERIAL"
+    if t in {"STRING", "VARCHAR"}:
+        return "VARCHAR(255)"
+    if t.startswith("VARCHAR") or t.startswith("NUMERIC") or t.startswith("DECIMAL"):
+        return t.replace("DECIMAL", "NUMERIC")
+    if t in {"TIMESTAMP", "DATETIME"}:
+        return "TIMESTAMPTZ"
+    if t in {"BLOB", "BINARY", "BYTEA"}:
+        return "BYTEA"
+    if t in {"BOOLEAN", "BOOL"}:
+        return "BOOLEAN"
+    if t in {"INTEGER", "BIGINT", "TEXT", "JSON", "JSONB", "UUID"}:
+        return t
+    return t or "TEXT"
+
+
+def generate_postgres_ddl_from_effective_schema(
+    effective_schema: dict[str, Any],
+    include_migrations_table: bool = True,
+) -> dict[str, Any]:
+    """Generate PostgreSQL DDL statements from audited Laravel migration effective_schema."""
+    stmts: list[str] = []
+    if include_migrations_table and "migrations" not in effective_schema:
+        stmts.append(
+            "CREATE TABLE IF NOT EXISTS migrations ("
+            "id SERIAL PRIMARY KEY, "
+            "migration VARCHAR(255) NOT NULL, "
+            "batch INTEGER NOT NULL"
+            ");"
+        )
+
+    # Order referenced tables before dependents when possible
+    table_names = [t for t in effective_schema.keys() if not t.startswith("__")]
+    deps: dict[str, set[str]] = {}
+    for tbl in table_names:
+        deps[tbl] = {
+            str(fk.get("table"))
+            for fk in (effective_schema[tbl].get("foreign_keys") or [])
+            if fk.get("table") in table_names and fk.get("table") != tbl
+        }
+    ordered: list[str] = []
+    remaining = set(table_names)
+    while remaining:
+        ready = sorted(t for t in remaining if not (deps[t] & remaining))
+        if not ready:
+            ready = sorted(remaining)
+        ordered.extend(ready)
+        remaining -= set(ready)
+
+    for tbl in ordered:
+        meta = effective_schema[tbl] or {}
+        cols = meta.get("columns") or {}
+        pks = list(meta.get("primary_key") or [])
+        col_defs: list[str] = []
+        for col_name, cmeta in cols.items():
+            is_pk = col_name in pks and len(pks) == 1
+            pg_type = _map_canonical_type_to_postgres(
+                col_name,
+                str(cmeta.get("type") or "TEXT"),
+                is_pk=is_pk,
+                auto_inc=bool(cmeta.get("autoincrement") or (is_pk and col_name == "id")),
+            )
+            notnull = " NOT NULL" if cmeta.get("notnull") or col_name in pks else ""
+            default_val = cmeta.get("default")
+            default_sql = f" DEFAULT {default_val}" if default_val is not None else ""
+            col_defs.append(f'"{col_name}" {pg_type}{notnull}{default_sql}')
+
+        if pks:
+            pk_cols = ", ".join(f'"{c}"' for c in pks)
+            col_defs.append(f"PRIMARY KEY ({pk_cols})")
+
+        for fk in meta.get("foreign_keys") or []:
+            src_cols = fk.get("columns") or ([fk["from"]] if fk.get("from") else [])
+            ref_cols = fk.get("referenced_columns") or ([fk["to"]] if fk.get("to") else [])
+            if src_cols and ref_cols and fk.get("table"):
+                src_list = ", ".join(f'"{c}"' for c in src_cols)
+                ref_list = ", ".join(f'"{c}"' for c in ref_cols)
+                on_upd = str(fk.get("on_update") or "NO ACTION")
+                on_del = str(fk.get("on_delete") or "NO ACTION")
+                col_defs.append(
+                    f'FOREIGN KEY ({src_list}) REFERENCES "{fk["table"]}" ({ref_list}) '
+                    f"ON UPDATE {on_upd} ON DELETE {on_del}"
+                )
+
+        stmts.append(f'CREATE TABLE "{tbl}" ({", ".join(col_defs)});')
+
+        for idx in meta.get("indexes") or []:
+            is_unique = bool(idx.get("unique") or idx.get("kind") == "unique")
+            suffix = "unique" if is_unique else "idx"
+            idx_name = idx.get("name") or f"{tbl}_{'_'.join(idx.get('columns') or ['idx'])}_{suffix}"
+            uniq = "UNIQUE " if is_unique else ""
+            idx_cols = ", ".join(f'"{c}"' for c in (idx.get("columns") or []))
+            if idx_cols:
+                where_part = f" WHERE {idx['where']}" if idx.get("where") else ""
+                stmts.append(f'CREATE {uniq}INDEX "{idx_name}" ON "{tbl}" ({idx_cols}){where_part};')
+
+    return {"sql_statements": stmts, "ddl_sql": "\n".join(stmts) + "\n"}
 
 
 def _strip_ident(raw: str) -> str:
@@ -1473,6 +1687,7 @@ def main(argv: list[str] | None = None) -> int:
     p_delta.add_argument("--source-after", required=True)
     p_delta.add_argument("--target-before", required=True)
     p_delta.add_argument("--target-after", required=True)
+    p_delta.add_argument("--column-policies", help="JSON file defining explicit per-table/per-column normalization policies.")
     p_delta.add_argument("--output")
 
     p_all = sub.add_parser("compare-all", help="Compare both schema continuity and before/after deltas.")
@@ -1481,6 +1696,7 @@ def main(argv: list[str] | None = None) -> int:
     p_all.add_argument("--target-before", required=True)
     p_all.add_argument("--target-after", required=True)
     p_all.add_argument("--allow-extra-table", action="append", default=[], help="Explicitly permitted target-only table name.")
+    p_all.add_argument("--column-policies", help="JSON file defining explicit per-table/per-column normalization policies.")
     p_all.add_argument("--output")
 
     p_mig = sub.add_parser("compare-migrations", help="Compare chronological migration history between PHP and Go/Rust.")
@@ -1587,7 +1803,10 @@ def main(argv: list[str] | None = None) -> int:
     ta = json.loads(Path(args.target_after).read_text(encoding="utf-8"))
     s_delta = compute_delta(sb, sa)
     t_delta = compute_delta(tb, ta)
-    delta_res = compare_deltas(s_delta, t_delta)
+    col_policies = None
+    if getattr(args, "column_policies", None):
+        col_policies = json.loads(Path(args.column_policies).read_text(encoding="utf-8"))
+    delta_res = compare_deltas(s_delta, t_delta, column_policies=col_policies)
 
     if args.command == "compare-all":
         schema_res = compare_schemas(
