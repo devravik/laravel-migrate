@@ -306,6 +306,21 @@ def generate_migration_plan(
         t_files = ["bootstrap/app.go", "deployment/production.env.example"] if target_kind == "go" else ["src/config/", "deployment/production.env.example"]
         subsystem_specs.append(("storage", ["config/filesystems.php"], [f"writing-laravel-{target_kind}-apps"], t_files))
 
+    data_compat = inventory.get("data_compatibility") or {}
+    if data_compat.get("warnings"):
+        dc_src: list[str] = []
+        dc_src.extend(f["model"] for f in (data_compat.get("encryption") or {}).get("encrypted_model_fields", []) if f.get("model"))
+        dc_src.extend((data_compat.get("encryption") or {}).get("crypt_call_files", []))
+        dc_src.extend((data_compat.get("auth_tokens") or {}).get("signed_url_files", []))
+        dc_src.extend((data_compat.get("polymorphic") or {}).get("enforce_morph_map_files", []))
+        dc_src.extend((data_compat.get("soft_deletes") or {}).get("models", []))
+        t_files = (
+            ["models/", "http/middleware/", "tests/feature/"]
+            if target_kind == "go"
+            else ["src/models/", "src/http/middleware/", "tests/"]
+        )
+        subsystem_specs.append(("data_compatibility", sorted(set(dc_src)), ["auth-and-authorization", "database-and-models"], t_files))
+
     for sub_name, sub_files, skill_hints, sub_targets in subsystem_specs:
         filtered_skills = [s for s in skill_hints if s in discovered_skill_names] or discovered_skill_names
         sub_contracts = [str(c["contract_id"]) for c in contracts if c.get("feature") == sub_name] or [f"{sub_name}.baseline.v1"]
@@ -362,6 +377,7 @@ def generate_migration_plan(
             "broadcast_channels": len(inventory.get("broadcast_channels", [])),
             "storage_disks": inventory.get("storage_disks", []),
         },
+        "data_compatibility_warnings": list(data_compat.get("warnings") or []),
         "discovered_target_skills": discovered_skill_names,
         "package_compatibility": pkg_assessments,
         "features": entries,
@@ -413,6 +429,18 @@ def generate_migration_plan(
         md_lines.append(
             f"| `{p['package']}` | `{p['classification']}` | {alts} | {dec_req} | {strat} |"
         )
+
+    md_lines.extend(
+        [
+            "",
+            "## Data-Format & Cryptographic Compatibility Safeguards",
+            "",
+        ]
+    )
+    if plan["data_compatibility_warnings"]:
+        md_lines.extend(f"- {w}" for w in plan["data_compatibility_warnings"])
+    else:
+        md_lines.append("- Standard schema & auth format rules apply.")
 
     md_lines.extend(
         [

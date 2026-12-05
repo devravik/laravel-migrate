@@ -43,8 +43,8 @@ Create an evidence-backed, framework-native migration plan for `--target=go` or 
    ```
    Review `.laravel-migrate/plans/<go|rust>/plan.json` and `migration-plan.md`, refining Stage B target-native designs with `laravel-go-specialist` / `laravel-rust-specialist` and `database-analyst`.
 
-4. **Confirm database continuity, migration history, package decisions & developer approval**
-   - Ensure existing tables, columns, keys, and precision are preserved AND the priority-1 `database_migrations` plan replicates every chronological PHP migration (`migration_history` in `.laravel-migrate/audit/database.json`) using the target's `database-and-models` skill (`references/database-equivalence.md`).
+4. **Confirm database continuity, migration history, data compatibility, package decisions & developer approval**
+   - Ensure existing tables, columns, keys, precision, polymorphic `*_type` discriminators, `encrypted` casts, `$2y$`/Sanctum auth formats, and `SoftDeletes` scoping (`data_compatibility` in `inventory.json`) are preserved AND the priority-1 `database_migrations` plan replicates every chronological PHP migration (`migration_history` in `.laravel-migrate/audit/database.json`) using the target's `database-and-models` skill (`references/database-equivalence.md`).
    - Present every planned feature, Go/Rust alternative package (with latest checked version), and fallback recommendation (custom native build vs. sidecar vs. defer) to the developer.
    - **Mandatory Sign-Off Gate**: Once the developer confirms the plan and package choices, lock approval before implementation:
      ```bash

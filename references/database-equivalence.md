@@ -12,6 +12,11 @@
 6. **Replicate historical migrations in exact chronological order**: Port every PHP migration in `database/migrations/` (and any squashed `database/schema/*.sql`) into the target's `database/migrations/` using the target framework's native schema builder (`database-and-models` skill), preserving exact migration IDs/timestamps (`YYYY_MM_DD_NNNNNN_name`) and cumulative schema transitions (creates, alters, drops, renames, constraints, indexes).
    - Running `laravel migrate` on a **fresh** target database must yield a schema identical to the PHP source (`compare-schemas`).
    - Running `laravel migrate` against an **existing production database** at cutover must recognize all historical migrations as already applied and execute only **new** migrations going forward (`compare-migrations`).
+7. **Preserve data-format & cryptographic compatibility**:
+   - **Polymorphic `*_type` columns**: Preserve literal PHP class strings (e.g. `App\Models\User`) or `Relation::enforceMorphMap` aliases identically on read/write.
+   - **Encrypted casts (`Crypt` / `encrypted`)**: Support Laravel `APP_KEY` AES-256-CBC/GCM JSON `{iv, value, mac, tag}` payloads when reading/writing encrypted columns.
+   - **Password hashes & tokens**: Support `$2y$` bcrypt / Argon2id hashes, Sanctum `{id}|{plainText}` SHA-256 token hashing, and `URL::temporarySignedRoute` HMAC-SHA256 query verification.
+   - **SoftDeletes & PHP `serialize()`**: Enforce `deleted_at IS NULL` default scoping on soft-deleted tables and drain/convert PHP-serialized `jobs` or `sessions` before cutover.
 
 ## Verification vs. Production Isolation
 

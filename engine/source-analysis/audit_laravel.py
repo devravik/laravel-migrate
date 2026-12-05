@@ -501,6 +501,163 @@ def inspect_events_observers_channels_storage(source_dir: Path) -> dict[str, Any
     }
 
 
+def _scan_php_trees(source_dir: Path, dirs: tuple[str, ...]) -> list[tuple[str, str]]:
+    """Return sorted (relative_path, text) pairs across PHP app/routes/config directories."""
+    results: list[tuple[str, str]] = []
+    for rel_dir in dirs:
+        for rel in _list_php_files(source_dir, rel_dir):
+            results.append((rel, _read_text(source_dir / rel)))
+    return results
+
+
+def inspect_data_compatibility(
+    source_dir: Path,
+    database: dict[str, Any],
+    model_details: dict[str, Any],
+    packages: dict[str, Any],
+) -> dict[str, Any]:
+    """Audit polymorphic types, encrypted casts, token/hash formats, SoftDeletes, and PHP serialize surfaces."""
+    php_trees = _scan_php_trees(source_dir, ("app", "routes", "config", "bootstrap"))
+    composer_req = (packages.get("composer") or {}).get("require") or {}
+    env_meta = database.get("env_metadata") or {}
+    effective_schema = database.get("effective_schema") or {}
+
+    # 1. Polymorphic relations & morphMap
+    morph_relations: list[dict[str, str]] = []
+    for rel, meta in sorted(model_details.items()):
+        text = _read_text(source_dir / rel)
+        for kind in re.findall(r"->\s*(morphTo|morphMany|morphOne|morphToMany|morphedByMany)\s*\(", text):
+            morph_relations.append({"model": rel, "relation": kind})
+
+    morph_columns: list[dict[str, Any]] = []
+    for tbl, tmeta in sorted(effective_schema.items()):
+        cols = [c for c in (tmeta.get("columns") or {}) if c.endswith("_type")]
+        if cols:
+            morph_columns.append({"table": tbl, "columns": sorted(cols)})
+
+    enforce_morph_map_files: list[str] = []
+    morph_map_aliases: dict[str, str] = {}
+    for rel, text in php_trees:
+        if "enforceMorphMap" in text or "morphMap(" in text:
+            enforce_morph_map_files.append(rel)
+            for k, v in re.findall(r"['\"]([a-zA-Z0-9_.-]+)['\"]\s*=>\s*([^,\n\]]+)", text):
+                morph_map_aliases[k] = v.strip()
+
+    has_polymorphic_pkg = any(
+        p in composer_req
+        for p in ("spatie/laravel-permission", "spatie/laravel-medialibrary", "spatie/laravel-activitylog", "laravel/sanctum")
+    )
+    uses_php_fqcn_risk = bool((morph_relations or morph_columns or has_polymorphic_pkg) and not enforce_morph_map_files)
+
+    # 2. Encrypted casts & Crypt payloads
+    encrypted_fields: list[dict[str, str]] = []
+    for rel, meta in sorted(model_details.items()):
+        for field, cast_val in sorted((meta.get("casts") or {}).items()):
+            if "encrypted" in cast_val.lower():
+                encrypted_fields.append({"model": rel, "field": field, "cast": cast_val})
+
+    crypt_call_files = sorted(
+        rel for rel, text in php_trees if re.search(r"\bCrypt::(?:encrypt|decrypt)", text)
+    )
+
+    # 3. Password hashes, Sanctum/Passport & Signed URLs
+    hash_hints: set[str] = set()
+    signed_url_files: list[str] = []
+    crypt_or_hash_files = php_trees
+    for rel, text in crypt_or_hash_files:
+        if "bcrypt" in text.lower() or "Hash::make" in text or "Hash::check" in text:
+            hash_hints.add("bcrypt ($2y$)")
+        if "argon2id" in text.lower():
+            hash_hints.add("argon2id")
+        if "argon" in text.lower() and "argon2id" not in text.lower():
+            hash_hints.add("argon2i")
+        if re.search(r"(URL::temporarySignedRoute|URL::signedRoute|hasValidSignature)", text):
+            signed_url_files.append(rel)
+    if not hash_hints:
+        hash_hints.add("bcrypt ($2y$) [Laravel default]")
+
+    sanctum_detected = "laravel/sanctum" in composer_req or any("HasApiTokens" in text for _, text in php_trees)
+    passport_detected = "laravel/passport" in composer_req
+
+    # 4. SoftDeletes consistency
+    soft_delete_models = sorted(rel for rel, meta in model_details.items() if meta.get("soft_deletes"))
+    soft_delete_tables = sorted(
+        tbl for tbl, tmeta in effective_schema.items() if "deleted_at" in (tmeta.get("columns") or {})
+    )
+
+    # 5. PHP serialize() surfaces (queues, sessions, cache)
+    php_serialize_files = sorted(
+        rel for rel, text in php_trees if re.search(r"\b(?:serialize|unserialize)\s*\(", text)
+    )
+    queue_driver = str(env_meta.get("QUEUE_CONNECTION", "sync"))
+    session_driver = str(env_meta.get("SESSION_DRIVER", "file"))
+    cache_driver = str(env_meta.get("CACHE_STORE") or env_meta.get("CACHE_DRIVER") or "file")
+    cutover_drain_required = queue_driver not in ("sync", "") or bool(php_serialize_files)
+
+    warnings: list[str] = []
+    if uses_php_fqcn_risk:
+        warnings.append(
+            "Polymorphic *_type columns or packages detected without Relation::enforceMorphMap; Go/Rust must preserve literal PHP FQCN discriminators (e.g. App\\\\Models\\\\User) on read/write."
+        )
+    if encrypted_fields or crypt_call_files:
+        warnings.append(
+            "Laravel encrypted casts or Crypt calls detected; target must support Laravel AES-256-CBC/GCM JSON {iv,value,mac,tag} payloads with APP_KEY."
+        )
+    if sanctum_detected:
+        warnings.append(
+            "Sanctum tokens detected; preserve {id}|{plainText} SHA-256 hashing and personal_access_tokens.tokenable_type."
+        )
+    if passport_detected:
+        warnings.append(
+            "Laravel Passport OAuth2 detected; preserve oauth_* tables and RSA private/public keys."
+        )
+    if signed_url_files:
+        warnings.append(
+            "Signed URLs detected (URL::temporarySignedRoute / hasValidSignature); match HMAC-SHA256 canonical URL + expires query signing."
+        )
+    if soft_delete_models or soft_delete_tables:
+        warnings.append(
+            "SoftDeletes detected; ensure Go/Rust queries filter `deleted_at IS NULL` by default on these models/tables."
+        )
+    if cutover_drain_required:
+        warnings.append(
+            f"Queue/session serialization surface (QUEUE_CONNECTION={queue_driver}, SESSION_DRIVER={session_driver}); drain PHP-serialized queues or plan session cutover."
+        )
+
+    return {
+        "polymorphic": {
+            "relations": morph_relations,
+            "morph_columns": morph_columns,
+            "enforce_morph_map_files": sorted(set(enforce_morph_map_files)),
+            "morph_map_aliases": morph_map_aliases,
+            "uses_php_fqcn_risk": uses_php_fqcn_risk,
+        },
+        "encryption": {
+            "encrypted_model_fields": encrypted_fields,
+            "crypt_call_files": crypt_call_files,
+            "cipher_format": "laravel-app-key-json-mac" if (encrypted_fields or crypt_call_files) else None,
+        },
+        "auth_tokens": {
+            "hash_algorithm_hints": sorted(hash_hints),
+            "sanctum_detected": sanctum_detected,
+            "passport_detected": passport_detected,
+            "signed_url_files": sorted(set(signed_url_files)),
+        },
+        "soft_deletes": {
+            "models": soft_delete_models,
+            "tables": soft_delete_tables,
+        },
+        "serialization_surfaces": {
+            "php_serialize_files": php_serialize_files,
+            "queue_driver": queue_driver,
+            "session_driver": session_driver,
+            "cache_driver": cache_driver,
+            "cutover_drain_required": cutover_drain_required,
+        },
+        "warnings": warnings,
+    }
+
+
 def _extract_up_body(text: str) -> str:
     """Return only the forward up() migration body so down() does not pollute schema state."""
     up_m = re.search(r"function\s+up\s*\([^)]*\)[^{]*\{", text)
@@ -540,6 +697,14 @@ def _parse_blueprint_operations(block: str) -> list[dict[str, Any]]:
             continue
         if m := re.search(r"\$table->rememberToken\s*\(", stmt):
             ops.append({"op": "add_column", "name": "remember_token", "type": "VARCHAR(100)", "notnull": False})
+            continue
+        if m := re.search(r"\$table->(nullable)?(Uuid|Ulid)?[Mm]orphs\s*\(\s*['\"]([^'\"]+)['\"]", stmt):
+            is_nullable, id_kind, prefix = m.groups()
+            id_type = "UUID" if id_kind == "Uuid" else ("CHAR(26)" if id_kind == "Ulid" else "BIGINT")
+            notnull = not bool(is_nullable)
+            ops.append({"op": "add_column", "name": f"{prefix}_type", "type": "VARCHAR(255)", "notnull": notnull})
+            ops.append({"op": "add_column", "name": f"{prefix}_id", "type": id_type, "notnull": notnull})
+            ops.append({"op": "add_index", "kind": "index", "columns": [f"{prefix}_type", f"{prefix}_id"]})
             continue
         if m := re.search(r"\$table->dropColumn\s*\(\s*(\[[^\]]+\]|['\"][^'\"]+['\"])\s*\)", stmt):
             cols = re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
@@ -789,6 +954,7 @@ def audit_laravel_app(
     mail_details, notification_details, blade_views = inspect_mail_and_notifications(src)
     roles_permissions, webhooks = inspect_gates_roles_and_webhooks(src, routes)
     async_and_infra = inspect_events_observers_channels_storage(src)
+    data_compatibility = inspect_data_compatibility(src, database, model_details, packages)
 
     inventory = {
         "source_path": str(src),
@@ -823,6 +989,7 @@ def audit_laravel_app(
         "schedules": schedules,
         "broadcast_channels": async_and_infra["broadcast_channels"],
         "storage_disks": async_and_infra["storage_disks"],
+        "data_compatibility": data_compatibility,
         "tests": {
             "feature": _list_php_files(src, "tests/Feature"),
             "unit": _list_php_files(src, "tests/Unit"),
@@ -848,6 +1015,7 @@ def audit_laravel_app(
         "storage_disks": len(inventory["storage_disks"]),
         "migrations": database["migration_count"],
         "tables": len(database["created_tables"]),
+        "data_compatibility_warnings": len(data_compatibility["warnings"]),
         "feature_tests": len(inventory["tests"]["feature"]),
         "unit_tests": len(inventory["tests"]["unit"]),
         "composer_packages": len(packages["composer"]["require"]),
@@ -912,6 +1080,12 @@ def audit_laravel_app(
         report_lines.append(
             f"| `{item['package']}` | `{item['classification']}` | {go_str} | {rust_str} | {dec_flag} |"
         )
+
+    report_lines.extend(["", "## Data-Format & Cryptographic Compatibility", ""])
+    if data_compatibility["warnings"]:
+        report_lines.extend(f"- {w}" for w in data_compatibility["warnings"])
+    else:
+        report_lines.append("- No special polymorphic, encrypted-column, or serialization risks detected.")
 
     report_text = "\n".join(report_lines) + "\n"
 

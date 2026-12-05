@@ -346,6 +346,79 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             self.assertIn("deleted_at", orders_cols)
             self.assertEqual(db["effective_schema"]["orders"]["foreign_keys"][0]["table"], "users")
 
+    def test_data_format_and_cryptographic_compatibility_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            php_app = Path(tmp) / "crypto-morph-app"
+            _create_sample_laravel_php(php_app)
+            (php_app / "composer.json").write_text(
+                json.dumps(
+                    {
+                        "name": "acme/crypto",
+                        "require": {
+                            "php": "^8.3",
+                            "laravel/framework": "^12.0",
+                            "laravel/sanctum": "^4.0",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (php_app / ".env.example").write_text(
+                "DB_CONNECTION=pgsql\nQUEUE_CONNECTION=redis\nSESSION_DRIVER=database\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Models" / "Document.php").write_text(
+                "<?php\nclass Document {\n"
+                "  use SoftDeletes, HasApiTokens;\n"
+                "  protected $casts = ['secret_notes' => 'encrypted', 'meta' => 'array'];\n"
+                "  public function owner() { return $this->morphTo(); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (php_app / "database" / "migrations" / "2024_01_01_000000_create_documents_table.php").write_text(
+                "<?php\nreturn new class extends Migration {\n"
+                "  public function up(): void {\n"
+                "    Schema::create('documents', function (Blueprint $table) {\n"
+                "      $table->id();\n"
+                "      $table->morphs('owner');\n"
+                "      $table->text('secret_notes');\n"
+                "      $table->softDeletes();\n"
+                "    });\n"
+                "  }\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            (php_app / "routes" / "web.php").write_text(
+                "<?php\nRoute::get('/download/{id}', fn() => URL::temporarySignedRoute('dl', now()->addMinutes(5)));\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Services").mkdir(parents=True, exist_ok=True)
+            (php_app / "app" / "Services" / "PayloadCodec.php").write_text(
+                "<?php\nclass PayloadCodec { public function pack($x) { return Crypt::encryptString(serialize($x)); } }\n",
+                encoding="utf-8",
+            )
+
+            out_dir = Path(tmp) / "audit-out"
+            report = audit_mod.audit_laravel_app(php_app, output_dir=out_dir)
+            dc = report["inventory"]["data_compatibility"]
+
+            self.assertTrue(dc["polymorphic"]["uses_php_fqcn_risk"])
+            self.assertEqual(dc["polymorphic"]["relations"][0]["relation"], "morphTo")
+            self.assertEqual(dc["polymorphic"]["morph_columns"], [{"table": "documents", "columns": ["owner_type"]}])
+            self.assertEqual(dc["encryption"]["encrypted_model_fields"][0]["field"], "secret_notes")
+            self.assertEqual(dc["encryption"]["cipher_format"], "laravel-app-key-json-mac")
+            self.assertIn("app/Services/PayloadCodec.php", dc["encryption"]["crypt_call_files"])
+            self.assertTrue(dc["auth_tokens"]["sanctum_detected"])
+            self.assertIn("routes/web.php", dc["auth_tokens"]["signed_url_files"])
+            self.assertIn("app/Models/Document.php", dc["soft_deletes"]["models"])
+            self.assertIn("documents", dc["soft_deletes"]["tables"])
+            self.assertTrue(dc["serialization_surfaces"]["cutover_drain_required"])
+            self.assertIn("app/Services/PayloadCodec.php", dc["serialization_surfaces"]["php_serialize_files"])
+            self.assertGreaterEqual(len(dc["warnings"]), 5)
+
+            audit_md = (out_dir / "audit-report.md").read_text(encoding="utf-8")
+            self.assertIn("Data-Format & Cryptographic Compatibility", audit_md)
+
 
 if __name__ == "__main__":
     unittest.main()

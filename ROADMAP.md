@@ -220,3 +220,80 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Require developer plan & package approval (`approve-plan`) before target code implementation, and block/confirm any out-of-plan discovery (`propose-scope-change`) via `safety-guard.py`.
 - **Acceptance Criteria**:
   - Missing package decisions block `approve-plan`; unapproved plans or pending scope changes block target edits in `safety-guard.py`.
+
+---
+
+## Phase 3 — Production Cutover, Cryptographic Parity & Deep Edge-Case Hardening
+
+### 15. Production Data-Format & Cryptographic Compatibility Audit
+- **Status**: `[x]` Completed — added `inspect_data_compatibility` & `$table->morphs` parsing in `audit_laravel.py`, `data_compatibility` safeguards & feature planning in `planner.py`, rules in `references/database-equivalence.md` & `skills/plan/SKILL.md`, and unit tests.
+- **Priority**: Critical
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+  - `engine/migration-planner/planner.py`
+  - `references/database-equivalence.md`
+  - `skills/plan/SKILL.md`
+  - `tests/test_discovery_and_audit.py`
+- **Scope**:
+  - Detect polymorphic relationships (`morphTo`, `morphMany`, `morphToMany`, `*_type` columns) and `Relation::enforceMorphMap` mappings so Go/Rust preserve exact PHP FQCN or morph-map discriminators in `notifications`, `model_has_roles`, `personal_access_tokens`, `media`, and custom tables.
+  - Detect Eloquent `encrypted` / `encrypted:*` casts, `Crypt::encrypt*` usage, password hashing algorithms (`$2y$` bcrypt / Argon2id), Sanctum/Passport token patterns, `URL::temporarySignedRoute`, `SoftDeletes`, and PHP `serialize()` risk surfaces (database/Redis queues, sessions, cache).
+  - Emit a structured `data_compatibility` inventory section and inject mandatory compatibility safeguards/tasks into `plan.json` and `migration-plan.md`.
+- **Acceptance Criteria**:
+  - Sample PHP app with polymorphic models, `encrypted` casts, `SoftDeletes`, and signed URLs produces accurate `data_compatibility` findings in `audit` and mandatory compatibility tasks in `plan.json`.
+
+### 16. Deeper Config, Frontend Stack (Inertia / Livewire / Vite) & Query Audit
+- **Status**: `[ ]` Pending
+- **Priority**: High
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+  - `engine/source-analysis/package_advisor.py`
+  - `engine/migration-planner/planner.py`
+  - `tests/test_discovery_and_audit.py`
+- **Scope**:
+  - Audit `config/{auth,queue,cors,sanctum,session,services}.php` and `bootstrap/app.php` (`withExceptions`, `withMiddleware`, `RateLimiter::for`).
+  - Detect frontend protocols (**Inertia.js** `HandleInertiaRequests` / `Inertia::render`, **Livewire** components, **Vite** `vite.config.*` / `public/build/manifest.json`) and flag architectural choices via `package_advisor.py` + `decisions_required_packages`.
+  - Inventory `database/seeders/*.php`, localization (`lang/`), scheduled closures (`Schedule::call`), and raw SQL / DB triggers / views / stored procedures (`DB::raw`, `whereRaw`, `CREATE TRIGGER`, `CREATE VIEW`).
+- **Acceptance Criteria**:
+  - Deep audit accurately extracts config policies, frontend stack classification (Inertia/Livewire/Blade/Vite), seeders, rate limiters, and raw SQL/trigger/view hazards without modifying source PHP files.
+
+### 17. Strict Laravel JSON Serialization, Pagination & Header Parity (`runner.py`)
+- **Status**: `[ ]` Pending
+- **Priority**: High
+- **Target Files**:
+  - `engine/contract-store/contracts.py`
+  - `engine/behaviour-capture/capture.py`
+  - `engine/differential-runner/runner.py`
+  - `tests/test_m3_contracts_db_and_replay.py`
+- **Scope**:
+  - Add Laravel-specific differential checks to `runner.py`: detect `null` vs `[]` empty slice mismatches, string-formatted decimals vs floats (e.g. `"19.90"` vs `19.9`), timestamp format consistency, `422` validation envelope `{message, errors}`, and pagination envelope `{data, links, meta}` parity.
+  - Capture and assert critical HTTP headers (`Content-Type`, `Cache-Control`, `Set-Cookie` attributes, CORS `Access-Control-Allow-*`, and `X-RateLimit-*` / `Retry-After`) in HTTP and workflow contracts.
+- **Acceptance Criteria**:
+  - Unit tests prove `runner.py` catches Go-style `null` vs `[]` slices, decimal formatting loss, missing `422` validation keys, and header mismatches while passing exact Laravel-equivalent JSON/headers.
+
+### 18. Applied `migrations` Table Reconciliation & Reference Seeder Parity
+- **Status**: `[ ]` Pending
+- **Priority**: High
+- **Target Files**:
+  - `engine/database-comparator/compare_database.py`
+  - `engine/migration-planner/planner.py`
+  - `scripts/compare-database.py`
+  - `tests/test_m3_contracts_db_and_replay.py`
+- **Scope**:
+  - Support snapshotting and comparing applied migration records from the live/cloned `migrations` table (SQLite, PostgreSQL, MySQL) so cutover verifies Go/Rust recognizes every previously applied PHP migration without re-running historical DDL.
+  - Plan reference-data seeders (`roles`, `permissions`, settings/lookup tables) separately from test-only factories in `planner.py` with idempotency checks.
+- **Acceptance Criteria**:
+  - `compare-database.py` detects mismatched or unrecorded applied `migrations` rows on SQLite/Postgres/MySQL fixtures and confirms clean reconciliation when matched.
+
+### 19. Pre-Cutover Drain Checklist & Observability Readiness (`generator.py` & `parity_report.py`)
+- **Status**: `[ ]` Pending
+- **Priority**: Medium-High
+- **Target Files**:
+  - `engine/deployment-generator/generator.py`
+  - `engine/reporting/parity_report.py`
+  - `skills/verify/SKILL.md`
+  - `tests/test_m4_m6_planner_adapters_and_deployment.py`
+- **Scope**:
+  - Generate `deployment/cutover-checklist.md` tailored to audited queues, sessions, encrypted cookies/columns, `APP_KEY` / webhook HMAC secrets, and `/up` healthcheck / telemetry endpoints (`/metrics`, structured JSON request logs).
+  - Verify cutover artifacts, secret/key parity placeholders, health endpoint coverage, and observability readiness inside `generator.py verify` and aggregate them cleanly in `parity_report.py`.
+- **Acceptance Criteria**:
+  - Deployment generator emits a complete, app-specific `cutover-checklist.md` and `generator.py verify` + `parity_report.py` validate cutover and observability readiness cleanly.
