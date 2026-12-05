@@ -7,6 +7,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -503,25 +505,30 @@ ROLLBACK_CONTRACTS: dict[str, dict[str, Any]] = {
 def _resolve_verification_artifact(ws: Path, artifact_path: Path) -> tuple[Path, str, str]:
     """Resolve an artifact strictly inside .laravel-migrate/verification, blocking symlinks and path escapes."""
     ver_dir = (ws / ".laravel-migrate" / "verification").resolve()
+    raw_ver = ws / ".laravel-migrate" / "verification"
     raw = Path(artifact_path)
-    if not raw.is_absolute():
-        if ".." in raw.parts:
-            raise ValueError(f"Path traversal not permitted in evidence artifact: {artifact_path}")
-        cand = ws / raw
-        raw_ver = ws / ".laravel-migrate" / "verification"
+    if ".." in raw.parts:
+        raise ValueError(f"Path traversal not permitted in evidence artifact: {artifact_path}")
+    cand = (ws / raw) if not raw.is_absolute() else raw
+
+    try:
+        rel_from_ver = cand.relative_to(raw_ver)
+    except ValueError:
         try:
-            rel_from_ver = cand.relative_to(raw_ver)
+            rel_from_ver = cand.relative_to(ver_dir)
         except ValueError as err:
             raise ValueError(
                 f"Evidence artifact must reside inside .laravel-migrate/verification: {artifact_path}"
             ) from err
-        probe = raw_ver
-        for part in rel_from_ver.parts:
-            probe = probe / part
-            if probe.is_symlink():
-                raise ValueError(f"Symlink escape not permitted in evidence path: {probe}")
+        probe_base = ver_dir
     else:
-        cand = raw
+        probe_base = raw_ver
+
+    probe = probe_base
+    for part in rel_from_ver.parts:
+        probe = probe / part
+        if probe.is_symlink():
+            raise ValueError(f"Symlink escape not permitted in evidence path: {probe}")
 
     if cand.is_symlink():
         raise ValueError(f"Symlink evidence artifact rejected: {artifact_path}")
@@ -532,13 +539,218 @@ def _resolve_verification_artifact(ws: Path, artifact_path: Path) -> tuple[Path,
         raise ValueError(
             f"Evidence artifact escapes .laravel-migrate/verification directory: {artifact_path}"
         ) from err
-    if not resolved.is_file():
+    if resolved == ver_dir or not resolved.is_file():
         raise ValueError(f"State evidence artifact does not exist: {artifact_path}")
 
     raw_bytes = resolved.read_bytes()
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
     stored_path = resolved.relative_to(ws).as_posix()
     return resolved, stored_path, sha256
+
+
+_SAFE_PROBE_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "TERM",
+    "GOPATH",
+    "GOMODCACHE",
+    "GOCACHE",
+    "CGO_ENABLED",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "COMPOSER_HOME",
+    "LARAVEL_MIGRATE_ROOT",
+)
+
+_DESTRUCTIVE_PROBE_RE = re.compile(
+    r"(\bmigrate:fresh\b|\bmigrate:reset\b|\bdb:wipe\b|\bdrop\s+database\b|\bdrop\s+schema\b|\btruncate\s+table\b|\brm\s+-rf\b|\bAPP_ENV\s*=\s*production\b)",
+    re.IGNORECASE,
+)
+
+
+def _safe_probe_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Allowlisted subprocess environment stripping production DB credentials and secret keys."""
+    env: dict[str, str] = {}
+    for k in _SAFE_PROBE_ENV_KEYS:
+        if k in os.environ:
+            env[k] = os.environ[k]
+    for k, v in os.environ.items():
+        if k.startswith("TEST_") and not any(s in k.upper() for s in ("PROD", "LIVE_SECRET", "PRIVATE_KEY")):
+            env[k] = v
+    if extra_env:
+        for k, v in extra_env.items():
+            env[str(k)] = str(v)
+    return env
+
+
+def _parse_probe_test_results(stdout: str, stderr: str) -> dict[str, Any]:
+    """Extract independent test framework assertions/cases/skips rather than trusting caller counts."""
+    combined = f"{stdout}\n{stderr}"
+    # 1) Explicit machine-readable probe result marker or pure JSON object
+    for ln in reversed(stdout.splitlines()):
+        cand = ln.strip()
+        if cand.startswith("LARAVEL_MIGRATE_PROBE_RESULT="):
+            cand = cand.split("=", 1)[1].strip()
+        if cand.startswith("{") and cand.endswith("}"):
+            try:
+                obj = json.loads(cand)
+                if isinstance(obj, dict) and isinstance(obj.get("assertions_total"), int):
+                    total = int(obj["assertions_total"])
+                    passed = int(obj.get("assertions_passed", 0))
+                    failed = int(obj.get("assertions_failed", max(0, total - passed)))
+                    skipped = int(obj.get("assertions_skipped", 0))
+                    return {
+                        "recognized": total > 0,
+                        "test_framework": str(obj.get("test_framework") or obj.get("framework") or "probe-json"),
+                        "assertions_total": total,
+                        "assertions_passed": passed,
+                        "assertions_failed": failed,
+                        "assertions_skipped": skipped,
+                        "test_cases": list(obj.get("test_cases") or []),
+                        "checks_verified": list(obj.get("checks_verified") or []),
+                    }
+            except json.JSONDecodeError:
+                pass
+
+    # 2) Go `go test -json` streaming lines
+    go_pass, go_fail, go_skip, go_cases = 0, 0, 0, []
+    for ln in stdout.splitlines():
+        ls = ln.strip()
+        if ls.startswith("{") and '"Action"' in ls and '"Test"' in ls:
+            try:
+                ev = json.loads(ls)
+            except json.JSONDecodeError:
+                continue
+            act = ev.get("Action")
+            tname = ev.get("Test")
+            if tname and act in ("pass", "fail", "skip"):
+                go_cases.append({"name": tname, "outcome": act})
+                if act == "pass":
+                    go_pass += 1
+                elif act == "fail":
+                    go_fail += 1
+                else:
+                    go_skip += 1
+    if go_cases:
+        return {
+            "recognized": True,
+            "test_framework": "go-test-json",
+            "assertions_total": go_pass + go_fail + go_skip,
+            "assertions_passed": go_pass,
+            "assertions_failed": go_fail,
+            "assertions_skipped": go_skip,
+            "test_cases": go_cases,
+            "checks_verified": [],
+        }
+
+    # 3) Python unittest (`Ran N tests in ...` + `OK` / `FAILED`)
+    m_ut = re.search(r"Ran\s+(\d+)\s+tests?\s+in\s+[0-9.]+s", combined)
+    if m_ut:
+        total = int(m_ut.group(1))
+        skipped = 0
+        m_sk = re.search(r"skipped=(\d+)", combined)
+        if m_sk:
+            skipped = int(m_sk.group(1))
+        failed = 0
+        m_fl = re.search(r"failures=(\d+)", combined)
+        if m_fl:
+            failed += int(m_fl.group(1))
+        m_er = re.search(r"errors=(\d+)", combined)
+        if m_er:
+            failed += int(m_er.group(1))
+        passed_cnt = max(0, total - failed - skipped)
+        return {
+            "recognized": total > 0,
+            "test_framework": "python-unittest",
+            "assertions_total": total,
+            "assertions_passed": passed_cnt,
+            "assertions_failed": failed,
+            "assertions_skipped": skipped,
+            "test_cases": [],
+            "checks_verified": [],
+        }
+
+    # 4) Cargo test (`test result: ok. N passed; M failed; K ignored`)
+    m_cg = re.search(r"test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored", combined)
+    if m_cg:
+        p, f, sk = int(m_cg.group(2)), int(m_cg.group(3)), int(m_cg.group(4))
+        return {
+            "recognized": (p + f + sk) > 0,
+            "test_framework": "cargo-test",
+            "assertions_total": p + f + sk,
+            "assertions_passed": p,
+            "assertions_failed": f,
+            "assertions_skipped": sk,
+            "test_cases": [],
+            "checks_verified": [],
+        }
+
+    # 5) PHPUnit / Pest (`Tests: N, Assertions: M` or `OK (N tests, M assertions)`)
+    m_pu = re.search(r"OK\s*\((\d+)\s+tests?,\s*(\d+)\s+assertions?\)", combined)
+    if m_pu:
+        assertions = int(m_pu.group(2))
+        return {
+            "recognized": assertions > 0,
+            "test_framework": "phpunit",
+            "assertions_total": assertions,
+            "assertions_passed": assertions,
+            "assertions_failed": 0,
+            "assertions_skipped": 0,
+            "test_cases": [],
+            "checks_verified": [],
+        }
+    m_pu2 = re.search(r"Tests:\s*(\d+),\s*Assertions:\s*(\d+)", combined)
+    if m_pu2:
+        assertions = int(m_pu2.group(2))
+        failed_m = re.search(r"(?:Failures|Errors):\s*(\d+)", combined)
+        skipped_m = re.search(r"Skipped:\s*(\d+)", combined)
+        f = int(failed_m.group(1)) if failed_m else 0
+        sk = int(skipped_m.group(1)) if skipped_m else 0
+        return {
+            "recognized": assertions > 0,
+            "test_framework": "phpunit",
+            "assertions_total": assertions,
+            "assertions_passed": max(0, assertions - f - sk),
+            "assertions_failed": f,
+            "assertions_skipped": sk,
+            "test_cases": [],
+            "checks_verified": [],
+        }
+
+    # 6) Pytest (`N passed`, `M failed`, `K skipped`)
+    m_py_p = re.search(r"(\d+)\s+passed", combined)
+    if m_py_p:
+        p = int(m_py_p.group(1))
+        m_py_f = re.search(r"(\d+)\s+failed", combined)
+        m_py_s = re.search(r"(\d+)\s+skipped", combined)
+        f = int(m_py_f.group(1)) if m_py_f else 0
+        sk = int(m_py_s.group(1)) if m_py_s else 0
+        return {
+            "recognized": (p + f + sk) > 0,
+            "test_framework": "pytest",
+            "assertions_total": p + f + sk,
+            "assertions_passed": p,
+            "assertions_failed": f,
+            "assertions_skipped": sk,
+            "test_cases": [],
+            "checks_verified": [],
+        }
+
+    return {
+        "recognized": False,
+        "test_framework": "unrecognized",
+        "assertions_total": 0,
+        "assertions_passed": 0,
+        "assertions_failed": 0,
+        "assertions_skipped": 0,
+        "test_cases": [],
+        "checks_verified": [],
+    }
 
 
 def _validate_evidence_artifact(
@@ -552,7 +764,7 @@ def _validate_evidence_artifact(
     expected_plan_sha: str | None = None,
     is_rollback: bool = False,
 ) -> tuple[str, str]:
-    """Validate artifact path containment, trusted producer schema, boundary binding, fingerprints, and passing metrics."""
+    """Validate artifact path containment, strict schema-v1 producer, provenance fingerprints, assertion totals, and complete boundary checks."""
     resolved, stored_path, sha256 = _resolve_verification_artifact(ws, artifact_path)
     try:
         payload = json.loads(resolved.read_bytes().decode("utf-8"))
@@ -561,37 +773,25 @@ def _validate_evidence_artifact(
     if not isinstance(payload, dict):
         raise ValueError(f"State evidence artifact must be a JSON object: {artifact_path}")
 
-    # Dedicated engine outputs for database_records (still forbidden for any other boundary)
-    if expected_boundary_id == "state.database_records" and not is_rollback:
-        cat_info = payload.get("catalog_inspection")
-        if (
-            resolved.name == "database-parity.json"
-            and payload.get("compatible") is True
-            and payload.get("parity") is True
-            and isinstance(cat_info, dict)
-            and cat_info.get("status") == "complete"
-        ):
-            return stored_path, sha256
-    if expected_boundary_id == "state.database_records" and is_rollback:
-        if (
-            payload.get("cutover_ready") is True
-            and payload.get("has_rollback_runbook") is True
-            and payload.get("has_cutover_checklist") is True
-            and payload.get("sequence_check_passed") is True
-            and payload.get("backup_verified") is True
-        ):
-            return stored_path, sha256
-
-    # Strict schema v1 evidence contract (rejects generic {"passed": true} fabrications)
+    # No bypasses for database-parity or cutover-rehearsal: every boundary must satisfy strict schema-v1 + producer + fingerprints!
     if payload.get("schema_version") != 1:
         raise ValueError(
-            f"State evidence artifact '{artifact_path}' must use schema_version=1 or trusted database-parity/cutover-rehearsal schema"
+            f"State evidence artifact '{artifact_path}' must include schema_version=1"
         )
     producer = str(payload.get("producer") or "")
     if producer not in APPROVED_EVIDENCE_PRODUCERS:
         raise ValueError(
             f"Evidence artifact producer '{producer}' is not an approved verification runner ({sorted(APPROVED_EVIDENCE_PRODUCERS)})"
         )
+    if producer == "laravel-migrate-ci-import":
+        ci_prov = payload.get("ci_provenance")
+        if (
+            not isinstance(ci_prov, dict)
+            or not str(ci_prov.get("workflow_run_id") or "").strip()
+            or not str(ci_prov.get("commit_sha") or "").strip()
+            or not str(ci_prov.get("external_sha256") or "").strip()
+        ):
+            raise ValueError(f"Imported CI evidence artifact '{artifact_path}' missing verifiable ci_provenance")
     if not str(payload.get("run_id") or "").strip():
         raise ValueError(f"Evidence artifact '{artifact_path}' missing non-empty run_id")
 
@@ -614,6 +814,15 @@ def _validate_evidence_artifact(
         if str(payload.get("plan_fingerprint") or "") != expected_plan_sha:
             raise ValueError("Evidence artifact plan_fingerprint does not match current plan.json")
 
+    if expected_boundary_id == "state.database_records" and not is_rollback:
+        cat_info = payload.get("catalog_inspection")
+        if isinstance(cat_info, dict) and cat_info.get("status") != "complete":
+            raise ValueError(
+                f"Database evidence artifact '{artifact_path}' has incomplete catalog_inspection status={cat_info.get('status')!r}"
+            )
+        if payload.get("compatible") is False or payload.get("parity") is False:
+            raise ValueError(f"Database evidence artifact '{artifact_path}' reported compatible/parity failure")
+
     cmd = payload.get("command")
     if not ((isinstance(cmd, list) and len(cmd) > 0) or (isinstance(cmd, str) and cmd.strip())):
         raise ValueError(f"Evidence artifact '{artifact_path}' missing non-empty executed command")
@@ -623,6 +832,7 @@ def _validate_evidence_artifact(
     total = payload.get("assertions_total")
     passed_cnt = payload.get("assertions_passed")
     failed_cnt = payload.get("assertions_failed")
+    skipped_cnt = payload.get("assertions_skipped", 0)
     if (
         not isinstance(total, int)
         or isinstance(total, bool)
@@ -631,11 +841,12 @@ def _validate_evidence_artifact(
         or isinstance(passed_cnt, bool)
         or passed_cnt != total
         or failed_cnt != 0
-        or payload.get("status") != "passed"
+        or (isinstance(skipped_cnt, int) and skipped_cnt != 0)
+        or payload.get("status") not in ("passed", "verified")
     ):
         raise ValueError(
             f"Evidence artifact '{artifact_path}' failed strict assertion checks "
-            f"(status={payload.get('status')!r}, total={total!r}, passed={passed_cnt!r}, failed={failed_cnt!r})"
+            f"(status={payload.get('status')!r}, total={total!r}, passed={passed_cnt!r}, failed={failed_cnt!r}, skipped={skipped_cnt!r})"
         )
 
     if is_rollback:
@@ -644,9 +855,10 @@ def _validate_evidence_artifact(
     elif expected_boundary_id and expected_boundary_id in BOUNDARY_REQUIRED_CHECKS:
         checks = payload.get("checks_verified")
         required_opts = set(BOUNDARY_REQUIRED_CHECKS[expected_boundary_id])
-        if not isinstance(checks, list) or not (set(str(c) for c in checks) & required_opts):
+        if not isinstance(checks, list) or not required_opts.issubset({str(c) for c in checks}):
             raise ValueError(
-                f"Evidence artifact '{artifact_path}' must declare boundary checks matching {sorted(required_opts)}"
+                f"Evidence artifact '{artifact_path}' missing required boundary checks: "
+                f"expected subset {sorted(required_opts)}, got {checks!r}"
             )
 
     return stored_path, sha256
@@ -670,17 +882,26 @@ def execute_state_probe(
     workspace: Path,
     boundary_id: str,
     command: list[str],
-    checks_verified: list[str],
+    checks_verified: list[str] | None = None,
     test_suite: str = "state-probe",
-    assertions_total: int = 1,
     is_rollback: bool = False,
     output_path: Path | None = None,
+    timeout_seconds: int = 60,
+    allow_mutating: bool = False,
+    destructive_approved: bool = False,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Execute a real command inside workspace and emit a strict schema v1 state/rollback evidence JSON inside .laravel-migrate/verification."""
+    """Execute a real test command with timeout/process-group isolation & env scrubbing, parsing actual framework assertions."""
     if not command:
         raise ValueError("command must be non-empty")
     if boundary_id not in BOUNDARY_REQUIRED_CHECKS:
         raise ValueError(f"Unsupported boundary_id for probe: {boundary_id}")
+    joined_cmd = " ".join(command)
+    if _DESTRUCTIVE_PROBE_RE.search(joined_cmd) and not (allow_mutating and destructive_approved):
+        raise ValueError(
+            f"Blocked destructive/production command in state probe without allow_mutating=True & destructive_approved=True: {joined_cmd}"
+        )
+
     ws = workspace.resolve()
     mig = ws / ".laravel-migrate"
     state = load_state(ws)
@@ -697,34 +918,87 @@ def execute_state_probe(
     if target_out.resolve().parent != ver_dir and ver_dir not in target_out.resolve().parents:
         raise ValueError(f"Probe output must reside inside .laravel-migrate/verification: {target_out}")
 
+    bound_timeout = max(1, min(int(timeout_seconds), 300))
+    max_bytes = 256_000
     started_at = utc_now()
-    proc = subprocess.run(command, cwd=str(ws), capture_output=True, text=True, check=False)
+    timed_out = False
+    stdout_raw = ""
+    stderr_raw = ""
+    exit_code = -1
+
+    proc = subprocess.Popen(
+        command,
+        cwd=str(ws),
+        env=_safe_probe_env(extra_env),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=bound_timeout)
+        stdout_raw = (out or "")[:max_bytes]
+        stderr_raw = (err or "")[:max_bytes]
+        exit_code = int(proc.returncode)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        out, err = proc.communicate()
+        stdout_raw = (out or "")[:max_bytes]
+        stderr_raw = f"Probe timed out after {bound_timeout}s\n{(err or '')}"[:max_bytes]
+        exit_code = 124
+
     completed_at = utc_now()
-    passed = proc.returncode == 0
-    total_cnt = max(1, int(assertions_total))
+    parsed = _parse_probe_test_results(stdout_raw, stderr_raw)
+    total_cnt = parsed["assertions_total"]
+    passed_cnt = parsed["assertions_passed"]
+    failed_cnt = parsed["assertions_failed"]
+    skipped_cnt = parsed["assertions_skipped"]
+    declared_checks = list(parsed["checks_verified"] or (checks_verified or []))
+
+    all_passed = (
+        not timed_out
+        and exit_code == 0
+        and parsed["recognized"]
+        and total_cnt > 0
+        and passed_cnt == total_cnt
+        and failed_cnt == 0
+        and skipped_cnt == 0
+    )
+    probe_status = "passed" if all_passed else ("unverified" if (not timed_out and exit_code == 0 and not parsed["recognized"]) else "failed")
+
     payload: dict[str, Any] = {
         "schema_version": 1,
         "producer": "laravel-migrate-runner",
         "artifact_kind": "rollback_verification" if is_rollback else "state_verification",
-        "run_id": f"run-{hashlib.sha256(f'{started_at}|{boundary_id}|{' '.join(command)}'.encode()).hexdigest()[:12]}",
+        "probe_mode": "mutating" if allow_mutating else "read_only",
+        "run_id": f"run-{hashlib.sha256(f'{started_at}|{boundary_id}|{joined_cmd}'.encode()).hexdigest()[:12]}",
         "boundary_id": boundary_id,
         "target": active_target,
         "source_fingerprint": source_sha,
         "audit_fingerprint": audit_sha,
         "plan_fingerprint": plan_sha,
         "test_suite": test_suite,
+        "test_framework": parsed["test_framework"],
+        "test_cases": parsed["test_cases"],
         "started_at": started_at,
         "completed_at": completed_at,
+        "timeout_seconds": bound_timeout,
+        "timed_out": timed_out,
         "command": command,
-        "exit_code": proc.returncode,
+        "exit_code": exit_code,
         "assertions_total": total_cnt,
-        "assertions_passed": total_cnt if passed else 0,
-        "assertions_failed": 0 if passed else total_cnt,
-        "checks_verified": checks_verified,
-        "rollback_tested": bool(is_rollback and passed),
-        "status": "passed" if passed else "failed",
-        "stdout_tail": proc.stdout[-1000:],
-        "stderr_tail": proc.stderr[-1000:],
+        "assertions_passed": passed_cnt,
+        "assertions_failed": failed_cnt,
+        "assertions_skipped": skipped_cnt,
+        "checks_verified": declared_checks,
+        "rollback_tested": bool(is_rollback and all_passed),
+        "status": probe_status,
+        "stdout_tail": stdout_raw[-1000:],
+        "stderr_tail": stderr_raw[-1000:],
     }
     atomic_write_json(target_out, payload)
     return {"artifact": target_out.relative_to(ws).as_posix(), "payload": payload}
@@ -736,31 +1010,54 @@ def import_state_evidence(
     boundary_id: str,
     dest_name: str | None = None,
 ) -> dict[str, Any]:
-    """Import an external CI schema-v1 evidence JSON into .laravel-migrate/verification/imported/ with provenance binding."""
+    """Import an external CI schema-v1 evidence JSON, preserving and validating original provenance and fingerprints."""
     ws = workspace.resolve()
     src = source_file.resolve()
     if not src.is_file():
         raise ValueError(f"External CI evidence file not found: {source_file}")
-    payload = json.loads(src.read_bytes().decode("utf-8"))
+    raw_bytes = src.read_bytes()
+    payload = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(payload, dict) or payload.get("schema_version") != 1:
         raise ValueError("Imported evidence must be a schema_version=1 JSON object")
+    orig_producer = str(payload.get("producer") or "")
+    if orig_producer not in APPROVED_EVIDENCE_PRODUCERS:
+        raise ValueError(f"Imported evidence has untrusted producer '{orig_producer}'")
     if payload.get("boundary_id") != boundary_id:
         raise ValueError(
             f"Imported evidence boundary_id '{payload.get('boundary_id')}' != '{boundary_id}'"
         )
+
     state = load_state(ws)
     active_target = str(state.get("active_target") or "") or None
     audit_sha, source_sha, plan_sha = _workspace_fingerprints(ws, active_target)
-    ext_sha = hashlib.sha256(src.read_bytes()).hexdigest()
+
+    # Reject stale or mismatched fingerprints instead of rewriting them!
+    if audit_sha and str(payload.get("audit_fingerprint") or "") != audit_sha:
+        raise ValueError("Imported CI evidence audit_fingerprint does not match current audit/inventory.json")
+    if source_sha and str(payload.get("source_fingerprint") or "") != source_sha:
+        raise ValueError("Imported CI evidence source_fingerprint does not match current source-fingerprint.json")
+    if plan_sha and str(payload.get("plan_fingerprint") or "") != plan_sha:
+        raise ValueError("Imported CI evidence plan_fingerprint does not match current plan.json")
+
+    ci_prov = payload.get("ci_provenance") if isinstance(payload.get("ci_provenance"), dict) else {}
+    ext_sha = hashlib.sha256(raw_bytes).hexdigest()
+    workflow_run_id = str(ci_prov.get("workflow_run_id") or payload.get("workflow_run_id") or "").strip()
+    commit_sha = str(ci_prov.get("commit_sha") or payload.get("commit_sha") or "").strip()
+    if not workflow_run_id or not commit_sha:
+        raise ValueError("Imported CI evidence must include non-empty workflow_run_id and commit_sha")
+
+    # Preserve original producer and fingerprints untouched; attach import audit trail separately
     imported_payload = {
         **payload,
-        "producer": "laravel-migrate-ci-import",
-        "imported_from": str(src),
-        "external_sha256": ext_sha,
-        "audit_fingerprint": audit_sha,
-        "source_fingerprint": source_sha,
-        "plan_fingerprint": plan_sha,
-        "imported_at": utc_now(),
+        "ci_provenance": {
+            **ci_prov,
+            "workflow_run_id": workflow_run_id,
+            "commit_sha": commit_sha,
+            "original_producer": orig_producer,
+            "external_sha256": ext_sha,
+            "imported_from": str(src),
+            "imported_at": utc_now(),
+        },
     }
     imp_dir = ws / ".laravel-migrate" / "verification" / "imported"
     imp_dir.mkdir(parents=True, exist_ok=True)
@@ -1018,7 +1315,9 @@ def main(argv: list[str] | None = None) -> int:
     p_probe.add_argument("--boundary-id", required=True)
     p_probe.add_argument("--test-suite", default="state-probe")
     p_probe.add_argument("--check", action="append", dest="checks", default=[], help="Boundary check name verified (repeatable).")
-    p_probe.add_argument("--assertions-total", type=int, default=1)
+    p_probe.add_argument("--timeout", type=int, default=60)
+    p_probe.add_argument("--allow-mutating", action="store_true")
+    p_probe.add_argument("--destructive-approved", action="store_true")
     p_probe.add_argument("--rollback", action="store_true")
     p_probe.add_argument("--output", help="Optional artifact path inside .laravel-migrate/verification.")
     p_probe.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute after `--`.")
@@ -1116,11 +1415,13 @@ def main(argv: list[str] | None = None) -> int:
             ws,
             boundary_id=args.boundary_id,
             command=raw_cmd,
-            checks_verified=args.checks or list(BOUNDARY_REQUIRED_CHECKS.get(args.boundary_id, ("checked",))),
+            checks_verified=args.checks or None,
             test_suite=args.test_suite,
-            assertions_total=args.assertions_total,
             is_rollback=args.rollback,
             output_path=Path(args.output) if args.output else None,
+            timeout_seconds=args.timeout,
+            allow_mutating=args.allow_mutating,
+            destructive_approved=args.destructive_approved,
         )
     elif args.command == "import-evidence":
         res = import_state_evidence(

@@ -296,7 +296,7 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             self.assertFalse(prot_tol_fail["parity"])
             self.assertTrue(prot_tol_fail["policy_errors"])
 
-            # Decimal monetary tolerance works ONLY with explicit allow_protected_overrides=True + approved_by, and records suppressed diffs
+            # Decimal monetary tolerance works ONLY with full immutable approval_record (expires_at, migration_run, currency, max_affected_rows)
             prot_tol_ok = db_mod.compare_deltas(
                 {"orders": {"inserted": [{"id": 1, "total": "10.00"}], "updated": [], "deleted": []}},
                 {"orders": {"inserted": [{"id": 1, "total": "10.01"}], "updated": [], "deleted": []}},
@@ -305,14 +305,68 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
                     "orders.total": {
                         "mode": "tolerance",
                         "max_delta": "0.02",
-                        "reason": "fx rounding explicitly approved",
-                        "approved_by": "finance-lead",
+                        "approval_record": {
+                            "approved_by": "finance-lead",
+                            "reason": "fx rounding explicitly approved",
+                            "column": "orders.total",
+                            "migration_run": "mig-2026-12-05",
+                            "expires_at": "2099-01-01T00:00:00Z",
+                            "currency": "USD",
+                            "max_affected_rows": 5,
+                        },
                     }
                 },
             )
             self.assertTrue(prot_tol_ok["parity"], prot_tol_ok)
             self.assertEqual(prot_tol_ok["applied_column_policies"][0]["suppressed_mismatches_count"], 1)
             self.assertEqual(len(prot_tol_ok["applied_column_policies"][0]["suppressed_sample_diffs"]), 1)
+
+            # Expired approval_record, missing currency on financial column, and max_affected_rows exceeded must all fail!
+            expired_fail = db_mod.compare_deltas(
+                {"orders": {"inserted": [{"id": 1, "total": "10.00"}], "updated": [], "deleted": []}},
+                {"orders": {"inserted": [{"id": 1, "total": "10.01"}], "updated": [], "deleted": []}},
+                allow_protected_overrides=True,
+                column_policies={
+                    "orders.total": {
+                        "mode": "tolerance",
+                        "max_delta": "0.02",
+                        "approval_record": {
+                            "approved_by": "finance-lead",
+                            "reason": "old approval",
+                            "column": "orders.total",
+                            "migration_run": "mig-1",
+                            "expires_at": "2020-01-01T00:00:00Z",
+                            "currency": "USD",
+                            "max_affected_rows": 5,
+                        },
+                    }
+                },
+            )
+            self.assertFalse(expired_fail["parity"])
+            self.assertTrue(any("expired" in e for e in expired_fail["policy_errors"]), expired_fail["policy_errors"])
+
+            max_rows_fail = db_mod.compare_deltas(
+                {"orders": {"inserted": [{"id": 1, "total": "10.00"}, {"id": 2, "total": "20.00"}], "updated": [], "deleted": []}},
+                {"orders": {"inserted": [{"id": 1, "total": "10.01"}, {"id": 2, "total": "20.01"}], "updated": [], "deleted": []}},
+                allow_protected_overrides=True,
+                column_policies={
+                    "orders.total": {
+                        "mode": "tolerance",
+                        "max_delta": "0.02",
+                        "approval_record": {
+                            "approved_by": "finance-lead",
+                            "reason": "limit 1 row",
+                            "column": "orders.total",
+                            "migration_run": "mig-2",
+                            "expires_at": "2099-01-01T00:00:00Z",
+                            "currency": "USD",
+                            "max_affected_rows": 1,
+                        },
+                    }
+                },
+            )
+            self.assertFalse(max_rows_fail["parity"])
+            self.assertTrue(any("max_affected_rows" in e for e in max_rows_fail["policy_errors"]), max_rows_fail["policy_errors"])
 
             # Patternless deterministic policy & negative/NaN tolerance must also fail
             bad_det = db_mod.compare_deltas(
@@ -377,11 +431,29 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
                 {"orders": {"inserted": [{"id": 1, "total": "10.01", "currency": "INR"}], "updated": [], "deleted": []}},
                 allow_protected_overrides=True,
                 column_policies={
-                    "orders.currency": {"mode": "ignored", "approved_by": "cfo", "reason": "attempt to mask currency"},
+                    "orders.currency": {
+                        "mode": "ignored",
+                        "approval_record": {
+                            "approved_by": "cfo",
+                            "reason": "attempt to mask currency",
+                            "column": "orders.currency",
+                            "migration_run": "mig-3",
+                            "expires_at": "2099-01-01T00:00:00Z",
+                            "max_affected_rows": 5,
+                        },
+                    },
                     "orders.total": {
                         "mode": "tolerance",
                         "max_delta": "0.02",
-                        "approval_record": {"approved_by": "cfo", "reason": "rounding", "column": "orders.total", "currency": "USD"},
+                        "approval_record": {
+                            "approved_by": "cfo",
+                            "reason": "rounding",
+                            "column": "orders.total",
+                            "migration_run": "mig-3",
+                            "expires_at": "2099-01-01T00:00:00Z",
+                            "currency": "USD",
+                            "max_affected_rows": 5,
+                        },
                     },
                 },
             )

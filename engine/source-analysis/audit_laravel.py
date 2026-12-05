@@ -243,6 +243,26 @@ def inspect_routes_static(source_dir: Path) -> list[dict[str, Any]]:
     return discovered
 
 
+def _sanitized_artisan_env() -> dict[str, str]:
+    """Build strictly allowlisted environment for isolated read-only PHP Artisan inspection without secret leakage."""
+    env: dict[str, str] = {}
+    for k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP", "COMPOSER_HOME"):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    env.update(
+        {
+            "APP_ENV": "testing",
+            "APP_DEBUG": "false",
+            "DB_CONNECTION": "sqlite",
+            "DB_DATABASE": ":memory:",
+            "MAIL_MAILER": "array",
+            "QUEUE_CONNECTION": "sync",
+            "CACHE_STORE": "array",
+        }
+    )
+    return env
+
+
 def _inspect_routes_artisan(source_dir: Path) -> list[dict[str, Any]] | None:
     if not (source_dir / "artisan").is_file() or not (source_dir / "vendor").is_dir():
         return None
@@ -252,6 +272,7 @@ def _inspect_routes_artisan(source_dir: Path) -> list[dict[str, Any]] | None:
     proc = subprocess.run(
         [php_exe, "artisan", "route:list", "--json"],
         cwd=str(source_dir),
+        env=_sanitized_artisan_env(),
         capture_output=True,
         text=True,
         timeout=15,
@@ -1343,16 +1364,7 @@ def inspect_runtime_artisan(source_dir: Path, run_artisan: bool = False) -> dict
     if not run_artisan:
         return runtime
 
-    sanitized_env = {
-        **os.environ,
-        "APP_ENV": "testing",
-        "APP_DEBUG": "false",
-        "DB_CONNECTION": "sqlite",
-        "DB_DATABASE": ":memory:",
-        "MAIL_MAILER": "array",
-        "QUEUE_CONNECTION": "sync",
-        "CACHE_STORE": "array",
-    }
+    sanitized_env = _sanitized_artisan_env()
 
     php_exe = shutil.which("php")
     if php_exe and (source_dir / "artisan").is_file() and (source_dir / "vendor").is_dir():
@@ -1561,8 +1573,8 @@ def _tokenize_php_config(txt: str) -> list[tuple[str, str]]:
     return tokens
 
 
-def _eval_php_expr(tokens: list[tuple[str, str]], pos: int, env_meta: dict[str, str]) -> tuple[str | None, int]:
-    """Recursively evaluate a PHP config expression (string literals, env(), config(), ??, ternary, concat)."""
+def _eval_php_expr(tokens: list[tuple[str, str]], pos: int, env_meta: dict[str, str]) -> tuple[str | None, int, str]:
+    """Recursively evaluate constrained PHP config expressions returning (value, next_pos, resolution_status)."""
     n = len(tokens)
 
     def _skip_parens(idx: int) -> int:
@@ -1577,27 +1589,26 @@ def _eval_php_expr(tokens: list[tuple[str, str]], pos: int, env_meta: dict[str, 
             idx += 1
         return idx
 
-    def _parse_atom(idx: int) -> tuple[str | None, int]:
+    def _parse_atom(idx: int) -> tuple[str | None, int, str]:
         if idx >= n:
-            return None, idx
+            return None, idx, "not_resolved"
         kind, val = tokens[idx]
-        if kind == "STR":
-            return val, idx + 1
-        if kind == "NUM":
-            return val, idx + 1
+        if kind in ("STR", "NUM"):
+            return val, idx + 1, "resolved"
         if kind == "IDENT":
             low = val.lower()
-            if low in ("null",):
-                return None, idx + 1
+            if low == "null":
+                return None, idx + 1, "resolved"
             if low in ("true", "false"):
-                return low, idx + 1
+                return low, idx + 1, "resolved"
+            if low == "match" or val.startswith("$"):
+                return None, idx + 1, "unsupported_expression"
             if idx + 1 < n and tokens[idx + 1] == ("PUNCT", "("):
-                # Parse function arguments separated by commas at paren depth 0
-                arg_vals: list[str | None] = []
+                arg_vals: list[tuple[str | None, str]] = []
                 cur = idx + 2
                 while cur < n and tokens[cur] != ("PUNCT", ")"):
-                    av, cur = _eval_php_expr(tokens, cur, env_meta)
-                    arg_vals.append(av)
+                    av, cur, ast = _eval_php_expr(tokens, cur, env_meta)
+                    arg_vals.append((av, ast))
                     while cur < n and tokens[cur] not in (("PUNCT", ","), ("PUNCT", ")")):
                         if tokens[cur] == ("PUNCT", "("):
                             cur = _skip_parens(cur)
@@ -1607,49 +1618,67 @@ def _eval_php_expr(tokens: list[tuple[str, str]], pos: int, env_meta: dict[str, 
                         cur += 1
                 if cur < n and tokens[cur] == ("PUNCT", ")"):
                     cur += 1
-                if low == "env" and arg_vals:
-                    env_key = str(arg_vals[0] or "").strip()
+                if low in ("env", "getenv") and arg_vals:
+                    env_key = str(arg_vals[0][0] or "").strip()
                     if env_key and str(env_meta.get(env_key) or "").strip():
-                        return str(env_meta[env_key]).strip(), cur
-                    return (arg_vals[1] if len(arg_vals) > 1 else None), cur
+                        return str(env_meta[env_key]).strip(), cur, "resolved"
+                    if len(arg_vals) > 1:
+                        def_val, def_st = arg_vals[1]
+                        return def_val, cur, def_st
+                    return None, cur, "partially_resolved"
                 if low == "config" and len(arg_vals) > 1:
-                    return arg_vals[1], cur
-                return None, cur
-            return None, idx + 1
+                    return arg_vals[1][0], cur, arg_vals[1][1]
+                return None, cur, "unsupported_expression"
+            # Bare PHP constant (e.g. DB_CONNECTION) or class::const is unresolved statically
+            return None, idx + 1, "unsupported_expression"
         if tokens[idx] == ("PUNCT", "("):
-            inner, cur = _eval_php_expr(tokens, idx + 1, env_meta)
+            inner, cur, st = _eval_php_expr(tokens, idx + 1, env_meta)
             if cur < n and tokens[cur] == ("PUNCT", ")"):
                 cur += 1
-            return inner, cur
-        return None, idx + 1
+            return inner, cur, st
+        return None, idx + 1, "unsupported_expression"
 
-    lhs, pos = _parse_atom(pos)
+    lhs, pos, status = _parse_atom(pos)
     while pos < n:
         if tokens[pos] == ("PUNCT", "."):
-            rhs, pos = _parse_atom(pos + 1)
+            rhs, pos, rhs_st = _parse_atom(pos + 1)
+            if status == "unsupported_expression" or rhs_st == "unsupported_expression":
+                return None, pos, "unsupported_expression"
             if lhs is not None and rhs is not None:
                 lhs = lhs + rhs
             elif rhs is not None:
                 lhs = rhs
             continue
         if tokens[pos] == ("OP", "??"):
-            rhs, pos = _eval_php_expr(tokens, pos + 1, env_meta)
-            lhs = lhs if (lhs is not None and str(lhs) != "") else rhs
+            rhs, pos, rhs_st = _eval_php_expr(tokens, pos + 1, env_meta)
+            if lhs is not None and str(lhs) != "":
+                continue
+            lhs, status = rhs, rhs_st
             continue
         if tokens[pos] == ("PUNCT", "?"):
-            t_val, pos = _eval_php_expr(tokens, pos + 1, env_meta)
+            if pos + 1 < n and tokens[pos + 1] == ("PUNCT", ":"):
+                # Elvis operator `lhs ?: rhs`
+                rhs, pos, rhs_st = _eval_php_expr(tokens, pos + 2, env_meta)
+                if lhs is not None and str(lhs) not in ("", "false", "0"):
+                    continue
+                lhs, status = rhs, rhs_st
+                continue
+            t_val, pos, t_st = _eval_php_expr(tokens, pos + 1, env_meta)
             if pos < n and tokens[pos] == ("PUNCT", ":"):
-                f_val, pos = _eval_php_expr(tokens, pos + 1, env_meta)
+                f_val, pos, f_st = _eval_php_expr(tokens, pos + 1, env_meta)
             else:
-                f_val = None
-            lhs = t_val if (lhs is not None and str(lhs) not in ("", "false", "0")) else f_val
+                f_val, f_st = None, "not_resolved"
+            if lhs is not None and str(lhs) not in ("", "false", "0"):
+                lhs, status = t_val, t_st
+            else:
+                lhs, status = f_val, f_st
             continue
         break
-    return lhs, pos
+    return lhs, pos, status
 
 
-def _extract_php_config_driver(txt: str, config_keys: tuple[str, ...], env_meta: dict[str, str]) -> str:
-    """Resolve top-level config key expressions (supporting nested env(), config(), ??, ternary, comments)."""
+def _evaluate_php_config_driver(txt: str, config_keys: tuple[str, ...], env_meta: dict[str, str]) -> tuple[str, str]:
+    """Resolve top-level config key expressions, returning (value, resolution_status)."""
     tokens = _tokenize_php_config(txt)
     n = len(tokens)
     for target_depth in (1, None):
@@ -1668,10 +1697,59 @@ def _extract_php_config_driver(txt: str, config_keys: tuple[str, ...], env_meta:
             if target_depth is not None and (bracket_depth != target_depth or paren_depth != 0):
                 continue
             if kind == "STR" and val in config_keys and tokens[i + 1] == ("OP", "=>"):
-                resolved, _ = _eval_php_expr(tokens, i + 2, env_meta)
+                resolved, _, res_status = _eval_php_expr(tokens, i + 2, env_meta)
+                if res_status == "unsupported_expression":
+                    return "", "unsupported_expression"
                 if resolved is not None and str(resolved).strip():
-                    return str(resolved).strip()
-    return ""
+                    return str(resolved).strip(), res_status
+                return "", res_status
+    return "", "not_resolved"
+
+
+def _extract_php_config_driver(txt: str, config_keys: tuple[str, ...], env_meta: dict[str, str]) -> str:
+    """Resolve top-level config key expressions (supporting nested env(), config(), getenv(), ?:, ??, ternary, comments)."""
+    val, _ = _evaluate_php_config_driver(txt, config_keys, env_meta)
+    return val
+
+
+def _resolve_laravel_runtime_driver_with_status(
+    source_dir: Path,
+    env_meta: dict[str, str],
+    env_keys: tuple[str, ...],
+    config_file: str,
+    config_keys: tuple[str, ...],
+    fallback: str,
+    runtime_about: dict[str, Any] | None = None,
+    about_driver_key: str = "",
+) -> tuple[str, str, str, str]:
+    """Resolve driver, provenance tier, and explicit config resolution status."""
+    drivers_about = (runtime_about or {}).get("drivers") if isinstance(runtime_about, dict) else None
+    runtime_val = str(drivers_about.get(about_driver_key) or "").strip() if isinstance(drivers_about, dict) and about_driver_key else ""
+
+    env_val = ""
+    for ek in env_keys:
+        v = (env_meta.get(ek) or "").strip()
+        if v:
+            env_val = v
+            break
+
+    static_val = ""
+    static_status = "not_resolved"
+    cfg_path = source_dir / config_file
+    if cfg_path.is_file():
+        txt = _read_text(cfg_path)
+        static_val, static_status = _evaluate_php_config_driver(txt, config_keys, env_meta)
+
+    if runtime_val:
+        prov = "effective_config_confirmed" if (not env_val or runtime_val == env_val) else "runtime_config_observed"
+        return runtime_val, f"artisan about ({about_driver_key})", prov, "runtime_only" if not env_val and not static_val else "resolved"
+    if env_val:
+        return env_val, ".env", "environment_config_detected", "resolved"
+    if static_val:
+        return static_val, config_file, "static_config_detected", static_status
+    if static_status == "unsupported_expression":
+        return "unknown", config_file, "not_resolved", "unsupported_expression"
+    return fallback, "default_fallback", "not_resolved", static_status
 
 
 def _resolve_laravel_runtime_driver(
@@ -1685,30 +1763,10 @@ def _resolve_laravel_runtime_driver(
     about_driver_key: str = "",
 ) -> tuple[str, str, str]:
     """Resolve driver and explicit provenance tier without overstating static hints as effective runtime config."""
-    drivers_about = (runtime_about or {}).get("drivers") if isinstance(runtime_about, dict) else None
-    runtime_val = str(drivers_about.get(about_driver_key) or "").strip() if isinstance(drivers_about, dict) and about_driver_key else ""
-
-    env_val = ""
-    for ek in env_keys:
-        v = (env_meta.get(ek) or "").strip()
-        if v:
-            env_val = v
-            break
-
-    static_val = ""
-    cfg_path = source_dir / config_file
-    if cfg_path.is_file():
-        txt = _read_text(cfg_path)
-        static_val = _extract_php_config_driver(txt, config_keys, env_meta)
-
-    if runtime_val:
-        prov = "effective_config_confirmed" if (not env_val or runtime_val == env_val) else "runtime_config_observed"
-        return runtime_val, f"artisan about ({about_driver_key})", prov
-    if env_val:
-        return env_val, ".env", "environment_config_detected"
-    if static_val:
-        return static_val, config_file, "static_config_detected"
-    return fallback, "default_fallback", "not_resolved"
+    val, src, prov, _ = _resolve_laravel_runtime_driver_with_status(
+        source_dir, env_meta, env_keys, config_file, config_keys, fallback, runtime_about, about_driver_key
+    )
+    return val, src, prov
 
 
 def classify_state_boundaries(
@@ -1724,16 +1782,16 @@ def classify_state_boundaries(
     """Classify persistent state boundaries, driver provenance tiers, rollback rules, and M37 statuses."""
     env_meta = database.get("env_metadata") or {}
     about = (runtime_info or {}).get("about") if isinstance(runtime_info, dict) else None
-    db_driver, db_src, db_prov = _resolve_laravel_runtime_driver(
+    db_driver, db_src, db_prov, db_res = _resolve_laravel_runtime_driver_with_status(
         source_dir, env_meta, ("DB_CONNECTION",), "config/database.php", ("default",), "unknown", about, "database"
     )
-    session_driver, sess_src, sess_prov = _resolve_laravel_runtime_driver(
+    session_driver, sess_src, sess_prov, sess_res = _resolve_laravel_runtime_driver_with_status(
         source_dir, env_meta, ("SESSION_DRIVER",), "config/session.php", ("driver",), "file", about, "session"
     )
-    queue_driver, q_src, q_prov = _resolve_laravel_runtime_driver(
+    queue_driver, q_src, q_prov, q_res = _resolve_laravel_runtime_driver_with_status(
         source_dir, env_meta, ("QUEUE_CONNECTION",), "config/queue.php", ("default",), "sync", about, "queue"
     )
-    cache_driver, cache_src, cache_prov = _resolve_laravel_runtime_driver(
+    cache_driver, cache_src, cache_prov, cache_res = _resolve_laravel_runtime_driver_with_status(
         source_dir, env_meta, ("CACHE_STORE", "CACHE_DRIVER"), "config/cache.php", ("default",), "file", about, "cache"
     )
 
@@ -1755,6 +1813,7 @@ def classify_state_boundaries(
                 "category": "database_records",
                 "config_source": db_src,
                 "config_provenance": db_prov,
+                "config_resolution_status": db_res,
                 "source_format": f"{db_driver}_tables_and_migrations",
                 "source_location": "database/migrations",
                 "target_format": f"{db_driver}_tables_and_migrations",
@@ -1779,6 +1838,7 @@ def classify_state_boundaries(
                     "category": "sessions_and_auth",
                     "config_source": sess_src,
                     "config_provenance": sess_prov,
+                    "config_resolution_status": sess_res,
                     "source_format": f"laravel_session_{session_driver}_php_serialize",
                     "source_location": "config/session.php",
                     "target_format": "target_session_or_token_store",
@@ -1802,6 +1862,7 @@ def classify_state_boundaries(
                     "category": "queues_and_events",
                     "config_source": q_src,
                     "config_provenance": q_prov,
+                    "config_resolution_status": q_res,
                     "source_format": f"laravel_queue_{queue_driver}_php_serialize",
                     "source_location": "app/Jobs",
                     "target_format": "target_json_job_payload",
@@ -1847,6 +1908,7 @@ def classify_state_boundaries(
                     "category": "cache_and_redis",
                     "config_source": cache_src,
                     "config_provenance": cache_prov,
+                    "config_resolution_status": cache_res,
                     "source_format": f"laravel_cache_{cache_driver}",
                     "source_location": "config/cache.php",
                     "target_format": "target_json_cache",
