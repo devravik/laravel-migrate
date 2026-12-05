@@ -58,6 +58,7 @@ jobs:
 
       - name: Install Laravel CLI for live Go scaffold compilation
         run: |
+          echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
           curl -fsSL https://laravel.com/install.sh | LARAVEL_CLI_NO_MODIFY_PATH=1 sh
           echo "$HOME/.laravel/bin" >> "$GITHUB_PATH"
           "$HOME/.laravel/bin/laravel" --version
@@ -138,6 +139,7 @@ jobs:
 
       - name: Install PostgreSQL client & Laravel CLI
         run: |
+          echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
           sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
           curl -fsSL https://laravel.com/install.sh | LARAVEL_CLI_NO_MODIFY_PATH=1 sh
           echo "$HOME/.laravel/bin" >> "$GITHUB_PATH"
