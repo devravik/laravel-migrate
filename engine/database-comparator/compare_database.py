@@ -481,6 +481,70 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None) -> dict[str,
     return snap
 
 
+def list_migration_ids(project_dir: Path) -> list[str]:
+    """List ordered migration IDs under database/migrations/, skipping registry files."""
+    mig_dir = project_dir.resolve() / "database" / "migrations"
+    if not mig_dir.is_dir():
+        return []
+    ignored_names = {"migrations.go", "mod.rs", ".gitkeep", "README.md"}
+    allowed_exts = {".php", ".go", ".rs", ".sql"}
+    ids: list[str] = []
+    for path in sorted(mig_dir.iterdir(), key=lambda p: p.name):
+        if path.is_file() and path.name not in ignored_names and path.suffix in allowed_exts:
+            ids.append(path.stem)
+    return ids
+
+
+def verify_migration_history(
+    source_migrations: list[str],
+    target_migrations: list[str],
+    source_applied: list[str] | None = None,
+    target_applied: list[str] | None = None,
+) -> dict[str, Any]:
+    """Verify target replicates all historical PHP migrations in exact chronological order."""
+    src_ids = [Path(m).stem for m in source_migrations]
+    tgt_ids = [Path(m).stem for m in target_migrations]
+    src_set = set(src_ids)
+    tgt_set = set(tgt_ids)
+
+    missing_in_target = [m for m in src_ids if m not in tgt_set]
+    extra_in_target = [m for m in tgt_ids if m not in src_set]
+
+    # Shared historical migrations must preserve exact chronological relative order
+    shared_src = [m for m in src_ids if m in tgt_set]
+    shared_tgt = [m for m in tgt_ids if m in src_set]
+    order_preserved = shared_src == shared_tgt
+
+    # Any new target-only migrations must appear strictly AFTER the last historical PHP migration
+    extra_before_historical: list[str] = []
+    if src_ids and extra_in_target:
+        last_hist_idx = max((i for i, m in enumerate(tgt_ids) if m in src_set), default=-1)
+        for i, m in enumerate(tgt_ids):
+            if m in extra_in_target and i < last_hist_idx:
+                extra_before_historical.append(m)
+
+    applied_mismatch = False
+    if source_applied is not None and target_applied is not None:
+        applied_mismatch = source_applied != target_applied
+
+    compatible = (
+        not missing_in_target
+        and order_preserved
+        and not extra_before_historical
+        and not applied_mismatch
+    )
+    return {
+        "compatible": compatible,
+        "source_count": len(src_ids),
+        "target_count": len(tgt_ids),
+        "missing_in_target": missing_in_target,
+        "extra_in_target": extra_in_target,
+        "order_preserved": order_preserved,
+        "extra_before_historical": extra_before_historical,
+        "applied_mismatch": applied_mismatch,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Database snapshot and continuity comparator.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -521,6 +585,11 @@ def main(argv: list[str] | None = None) -> int:
     p_all.add_argument("--target-after", required=True)
     p_all.add_argument("--output")
 
+    p_mig = sub.add_parser("compare-migrations", help="Compare chronological migration history between PHP and Go/Rust.")
+    p_mig.add_argument("--source-dir", required=True)
+    p_mig.add_argument("--target-dir", required=True)
+    p_mig.add_argument("--output")
+
     args = parser.parse_args(argv)
     if args.command == "snapshot-sqlite":
         snap = snapshot_sqlite(Path(args.db), Path(args.output))
@@ -552,6 +621,18 @@ def main(argv: list[str] | None = None) -> int:
         s = json.loads(Path(args.source).read_text(encoding="utf-8"))
         t = json.loads(Path(args.target).read_text(encoding="utf-8"))
         res = compare_schemas(s.get("schema", s), t.get("schema", t))
+        encoded = json.dumps(res, indent=2) + "\n"
+        if args.output:
+            out_p = Path(args.output)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(encoded, encoding="utf-8")
+        print(encoded.strip())
+        return 0 if res["compatible"] else 1
+
+    if args.command == "compare-migrations":
+        src_ids = list_migration_ids(Path(args.source_dir))
+        tgt_ids = list_migration_ids(Path(args.target_dir))
+        res = verify_migration_history(src_ids, tgt_ids)
         encoded = json.dumps(res, indent=2) + "\n"
         if args.output:
             out_p = Path(args.output)

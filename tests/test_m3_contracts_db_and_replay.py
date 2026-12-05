@@ -468,6 +468,55 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             src_srv.server_close()
             tgt_srv.server_close()
 
+    def test_migration_history_replication_and_order_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_migs = ws / "php" / "database" / "migrations"
+            go_migs = ws / "go" / "database" / "migrations"
+            php_migs.mkdir(parents=True)
+            go_migs.mkdir(parents=True)
+
+            (php_migs / "2021_01_01_000000_create_users_table.php").write_text("<?php\n", encoding="utf-8")
+            (php_migs / "2022_05_10_000000_add_role_to_users.php").write_text("<?php\n", encoding="utf-8")
+
+            # Target replicates both in exact order + adds migrations.go registry + new future migration
+            (go_migs / "migrations.go").write_text("package migrations\n", encoding="utf-8")
+            (go_migs / "2021_01_01_000000_create_users_table.go").write_text("package migrations\n", encoding="utf-8")
+            (go_migs / "2022_05_10_000000_add_role_to_users.go").write_text("package migrations\n", encoding="utf-8")
+            (go_migs / "2026_12_05_000000_add_go_feature_flag.go").write_text("package migrations\n", encoding="utf-8")
+
+            out_ok = ws / "mig-ok.json"
+            rc_ok = db_mod.main(
+                [
+                    "compare-migrations",
+                    "--source-dir",
+                    str(ws / "php"),
+                    "--target-dir",
+                    str(ws / "go"),
+                    "--output",
+                    str(out_ok),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            ok_data = json.loads(out_ok.read_text(encoding="utf-8"))
+            self.assertTrue(ok_data["compatible"])
+            self.assertEqual(ok_data["extra_in_target"], ["2026_12_05_000000_add_go_feature_flag"])
+
+            # Missing historical migration must fail
+            (go_migs / "2022_05_10_000000_add_role_to_users.go").unlink()
+            rc_miss = db_mod.main(
+                ["compare-migrations", "--source-dir", str(ws / "php"), "--target-dir", str(ws / "go")]
+            )
+            self.assertEqual(rc_miss, 1)
+
+            # Out-of-order / new migration inserted before historical migration must fail
+            bad_order = db_mod.verify_migration_history(
+                ["2021_01_01_000000_a", "2022_05_10_000000_b"],
+                ["2022_05_10_000000_b", "2021_01_01_000000_a"],
+            )
+            self.assertFalse(bad_order["compatible"])
+            self.assertFalse(bad_order["order_preserved"])
+
 
 if __name__ == "__main__":
     unittest.main()

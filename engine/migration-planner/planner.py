@@ -198,7 +198,42 @@ def generate_migration_plan(
 
     entries: list[dict[str, Any]] = []
     entries_by_feature: dict[str, dict[str, Any]] = {}
-    for idx, feat in enumerate(ordered_features, start=1):
+
+    ordered_migs = list(database.get("migrations") or [])
+    schema_dumps = list(database.get("schema_dumps") or [])
+    migration_ids = [
+        str(m.get("migration_id") or Path(m.get("file", "")).stem)
+        for m in (database.get("migration_history") or [])
+    ] or [Path(m).stem for m in ordered_migs]
+
+    if ordered_migs or schema_dumps:
+        mig_targets = (
+            ["database/migrations/<timestamp>_<name>.go", "database/migrations/migrations.go"]
+            if target_kind == "go"
+            else ["database/migrations/<timestamp>_<name>.rs", "src/app.rs"]
+        )
+        db_mig_entry = build_feature_plan_entry(
+            feature="database_migrations",
+            target_kind=target_kind,
+            framework_version=fw_version,
+            source_files=ordered_migs + schema_dumps,
+            native_skills=[s for s in ("database-and-models",) if s in discovered_skill_names] or discovered_skill_names,
+            contract_ids=["database.migrations.history.v1"],
+            target_files=mig_targets,
+            priority=1,
+        )
+        db_mig_entry["required_checks"] = [
+            "migration_history_parity",
+            "fresh_db_schema_parity",
+            "existing_db_continuity",
+            "database_delta_parity",
+        ]
+        db_mig_entry["ordered_migration_ids"] = migration_ids
+        entries.append(db_mig_entry)
+        entries_by_feature["database_migrations"] = db_mig_entry
+
+    start_prio = len(entries) + 1
+    for idx, feat in enumerate(ordered_features, start=start_prio):
         matched_src = _match_files(all_source_files, feat)
         for route in inventory.get("routes", []):
             if _slug_from_uri(str(route.get("uri", "/"))) == feat and route.get("file"):
@@ -332,6 +367,8 @@ def generate_migration_plan(
         "database_continuity": {
             "driver": (database.get("env_metadata") or {}).get("DB_CONNECTION", "unknown"),
             "tables_to_preserve": database.get("created_tables", []),
+            "migration_count": len(migration_ids),
+            "ordered_migration_ids": migration_ids,
         },
         "subsystems_summary": {
             "commands": len(inventory.get("commands", [])),

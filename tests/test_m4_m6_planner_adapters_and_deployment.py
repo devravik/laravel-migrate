@@ -105,7 +105,8 @@ class TestM4ToM6Pipeline(unittest.TestCase):
                 go_app,
             )
             self.assertEqual(plan["framework_version"], "v0.3.0")
-            self.assertEqual(plan["features"][0]["feature"], "auth")
+            self.assertEqual(plan["features"][0]["feature"], "database_migrations")
+            self.assertEqual(plan["features"][1]["feature"], "auth")
             self.assertTrue((mig / "plans" / "go" / "migration-plan.md").is_file())
             mystery = [p for p in plan["package_compatibility"] if p["package"] == "vendor/mystery-package"][0]
             self.assertEqual(mystery["classification"], "needs_review_or_unsupported")
@@ -228,6 +229,10 @@ class TestM4ToM6Pipeline(unittest.TestCase):
                 "<?php Gate::define('export-ledger', fn($u) => true);\n",
                 encoding="utf-8",
             )
+            (php_app / "database" / "migrations" / "2021_01_01_000000_create_invoices_table.php").write_text(
+                "<?php Schema::create('invoices', function ($t) { $t->id(); });\n",
+                encoding="utf-8",
+            )
 
             mig = ws / ".laravel-migrate"
             audit_mod.audit_laravel_app(php_app, mig / "audit")
@@ -256,7 +261,13 @@ class TestM4ToM6Pipeline(unittest.TestCase):
                 mig / "plans" / "rust",
             )
             feature_names = {f["feature"] for f in plan["features"]}
+            self.assertEqual(plan["features"][0]["feature"], "database_migrations")
+            self.assertEqual(
+                plan["features"][0]["ordered_migration_ids"],
+                ["2021_01_01_000000_create_invoices_table"],
+            )
             for expected in (
+                "database_migrations",
                 "roles_permissions",
                 "console",
                 "scheduler",

@@ -9,6 +9,9 @@
 3. **Preserve timestamps & soft deletes**: Match `created_at`, `updated_at`, and `deleted_at` column semantics and timezone handling.
 4. **Preserve transaction boundaries**: Keep multi-table writes atomic identically to the PHP source.
 5. **Never drop or recreate production tables** automatically.
+6. **Replicate historical migrations in exact chronological order**: Port every PHP migration in `database/migrations/` (and any squashed `database/schema/*.sql`) into the target's `database/migrations/` using the target framework's native schema builder (`database-and-models` skill), preserving exact migration IDs/timestamps (`YYYY_MM_DD_NNNNNN_name`) and cumulative schema transitions (creates, alters, drops, renames, constraints, indexes).
+   - Running `laravel migrate` on a **fresh** target database must yield a schema identical to the PHP source (`compare-schemas`).
+   - Running `laravel migrate` against an **existing production database** at cutover must recognize all historical migrations as already applied and execute only **new** migrations going forward (`compare-migrations`).
 
 ## Verification vs. Production Isolation
 

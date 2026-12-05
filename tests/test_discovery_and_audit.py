@@ -280,6 +280,72 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             self.assertEqual(inv["broadcast_channels"], ["orders.{orderId}"])
             self.assertEqual(inv["storage_disks"], ["local", "s3"])
 
+    def test_chronological_migration_timeline_and_effective_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            php_app = Path(tmp) / "timeline-app"
+            _create_sample_laravel_php(php_app)
+            mig_dir = php_app / "database" / "migrations"
+            # Replace default sample migration with multi-step chronological history
+            for existing in mig_dir.glob("*.php"):
+                existing.unlink()
+
+            (mig_dir / "2021_01_01_000000_create_orders_table.php").write_text(
+                "<?php\nreturn new class extends Migration {\n"
+                "  public function up(): void {\n"
+                "    Schema::create('orders', function (Blueprint $table) {\n"
+                "      $table->id();\n"
+                "      $table->foreignId('user_id')->constrained();\n"
+                "      $table->decimal('total', 10, 2);\n"
+                "      $table->string('legacy_code')->nullable();\n"
+                "      $table->timestamps();\n"
+                "    });\n"
+                "  }\n"
+                "  public function down(): void { Schema::dropIfExists('orders'); }\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            (mig_dir / "2022_05_10_000000_add_notes_and_soft_deletes_to_orders.php").write_text(
+                "<?php\nreturn new class extends Migration {\n"
+                "  public function up(): void {\n"
+                "    Schema::table('orders', function (Blueprint $table) {\n"
+                "      $table->text('notes')->nullable();\n"
+                "      $table->softDeletes();\n"
+                "    });\n"
+                "  }\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            (mig_dir / "2023_08_01_000000_drop_legacy_code_from_orders.php").write_text(
+                "<?php\nreturn new class extends Migration {\n"
+                "  public function up(): void {\n"
+                "    Schema::table('orders', function (Blueprint $table) {\n"
+                "      $table->renameColumn('notes', 'order_notes');\n"
+                "      $table->dropColumn('legacy_code');\n"
+                "    });\n"
+                "  }\n"
+                "};\n",
+                encoding="utf-8",
+            )
+
+            db = audit_mod.audit_laravel_app(php_app)["database"]
+            self.assertEqual(len(db["migration_history"]), 3)
+            self.assertEqual(
+                [m["migration_id"] for m in db["migration_history"]],
+                [
+                    "2021_01_01_000000_create_orders_table",
+                    "2022_05_10_000000_add_notes_and_soft_deletes_to_orders",
+                    "2023_08_01_000000_drop_legacy_code_from_orders",
+                ],
+            )
+            orders_cols = db["effective_schema"]["orders"]["columns"]
+            self.assertIn("id", orders_cols)
+            self.assertEqual(orders_cols["total"]["type"], "NUMERIC(10,2)")
+            self.assertIn("order_notes", orders_cols)
+            self.assertNotIn("notes", orders_cols)
+            self.assertNotIn("legacy_code", orders_cols)
+            self.assertIn("deleted_at", orders_cols)
+            self.assertEqual(db["effective_schema"]["orders"]["foreign_keys"][0]["table"], "users")
+
 
 if __name__ == "__main__":
     unittest.main()

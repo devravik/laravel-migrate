@@ -43,5 +43,5 @@ Create an evidence-backed, framework-native migration plan for `--target=go` or 
    ```
    Review `.laravel-migrate/plans/<go|rust>/plan.json` and `migration-plan.md`, refining Stage B target-native designs with `laravel-go-specialist` / `laravel-rust-specialist` and `database-analyst`.
 
-4. **Confirm database continuity & package decisions**
-   Ensure existing tables, columns, keys, and precision are preserved (`references/database-equivalence.md`), and obtain explicit decisions for any `needs_review_or_unsupported` Composer packages.
+4. **Confirm database continuity, migration history & package decisions**
+   Ensure existing tables, columns, keys, and precision are preserved AND the priority-1 `database_migrations` plan replicates every chronological PHP migration (`migration_history` in `.laravel-migrate/audit/database.json`) using the target's `database-and-models` skill (`references/database-equivalence.md`). Obtain explicit decisions for any `needs_review_or_unsupported` Composer packages.

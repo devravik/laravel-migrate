@@ -187,3 +187,20 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Run full test suite, `claude plugin validate .`, `agy plugin validate .`, push to `origin/main`, and verify GitHub Actions CI passes.
 - **Acceptance Criteria**:
   - All unit/integration tests and CI pass with complete subsystem coverage.
+
+### 13. Historical Migration Timeline Replication & Dual-DB Verification
+- **Status**: `[x]` Completed — added chronological PHP migration operation parser (`migration_history` & `effective_schema`) in `audit_laravel.py`, priority-1 `database_migrations` feature planning in `planner.py`, `verify_migration_history` / `compare-migrations` in `compare_database.py`, and updated `references/database-equivalence.md`, `agents/database-analyst.md`, and `skills/{plan,migrate,verify}/SKILL.md`.
+- **Priority**: High
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+  - `engine/migration-planner/planner.py`
+  - `engine/database-comparator/compare_database.py`
+  - `references/database-equivalence.md`
+  - `agents/database-analyst.md`
+  - `skills/{plan,migrate,verify}/SKILL.md`
+- **Scope**:
+  - Capture every chronological PHP migration (`create`, `table`, `drop`, `rename`, column add/modify/drop/rename, constraints, indexes, FKs) and compute `effective_schema`.
+  - Plan `database_migrations` as priority-1 replicating exact historical migration IDs so fresh `laravel migrate` yields identical schema and existing DB cutovers seamlessly accept new future migrations.
+  - Verify migration history order/completeness via `compare-database.py compare-migrations`.
+- **Acceptance Criteria**:
+  - Chronological multi-migration timelines (create -> alter -> drop -> rename) produce accurate `effective_schema`, priority-1 plans, and `compare-migrations` passes/fails as expected.

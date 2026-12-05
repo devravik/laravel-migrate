@@ -498,6 +498,211 @@ def inspect_events_observers_channels_storage(source_dir: Path) -> dict[str, Any
     }
 
 
+def _extract_up_body(text: str) -> str:
+    """Return only the forward up() migration body so down() does not pollute schema state."""
+    up_m = re.search(r"function\s+up\s*\([^)]*\)[^{]*\{", text)
+    if not up_m:
+        down_m = re.search(r"function\s+down\s*\(", text)
+        return text[: down_m.start()] if down_m else text
+    start = up_m.end()
+    depth = 1
+    i = start
+    while i < len(text) and depth > 0:
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+        i += 1
+    return text[start : i - 1]
+
+
+def _parse_blueprint_operations(block: str) -> list[dict[str, Any]]:
+    """Extract ordered column/index/FK operations from a Blueprint closure."""
+    ops: list[dict[str, Any]] = []
+    # Split statements by ';' outside quotes
+    for raw_stmt in block.split(";"):
+        stmt = raw_stmt.strip()
+        if "$table->" not in stmt:
+            continue
+
+        if m := re.search(r"\$table->id\s*\(\s*(?:['\"]([^'\"]+)['\"])?\s*\)", stmt):
+            ops.append({"op": "add_column", "name": m.group(1) or "id", "type": "BIGINT", "pk": True, "notnull": True})
+            continue
+        if re.search(r"\$table->timestamps(?:Tz)?\s*\(", stmt):
+            ops.append({"op": "add_column", "name": "created_at", "type": "TIMESTAMP", "notnull": False})
+            ops.append({"op": "add_column", "name": "updated_at", "type": "TIMESTAMP", "notnull": False})
+            continue
+        if m := re.search(r"\$table->softDeletes(?:Tz)?\s*\(\s*(?:['\"]([^'\"]+)['\"])?\s*\)", stmt):
+            ops.append({"op": "add_column", "name": m.group(1) or "deleted_at", "type": "TIMESTAMP", "notnull": False})
+            continue
+        if m := re.search(r"\$table->rememberToken\s*\(", stmt):
+            ops.append({"op": "add_column", "name": "remember_token", "type": "VARCHAR(100)", "notnull": False})
+            continue
+        if m := re.search(r"\$table->dropColumn\s*\(\s*(\[[^\]]+\]|['\"][^'\"]+['\"])\s*\)", stmt):
+            cols = re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
+            for col in cols:
+                ops.append({"op": "drop_column", "name": col})
+            continue
+        if m := re.search(r"\$table->renameColumn\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)", stmt):
+            ops.append({"op": "rename_column", "from": m.group(1), "to": m.group(2)})
+            continue
+        if m := re.search(r"\$table->(index|unique|primary)\s*\(\s*(\[[^\]]+\]|['\"][^'\"]+['\"])", stmt):
+            cols = re.findall(r"['\"]([^'\"]+)['\"]", m.group(2))
+            ops.append({"op": "add_index", "kind": m.group(1), "columns": cols})
+            continue
+        if m := re.search(
+            r"\$table->foreign\s*\(\s*['\"]([^'\"]+)['\"]\s*\)->references\s*\(\s*['\"]([^'\"]+)['\"]\s*\)->on\s*\(\s*['\"]([^'\"]+)['\"]\s*\)",
+            stmt,
+        ):
+            ops.append({"op": "add_fk", "from": m.group(1), "to": m.group(2), "table": m.group(3)})
+            continue
+
+        col_m = re.search(
+            r"\$table->(foreignId|foreignUuid|foreignUlid|uuid|ulid|string|char|text|mediumText|longText|integer|bigInteger|unsignedBigInteger|unsignedInteger|smallInteger|tinyInteger|decimal|float|double|boolean|json|jsonb|date|dateTime|time|timestamp|enum)\s*\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*([^)]+))?\)",
+            stmt,
+        )
+        if col_m:
+            lar_type, col_name, extra = col_m.groups()
+            notnull = "->nullable()" not in stmt
+            type_map = {
+                "foreignId": "BIGINT",
+                "bigInteger": "BIGINT",
+                "unsignedBigInteger": "BIGINT",
+                "integer": "INTEGER",
+                "unsignedInteger": "INTEGER",
+                "smallInteger": "SMALLINT",
+                "tinyInteger": "SMALLINT",
+                "string": f"VARCHAR({extra.strip() if extra and extra.strip().isdigit() else '255'})",
+                "char": f"CHAR({extra.strip() if extra and extra.strip().isdigit() else '255'})",
+                "text": "TEXT",
+                "mediumText": "TEXT",
+                "longText": "TEXT",
+                "boolean": "BOOLEAN",
+                "json": "JSON",
+                "jsonb": "JSONB",
+                "date": "DATE",
+                "dateTime": "TIMESTAMP",
+                "timestamp": "TIMESTAMP",
+                "time": "TIME",
+                "uuid": "UUID",
+                "foreignUuid": "UUID",
+                "ulid": "CHAR(26)",
+                "foreignUlid": "CHAR(26)",
+                "decimal": f"NUMERIC({extra.replace(' ', '') if extra else '8,2'})",
+                "float": "DOUBLE PRECISION",
+                "double": "DOUBLE PRECISION",
+                "enum": "VARCHAR(255)",
+            }
+            ops.append(
+                {
+                    "op": "modify_column" if "->change()" in stmt else "add_column",
+                    "name": col_name,
+                    "type": type_map.get(lar_type, lar_type.upper()),
+                    "notnull": notnull,
+                    "unique": "->unique()" in stmt,
+                }
+            )
+            if lar_type in ("foreignId", "foreignUuid", "foreignUlid") and "->constrained" in stmt:
+                ref_m = re.search(r"->constrained\s*\(\s*(?:['\"]([^'\"]+)['\"])?\s*\)", stmt)
+                inferred_tbl = (ref_m.group(1) if ref_m and ref_m.group(1) else None) or (
+                    col_name[:-3] + "s" if col_name.endswith("_id") else col_name + "s"
+                )
+                ops.append({"op": "add_fk", "from": col_name, "to": "id", "table": inferred_tbl})
+    return ops
+
+
+def parse_migration_timeline(
+    source_dir: Path,
+    migrations: list[str],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Parse PHP migrations chronologically to capture exact migration history and resulting schema."""
+    timeline: list[dict[str, Any]] = []
+    effective_schema: dict[str, Any] = {}
+
+    schema_stmt_re = re.compile(
+        r"Schema::(create|table|dropIfExists|drop|rename)\s*\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*(?:['\"]([^'\"]+)['\"]|function\s*\([^)]*\)[^{]*\{))?",
+        re.IGNORECASE,
+    )
+
+    for rel in sorted(migrations):
+        text = _read_text(source_dir / rel)
+        up_body = _extract_up_body(text)
+        mig_id = Path(rel).stem
+        ts_m = re.match(r"^(\d{4}_\d{2}_\d{2}_\d+)_(.+)$", mig_id)
+        mig_ops: list[dict[str, Any]] = []
+
+        pos = 0
+        while True:
+            m = schema_stmt_re.search(up_body, pos)
+            if not m:
+                break
+            action, tbl, rename_to = m.group(1).lower(), m.group(2), m.group(3)
+            pos = m.end()
+
+            if action in ("dropifexists", "drop"):
+                effective_schema.pop(tbl, None)
+                mig_ops.append({"action": "drop_table", "table": tbl})
+                continue
+            if action == "rename" and rename_to:
+                if tbl in effective_schema:
+                    effective_schema[rename_to] = effective_schema.pop(tbl)
+                mig_ops.append({"action": "rename_table", "from": tbl, "to": rename_to})
+                continue
+
+            # Extract Blueprint closure body if present
+            depth = 1
+            i = m.end()
+            while i < len(up_body) and depth > 0:
+                if up_body[i] == "{":
+                    depth += 1
+                elif up_body[i] == "}":
+                    depth -= 1
+                i += 1
+            closure_body = up_body[m.end() : i - 1]
+            pos = i
+            bp_ops = _parse_blueprint_operations(closure_body)
+            mig_ops.append({"action": action, "table": tbl, "operations": bp_ops})
+
+            tbl_state = effective_schema.setdefault(
+                tbl, {"columns": {}, "primary_key": [], "foreign_keys": [], "indexes": []}
+            )
+            for op in bp_ops:
+                kind = op["op"]
+                if kind in ("add_column", "modify_column"):
+                    col_name = op["name"]
+                    tbl_state["columns"][col_name] = {
+                        "type": op["type"],
+                        "notnull": bool(op.get("notnull", True)),
+                        "pk": 1 if op.get("pk") else tbl_state["columns"].get(col_name, {}).get("pk", 0),
+                    }
+                    if op.get("pk") and col_name not in tbl_state["primary_key"]:
+                        tbl_state["primary_key"].append(col_name)
+                elif kind == "drop_column":
+                    tbl_state["columns"].pop(op["name"], None)
+                elif kind == "rename_column":
+                    if op["from"] in tbl_state["columns"]:
+                        tbl_state["columns"][op["to"]] = tbl_state["columns"].pop(op["from"])
+                elif kind == "add_fk":
+                    fk = {"from": op["from"], "table": op["table"], "to": op["to"]}
+                    if fk not in tbl_state["foreign_keys"]:
+                        tbl_state["foreign_keys"].append(fk)
+                elif kind == "add_index":
+                    idx_entry = {"kind": op["kind"], "columns": op["columns"]}
+                    if idx_entry not in tbl_state["indexes"]:
+                        tbl_state["indexes"].append(idx_entry)
+
+        timeline.append(
+            {
+                "file": rel,
+                "migration_id": mig_id,
+                "timestamp_prefix": ts_m.group(1) if ts_m else None,
+                "actions": mig_ops,
+            }
+        )
+
+    return timeline, effective_schema
+
+
 def inspect_database(source_dir: Path) -> dict[str, Any]:
     env_example = source_dir / ".env.example"
     env_live = source_dir / ".env"
@@ -527,6 +732,14 @@ def inspect_database(source_dir: Path) -> dict[str, Any]:
         created_tables.extend(SCHEMA_CREATE_RE.findall(text))
         altered_tables.extend(SCHEMA_TABLE_RE.findall(text))
 
+    migration_history, effective_schema = parse_migration_timeline(source_dir, migrations)
+    schema_dir = source_dir / "database" / "schema"
+    schema_dumps = (
+        sorted(p.relative_to(source_dir).as_posix() for p in schema_dir.glob("*.sql") if p.is_file())
+        if schema_dir.is_dir()
+        else []
+    )
+
     models = _list_php_files(source_dir, "app/Models")
     model_tables: dict[str, str] = {}
     for model in models:
@@ -540,6 +753,9 @@ def inspect_database(source_dir: Path) -> dict[str, Any]:
         "env_keys_present": sorted(set(env_keys)),
         "migration_count": len(migrations),
         "migrations": migrations,
+        "migration_history": migration_history,
+        "schema_dumps": schema_dumps,
+        "effective_schema": effective_schema,
         "created_tables": sorted(set(created_tables)),
         "altered_tables": sorted(set(altered_tables)),
         "explicit_model_tables": model_tables,

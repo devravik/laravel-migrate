@@ -31,8 +31,12 @@ Validate that the migrated target application compiles cleanly, passes native ch
    python3 <plugin-root>/engine/differential-runner/runner.py --contracts-dir .laravel-migrate/contracts --target-url <target_url> --output .laravel-migrate/verification/differential-results.json
    ```
 
-3. **Database Continuity & Delta Parity** (isolated clones only)
-   - Capture baseline & post-action snapshots with `scripts/snapshot-database.sh` or `scripts/capture-database.py`.
+3. **Database Migration History, Fresh-DB Schema & Delta Parity** (isolated clones only)
+   - Verify historical PHP migrations are replicated in chronological order:
+     ```bash
+     python3 <plugin-root>/scripts/compare-database.py compare-migrations --source-dir <source_path> --target-dir <target_path> --output .laravel-migrate/verification/migration-history.json
+     ```
+   - Capture baseline & post-action snapshots with `scripts/snapshot-database.sh` or `scripts/capture-database.py` (including running target `laravel migrate` on an isolated fresh test DB and comparing via `compare-schemas`).
    - Compare schemas and transitions in one step:
      ```bash
      python3 <plugin-root>/scripts/compare-database.py compare-all \

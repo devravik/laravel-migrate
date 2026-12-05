@@ -27,6 +27,7 @@ Implement planned features incrementally into the target Laravel Go or Laravel R
    - Read `<target_path>/AGENTS.md` and the full `SKILL.md` for every mapped skill in `<target_path>/.agents/skills/`.
    - Re-read version-matched framework docs inside `<target_path>` whenever an API is uncertain.
 3. **Implement a complete vertical slice** following `targets/<go|rust>/architecture-rules.md` and `references/pragmatic-solid.md`:
+   - When implementing `database_migrations` (priority 1), read the target's `database-and-models` skill and replicate all historical PHP migrations from `.laravel-migrate/audit/database.json` (`migration_history`) into target `database/migrations/` in exact chronological order, preserving migration IDs/timestamps (`YYYY_MM_DD_NNNNNN_name`) so fresh `laravel migrate` builds the identical schema and existing production databases seamlessly accept new migrations.
    - Routes, resource handlers, request validation, authorization policies, domain operations/services, models, migrations/schema bindings, jobs/events, and frontend pages.
 4. **Write native feature tests** using target framework test utilities (`tests.New(t)` in Go, `#[laravel::test]` in Rust, subsystem fakes).
 5. **Run native quality gates & PHP independence check**:
