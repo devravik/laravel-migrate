@@ -360,7 +360,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - `audit` outputs structured `test_cases` metadata and `parity_report.py` reports test translation coverage without breaking existing summary schemas.
 
 ### 24. Shadow Read-Only Replay, Reverse-Rollback Check & Target CI/License Gate
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — added read-only `shadow_replay` + `--shadow-source-url` CLI in `runner.py`, `crates.io` `license`/`yanked` metadata extraction in `package_advisor.py`, native Go/Rust `deployment/ci/ci.yml` generation in `generator.py`, and unit tests.
 - **Priority**: Medium
 - **Target Files**:
   - `engine/differential-runner/runner.py`

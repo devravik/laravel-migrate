@@ -223,10 +223,14 @@ def lookup_latest_version(
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 crate = data.get("crate") or {}
+                versions = data.get("versions") or []
                 ver = crate.get("max_stable_version") or crate.get("newest_version")
+                matched_ver = next((v for v in versions if v.get("num") == ver), versions[0] if versions else {})
                 return {
                     "latest_version": ver,
                     "published_at": crate.get("updated_at"),
+                    "license": matched_ver.get("license") or crate.get("license"),
+                    "yanked": bool(matched_ver.get("yanked", False)),
                     "lookup_status": "verified_online",
                 }
         except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):

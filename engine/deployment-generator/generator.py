@@ -23,6 +23,7 @@ REQUIRED_DEPLOYMENT_FILES = (
     "workers/worker.conf",
     "scheduler/cron",
     "health-checks/verify-health.sh",
+    "ci/ci.yml",
     "cutover-checklist.md",
     "rollback.md",
 )
@@ -136,6 +137,29 @@ def _render_env_example(
         else:
             lines.append(f"{k}=")
     return "\n".join(lines) + "\n"
+
+
+def _render_ci_workflow(kind: str, app_name: str) -> str:
+    if kind == "go":
+        return (
+            f"name: {app_name}-ci\n\n"
+            "on:\n  push:\n    branches: [main]\n  pull_request:\n\n"
+            "jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "      - uses: actions/setup-go@v5\n        with:\n          go-version: '1.26'\n"
+            "      - run: go vet ./...\n"
+            "      - run: go test -race ./...\n"
+        )
+    return (
+        f"name: {app_name}-ci\n\n"
+        "on:\n  push:\n    branches: [main]\n  pull_request:\n\n"
+        "jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "      - uses: dtolnay/rust-toolchain@stable\n"
+        "      - run: cargo fmt --all -- --check\n"
+        "      - run: cargo clippy --all-targets -- -D warnings\n"
+        "      - run: cargo test\n"
+    )
 
 
 def _render_cutover_checklist(
@@ -283,6 +307,7 @@ def generate_deployment_artifacts(
             'URL="${1:-http://127.0.0.1:8080/up}"\n'
             'curl -fsS --max-time 5 "${URL}"\n'
         ),
+        "ci/ci.yml": _render_ci_workflow(kind, app_name),
         "cutover-checklist.md": _render_cutover_checklist(
             app_name=app_name,
             kind=kind,

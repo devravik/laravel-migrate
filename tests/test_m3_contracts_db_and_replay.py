@@ -824,6 +824,84 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_shadow_read_only_replay_compares_source_and_target(self) -> None:
+        class ShadowSourceHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/api/catalog":
+                    b = json.dumps({"items": ["a", "b"], "total": "10.00"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        class ShadowTargetHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/api/catalog":
+                    b = json.dumps({"items": ["a", "b"], "total": "10.00"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        s_srv = ThreadingHTTPServer(("127.0.0.1", 0), ShadowSourceHandler)
+        t_srv = ThreadingHTTPServer(("127.0.0.1", 0), ShadowTargetHandler)
+        threading.Thread(target=s_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=t_srv.serve_forever, daemon=True).start()
+        try:
+            s_url = f"http://127.0.0.1:{s_srv.server_port}"
+            t_url = f"http://127.0.0.1:{t_srv.server_port}"
+            with tempfile.TemporaryDirectory() as tmp:
+                routes_file = Path(tmp) / "routes.json"
+                out_file = Path(tmp) / "shadow.json"
+                routes_file.write_text(
+                    json.dumps(
+                        {
+                            "routes": [
+                                {"method": "GET", "uri": "/api/catalog"},
+                                {"method": "POST", "uri": "/api/mutate-skipped"},
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                rc = runner_mod.main(
+                    [
+                        "--shadow-source-url",
+                        s_url,
+                        "--target-url",
+                        t_url,
+                        "--routes-file",
+                        str(routes_file),
+                        "--output",
+                        str(out_file),
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                rep = json.loads(out_file.read_text(encoding="utf-8"))
+                self.assertEqual(rep["mode"], "shadow_replay")
+                self.assertEqual(rep["total"], 1)
+                self.assertEqual(rep["overall_status"], "verified")
+                self.assertIn("latency_ratio", rep["results"][0])
+        finally:
+            s_srv.shutdown()
+            t_srv.shutdown()
+            s_srv.server_close()
+            t_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 from pathlib import Path
 from typing import Any
@@ -471,20 +472,153 @@ def replay_all(
     return summary
 
 
+def shadow_replay(
+    source_url: str,
+    target_url: str,
+    routes: list[Any],
+    timeout: float = 10.0,
+    volatile_fields: list[str] | None = None,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """Replay read-only GET/HEAD routes against both PHP baseline and Go/Rust target."""
+    vfields = volatile_fields or ["id", "uuid", "created_at", "updated_at", "timestamp", "token"]
+    src_client = HttpSessionClient()
+    tgt_client = HttpSessionClient()
+    results: list[dict[str, Any]] = []
+
+    for idx, entry in enumerate(routes, start=1):
+        if isinstance(entry, str):
+            method = "GET"
+            uri = entry
+            req_extra: dict[str, Any] = {}
+        elif isinstance(entry, dict):
+            method = str(entry.get("method", "GET")).upper()
+            uri = str(entry.get("uri", "/"))
+            req_extra = {k: v for k, v in entry.items() if k in ("headers", "query")}
+        else:
+            continue
+
+        if method not in ("GET", "HEAD"):
+            continue
+
+        step_spec = {"method": method, "uri": uri, **req_extra}
+        cid = f"shadow.{idx}.v1"
+        try:
+            t0 = time.monotonic()
+            src_res = src_client.execute(source_url, step_spec, timeout=timeout)
+            src_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        except urllib.error.URLError as err:
+            results.append(
+                {
+                    "contract_id": cid,
+                    "method": method,
+                    "uri": uri,
+                    "status": "blocked",
+                    "mismatches": [f"source baseline unreachable: {err.reason}"],
+                }
+            )
+            continue
+
+        try:
+            t1 = time.monotonic()
+            tgt_res = tgt_client.execute(target_url, step_spec, timeout=timeout)
+            tgt_ms = round((time.monotonic() - t1) * 1000.0, 2)
+        except urllib.error.URLError as err:
+            results.append(
+                {
+                    "contract_id": cid,
+                    "method": method,
+                    "uri": uri,
+                    "status": "blocked",
+                    "mismatches": [f"target unreachable: {err.reason}"],
+                }
+            )
+            continue
+
+        transient_contract = {
+            "contract_id": cid,
+            "feature": "shadow",
+            "method": method,
+            "uri": uri,
+            "expected_response": {
+                "status": int(src_res["status"]),
+                "content_type_prefix": src_res["headers"].get("content-type", "").split(";")[0].strip(),
+                "redirect_location": src_res["headers"].get("location"),
+                "json_schema": infer_json_schema(src_res["json"]) if src_res["json"] is not None else None,
+                "json_body": src_res["json"],
+                "volatile_fields": vfields,
+            },
+            "capture_mode": "shadow_replay",
+        }
+        ev = evaluate_response(
+            transient_contract,
+            int(tgt_res["status"]),
+            tgt_res["headers"],
+            tgt_res["body"],
+            actual_set_cookies=tgt_res.get("set_cookies"),
+            actual_byte_length=tgt_res.get("byte_length"),
+            actual_sha256=tgt_res.get("raw_sha256"),
+        )
+        ev["source_ms"] = src_ms
+        ev["target_ms"] = tgt_ms
+        ev["latency_ratio"] = round(tgt_ms / max(src_ms, 0.01), 2)
+        results.append(ev)
+
+    counts: dict[str, int] = {}
+    for r in results:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    if counts.get("failed"):
+        overall = "failed"
+    elif counts.get("blocked"):
+        overall = "blocked"
+    elif not results:
+        overall = "unverified"
+    else:
+        overall = "verified"
+
+    summary = {
+        "mode": "shadow_replay",
+        "overall_status": overall,
+        "total": len(results),
+        "counts": counts,
+        "results": results,
+    }
+    if output_path:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Replay behavioural contracts against target app.")
-    parser.add_argument("--contracts-dir", required=True)
+    parser.add_argument("--contracts-dir", help="Directory of ActionContract JSON files.")
+    parser.add_argument("--shadow-source-url", help="Live PHP baseline URL for read-only shadow replay.")
+    parser.add_argument("--routes-file", help="JSON list of routes or audit inventory.json for shadow replay.")
     parser.add_argument("--target-url", help="Base HTTP URL of running target app.")
     parser.add_argument("--target-cwd", help="Working directory for CLI contract replay.")
     parser.add_argument("--output", help="Optional path for verification JSON output.")
     args = parser.parse_args(argv)
 
-    res = replay_all(
-        Path(args.contracts_dir),
-        target_url=args.target_url,
-        output_path=Path(args.output) if args.output else None,
-        target_cwd=Path(args.target_cwd) if args.target_cwd else None,
-    )
+    if args.shadow_source_url:
+        if not args.target_url or not args.routes_file:
+            parser.error("--shadow-source-url requires --target-url and --routes-file")
+        raw_routes = json.loads(Path(args.routes_file).read_text(encoding="utf-8"))
+        routes = raw_routes.get("routes", []) if isinstance(raw_routes, dict) else list(raw_routes)
+        res = shadow_replay(
+            args.shadow_source_url,
+            args.target_url,
+            routes,
+            output_path=Path(args.output) if args.output else None,
+        )
+    else:
+        if not args.contracts_dir:
+            parser.error("--contracts-dir is required unless --shadow-source-url is set")
+        res = replay_all(
+            Path(args.contracts_dir),
+            target_url=args.target_url,
+            output_path=Path(args.output) if args.output else None,
+            target_cwd=Path(args.target_cwd) if args.target_cwd else None,
+        )
     print(json.dumps(res, indent=2))
     return 0 if res["overall_status"] in ("verified", "partially_verified") else 1
 

@@ -311,6 +311,9 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertIn("LOG_CHANNEL=json", env_text)
             self.assertIn("Verify queues (`emails`) are idle during cutover.", cutover_text)
             self.assertIn("compare-applied-migrations", cutover_text)
+            ci_text = (rust_app / "deployment" / "ci" / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn("cargo clippy", ci_text)
+            self.assertIn("cargo test", ci_text)
 
             (rust_app / "src").mkdir()
             (rust_app / "src" / "main.rs").write_text(

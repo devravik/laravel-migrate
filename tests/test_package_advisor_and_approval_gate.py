@@ -56,6 +56,8 @@ class TestPackageAdvisorAndApprovalGate(unittest.TestCase):
                     "registry": "rust",
                     "package": package,
                     "latest_version": "0.27.1",
+                    "license": "MIT",
+                    "yanked": False,
                     "status": "ok",
                 }
             return {"registry": registry, "package": package, "latest_version": None, "status": "unavailable"}
@@ -73,6 +75,32 @@ class TestPackageAdvisorAndApprovalGate(unittest.TestCase):
         self.assertEqual(scout["go_alternatives"][0]["latest_version"], "v0.29.0")
         self.assertEqual(scout["rust_alternatives"][0]["package"], "meilisearch-sdk")
         self.assertEqual(scout["rust_alternatives"][0]["latest_version"], "0.27.1")
+        self.assertEqual(scout["rust_alternatives"][0]["license"], "MIT")
+        self.assertFalse(scout["rust_alternatives"][0]["yanked"])
+
+        # Also verify live crates.io payload parsing extracts license & yanked status
+        import io
+        from unittest import mock
+
+        payload = json.dumps(
+            {
+                "crate": {"max_stable_version": "0.28.0", "updated_at": "2026-01-01T00:00:00Z"},
+                "versions": [{"num": "0.28.0", "license": "MIT/Apache-2.0", "yanked": False}],
+            }
+        ).encode("utf-8")
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch.object(advisor_mod.urllib.request, "urlopen", return_value=_FakeResp(payload)):
+            crate_info = advisor_mod.lookup_latest_version("rust", "meilisearch-sdk")
+            self.assertEqual(crate_info["latest_version"], "0.28.0")
+            self.assertEqual(crate_info["license"], "MIT/Apache-2.0")
+            self.assertFalse(crate_info["yanked"])
 
         webhook = by_name["spatie/laravel-webhook-server"]
         self.assertEqual(webhook["classification"], "custom_implementation_recommended")
