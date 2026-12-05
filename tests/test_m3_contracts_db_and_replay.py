@@ -140,17 +140,17 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 contracts_dir = Path(tmp) / "contracts"
 
-                capture_mod.capture_http_scenario(
+                c1 = capture_mod.capture_http_scenario(
                     src_url,
                     {"contract_id": "orders.index.v1", "method": "GET", "uri": "/api/orders"},
                     contracts_dir,
                 )
-                capture_mod.capture_http_scenario(
+                c2 = capture_mod.capture_http_scenario(
                     src_url,
                     {"contract_id": "home.redirect.v1", "method": "GET", "uri": "/old-home"},
                     contracts_dir,
                 )
-                capture_mod.capture_http_scenario(
+                c3 = capture_mod.capture_http_scenario(
                     src_url,
                     {
                         "contract_id": "orders.invalid.v1",
@@ -160,6 +160,7 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
                     },
                     contracts_dir,
                 )
+                self.assertEqual([c1["status"], c2["status"], c3["status"]], [200, 302, 422])
 
                 # Verify Set-Cookie secret was redacted in stored contract
                 saved_text = (contracts_dir / "orders.index.v1.json").read_text(encoding="utf-8")
@@ -167,7 +168,7 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
 
                 diff_out = Path(tmp) / "verification" / "differential-results.json"
                 summary = runner_mod.replay_all(contracts_dir, tgt_url, diff_out)
-                self.assertEqual(summary["overall_status"], "verified")
+                self.assertEqual(summary["overall_status"], "verified", summary)
                 self.assertEqual(summary["total"], 3)
                 self.assertTrue(diff_out.is_file())
         finally:
@@ -313,6 +314,11 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
                 cap = capture_mod.capture_http_scenario(src_url, workflow, contracts_dir)
                 self.assertEqual(cap["kind"], "workflow")
                 self.assertEqual(cap["steps"], 4)
+                wf_data = json.loads((contracts_dir / "auth.session.workflow.v1.json").read_text(encoding="utf-8"))
+                self.assertEqual(
+                    [s["expected_response"]["status"] for s in wf_data["steps"]],
+                    [401, 200, 200, 204],
+                )
 
                 # CLI contract parity
                 capture_mod.capture_cli_scenario(
@@ -329,7 +335,7 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
                 )
 
                 summary = runner_mod.replay_all(contracts_dir, target_url=tgt_url, target_cwd=ws)
-                self.assertEqual(summary["overall_status"], "verified")
+                self.assertEqual(summary["overall_status"], "verified", summary)
                 self.assertEqual(summary["total"], 2)
         finally:
             src_srv.shutdown()

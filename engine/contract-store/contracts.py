@@ -109,6 +109,11 @@ class HttpSessionClient:
             urllib.request.HTTPCookieProcessor(self.cookie_jar),
             _NoRedirectHandler(),
         )
+        self.loopback_opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(self.cookie_jar),
+            _NoRedirectHandler(),
+        )
         self.variables: dict[str, str] = {}
 
     def execute(
@@ -121,6 +126,8 @@ class HttpSessionClient:
         method = str(spec.get("method", "GET")).upper()
         uri = str(spec.get("uri", "/"))
         url = urllib.parse.urljoin(base_url.rstrip("/") + "/", uri.lstrip("/"))
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        opener = self.loopback_opener if host in ("127.0.0.1", "localhost", "::1") else self.opener
         query = spec.get("query") or {}
         if query:
             sep = "&" if "?" in url else "?"
@@ -143,7 +150,7 @@ class HttpSessionClient:
 
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
         try:
-            with self.opener.open(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 status = resp.status
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 raw_body = resp.read()

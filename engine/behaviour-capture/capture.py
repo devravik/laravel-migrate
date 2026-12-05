@@ -113,10 +113,13 @@ def _build_expected_response(
 
 
 def _redact_headers(headers: dict[str, str]) -> dict[str, str]:
-    return {
-        k: ("<redacted>" if k.lower() in ("authorization", "cookie") else v)
-        for k, v in headers.items()
-    }
+    redacted: dict[str, str] = {}
+    for k, v in headers.items():
+        if k.lower() in ("authorization", "cookie") and not re.search(r"\{\{[^}]+\}\}", str(v)):
+            redacted[k] = "<redacted>"
+        else:
+            redacted[k] = v
+    return redacted
 
 
 def extract_contracts_from_audit(
