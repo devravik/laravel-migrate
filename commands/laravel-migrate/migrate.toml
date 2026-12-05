@@ -1,0 +1,5 @@
+description = "Implement planned features incrementally into the Laravel Go or Laravel Rust target"
+prompt = """
+Follow the workflow in `skills/migrate/SKILL.md` to implement the next dependency-ready feature slice.
+User arguments (look for --target=go or --target=rust): {{args}}
+"""

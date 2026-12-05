@@ -1,0 +1,16 @@
+{
+  "laravel-migrate-safety-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/scripts/safety-guard.py --runtime antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

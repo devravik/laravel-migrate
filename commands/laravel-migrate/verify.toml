@@ -1,0 +1,5 @@
+description = "Verify build, native tests, behavioural parity, database continuity, and deployment readiness"
+prompt = """
+Follow the workflow in `skills/verify/SKILL.md` to run all verification gates and generate the parity report.
+User arguments: {{args}}
+"""

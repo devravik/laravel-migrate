@@ -1,0 +1,5 @@
+description = "Create a framework-native Go or Rust migration plan from the Laravel PHP audit"
+prompt = """
+Follow the workflow in `skills/plan/SKILL.md` to create a framework-native migration plan.
+User arguments (look for --target=go or --target=rust): {{args}}
+"""

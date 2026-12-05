@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Deterministic workspace, Laravel PHP source, and Go/Rust target discovery."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+
+IGNORED_DIRS = {
+    ".git",
+    ".laravel-migrate",
+    ".agents",
+    ".claude",
+    ".gemini",
+    "node_modules",
+    "vendor",
+    "target",
+    "__pycache__",
+}
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _run_version(cmd: list[str]) -> str | None:
+    exe = shutil.which(cmd[0])
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run(
+            [exe, *cmd[1:]],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        out = (proc.stdout or proc.stderr or "").strip().splitlines()
+        return out[0].strip() if out else "installed"
+    except (OSError, subprocess.SubprocessError):
+        return "installed"
+
+
+def inspect_toolchains() -> dict[str, Any]:
+    """Check available local compilers, runtimes, and CLIs."""
+    tools = {
+        "php": ["php", "--version"],
+        "composer": ["composer", "--version"],
+        "laravel": ["laravel", "--version"],
+        "go": ["go", "version"],
+        "cargo": ["cargo", "--version"],
+        "rustc": ["rustc", "--version"],
+        "node": ["node", "--version"],
+        "npm": ["npm", "--version"],
+        "python3": ["python3", "--version"],
+        "git": ["git", "--version"],
+        "docker": ["docker", "--version"],
+        "psql": ["psql", "--version"],
+        "mysql": ["mysql", "--version"],
+        "sqlite3": ["sqlite3", "--version"],
+    }
+    return {
+        name: {
+            "available": shutil.which(cmd[0]) is not None,
+            "version": _run_version(cmd),
+        }
+        for name, cmd in tools.items()
+    }
+
+
+def detect_laravel_php(directory: Path) -> dict[str, Any] | None:
+    """Detect whether directory is a Laravel PHP application."""
+    composer_path = directory / "composer.json"
+    if not composer_path.is_file():
+        return None
+
+    composer = _read_json(composer_path)
+    if not isinstance(composer, dict):
+        return None
+
+    require = composer.get("require", {})
+    if not isinstance(require, dict) or "laravel/framework" not in require:
+        return None
+
+    signals = ["composer.json(laravel/framework)"]
+    for rel in ("artisan", "bootstrap", "routes", "app", "database", "config"):
+        if (directory / rel).exists():
+            signals.append(rel)
+
+    locked_version = None
+    lock_data = _read_json(directory / "composer.lock")
+    if isinstance(lock_data, dict):
+        for pkg in lock_data.get("packages", []):
+            if isinstance(pkg, dict) and pkg.get("name") == "laravel/framework":
+                locked_version = pkg.get("version")
+                break
+
+    pkg_json = _read_json(directory / "package.json")
+    frontend_stack: list[str] = []
+    if isinstance(pkg_json, dict):
+        all_deps = {
+            **pkg_json.get("dependencies", {}),
+            **pkg_json.get("devDependencies", {}),
+        }
+        for dep in (
+            "@inertiajs/react",
+            "@inertiajs/vue3",
+            "@inertiajs/svelte",
+            "react",
+            "vue",
+            "svelte",
+            "vite",
+            "tailwindcss",
+        ):
+            if dep in all_deps:
+                frontend_stack.append(dep)
+    if any(k.startswith("livewire/") for k in require):
+        frontend_stack.append("livewire")
+
+    return {
+        "kind": "laravel-php",
+        "path": str(directory.resolve()),
+        "name": directory.name,
+        "php_constraint": require.get("php"),
+        "laravel_constraint": require.get("laravel/framework"),
+        "laravel_locked_version": locked_version,
+        "has_artisan": (directory / "artisan").is_file(),
+        "frontend_stack": sorted(set(frontend_stack)),
+        "signals": signals,
+    }
+
+
+def detect_laravel_go(directory: Path) -> dict[str, Any] | None:
+    """Verify whether directory is an official Laravel Go application."""
+    go_mod = directory / "go.mod"
+    if not go_mod.is_file():
+        return None
+
+    go_mod_text = _read_text(go_mod)
+    has_laravel_mod = bool(
+        re.search(r"(github\.com/laravel/go|laravel\.build/|\blaravel\b)", go_mod_text)
+    )
+    has_bootstrap = (directory / "bootstrap" / "app.go").is_file()
+    agents_md = directory / "AGENTS.md"
+    agents_text = _read_text(agents_md)
+    has_agents_ref = "laravel" in agents_text.lower() and "go" in agents_text.lower()
+    skills_dir = directory / ".agents" / "skills"
+    skill_names = (
+        sorted(p.name for p in skills_dir.iterdir() if p.is_dir())
+        if skills_dir.is_dir()
+        else []
+    )
+    has_native_skill = "writing-laravel-go-apps" in skill_names
+
+    signals: list[str] = []
+    if has_laravel_mod:
+        signals.append("go.mod(laravel)")
+    if has_bootstrap:
+        signals.append("bootstrap/app.go")
+    if has_agents_ref:
+        signals.append("AGENTS.md")
+    if has_native_skill:
+        signals.append(".agents/skills/writing-laravel-go-apps")
+
+    if not signals:
+        return None
+
+    verified = has_laravel_mod and (has_bootstrap or has_native_skill or has_agents_ref)
+    return {
+        "kind": "laravel-go",
+        "path": str(directory.resolve()),
+        "name": directory.name,
+        "verified": verified,
+        "signals": signals,
+        "skills": skill_names,
+    }
+
+
+def detect_laravel_rust(directory: Path) -> dict[str, Any] | None:
+    """Verify whether directory is an official Laravel Rust application."""
+    cargo_toml = directory / "Cargo.toml"
+    if not cargo_toml.is_file():
+        return None
+
+    cargo_text = _read_text(cargo_toml)
+    has_laravel_crate = False
+    try:
+        parsed = tomllib.loads(cargo_text)
+        deps = parsed.get("dependencies", {})
+        if isinstance(deps, dict):
+            has_laravel_crate = any(
+                k == "laravel" or k.startswith("laravel-") or "laravel/rust" in str(v)
+                for k, v in deps.items()
+            )
+    except tomllib.TOMLDecodeError:
+        has_laravel_crate = "laravel" in cargo_text.lower()
+
+    has_app_rs = (directory / "src" / "app.rs").is_file()
+    agents_text = _read_text(directory / "AGENTS.md")
+    has_agents_ref = "laravel" in agents_text.lower() and "rust" in agents_text.lower()
+    skills_dir = directory / ".agents" / "skills"
+    skill_names = (
+        sorted(p.name for p in skills_dir.iterdir() if p.is_dir())
+        if skills_dir.is_dir()
+        else []
+    )
+    has_native_skill = "writing-laravel-rust-apps" in skill_names
+
+    signals: list[str] = []
+    if has_laravel_crate:
+        signals.append("Cargo.toml(laravel)")
+    if has_app_rs:
+        signals.append("src/app.rs")
+    if has_agents_ref:
+        signals.append("AGENTS.md")
+    if has_native_skill:
+        signals.append(".agents/skills/writing-laravel-rust-apps")
+
+    if not signals:
+        return None
+
+    verified = has_laravel_crate and (has_app_rs or has_native_skill or has_agents_ref)
+    return {
+        "kind": "laravel-rust",
+        "path": str(directory.resolve()),
+        "name": directory.name,
+        "verified": verified,
+        "signals": signals,
+        "skills": skill_names,
+    }
+
+
+def discover_workspace(workspace: Path) -> dict[str, Any]:
+    """Discover Laravel PHP sources and verified Go/Rust targets in workspace."""
+    root = workspace.resolve()
+    candidates: list[Path] = [root]
+    if root.is_dir():
+        for entry in sorted(root.iterdir(), key=lambda p: p.name):
+            if entry.is_dir() and entry.name not in IGNORED_DIRS and not entry.name.startswith("."):
+                candidates.append(entry)
+
+    php_sources: list[dict[str, Any]] = []
+    go_targets: list[dict[str, Any]] = []
+    rust_targets: list[dict[str, Any]] = []
+    unverified_candidates: list[dict[str, Any]] = []
+
+    for candidate in candidates:
+        php_info = detect_laravel_php(candidate)
+        if php_info:
+            php_sources.append(php_info)
+
+        go_info = detect_laravel_go(candidate)
+        if go_info:
+            if go_info["verified"]:
+                go_targets.append(go_info)
+            else:
+                unverified_candidates.append(go_info)
+
+        rust_info = detect_laravel_rust(candidate)
+        if rust_info:
+            if rust_info["verified"]:
+                rust_targets.append(rust_info)
+            else:
+                unverified_candidates.append(rust_info)
+
+    suggested_targets: dict[str, str] = {}
+    if len(php_sources) == 1:
+        source_path = Path(php_sources[0]["path"])
+        parent = source_path.parent
+        base_name = source_path.name
+        suggested_targets = {
+            "go": str(parent / f"{base_name}-go"),
+            "rust": str(parent / f"{base_name}-rust"),
+        }
+
+    requires_disambiguation = len(php_sources) > 1 or len(go_targets) > 1 or len(rust_targets) > 1
+    return {
+        "workspace_root": str(root),
+        "execution_mode": (
+            "app-root" if php_sources and Path(php_sources[0]["path"]) == root else "workspace-root"
+        ),
+        "php_sources": php_sources,
+        "go_targets": go_targets,
+        "rust_targets": rust_targets,
+        "unverified_candidates": unverified_candidates,
+        "suggested_targets": suggested_targets,
+        "requires_disambiguation": requires_disambiguation,
+        "toolchains": inspect_toolchains(),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Detect Laravel PHP source and Go/Rust targets.")
+    parser.add_argument("--workspace", default=".", help="Workspace root directory to inspect.")
+    parser.add_argument("--output", help="Optional JSON output file path.")
+    args = parser.parse_args(argv)
+
+    result = discover_workspace(Path(args.workspace))
+    encoded = json.dumps(result, indent=2)
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(encoded + "\n", encoding="utf-8")
+    print(encoded)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,23 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Node / JS
+node_modules/
+
+# Migration workspace state (generated inside user target workspaces)
+.laravel-migrate/
+scratch/
+*.log
+tmp/

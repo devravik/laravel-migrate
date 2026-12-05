@@ -1,0 +1,18 @@
+{
+  "name": "laravel-migrate",
+  "version": "0.1.0",
+  "description": "Local, agentic migration toolkit for porting existing Laravel PHP applications to native Laravel Go or Laravel Rust with deterministic verification.",
+  "author": {
+    "name": "Laravel Migrate Contributors"
+  },
+  "license": "MIT",
+  "keywords": [
+    "laravel",
+    "php",
+    "go",
+    "rust",
+    "migration",
+    "parity-verification",
+    "multi-agent"
+  ]
+}

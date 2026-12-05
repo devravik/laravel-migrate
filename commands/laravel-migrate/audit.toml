@@ -1,0 +1,5 @@
+description = "Audit an existing Laravel PHP workspace, detect Go/Rust targets, and initialize .laravel-migrate/"
+prompt = """
+Follow the workflow in `skills/audit/SKILL.md` to audit this workspace for Laravel migration.
+User arguments: {{args}}
+"""
