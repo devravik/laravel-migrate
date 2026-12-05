@@ -66,15 +66,38 @@ def snapshot_sqlite(db_path: Path, output_path: Path | None = None) -> dict[str,
                 ],
                 key=lambda x: (x["from"], x["table"], x["to"]),
             )
-            indexes = sorted(
-                [{"name": i["name"], "unique": bool(i["unique"])} for i in idx_raw],
-                key=lambda x: x["name"],
+            indexes: list[dict[str, Any]] = []
+            for idx_row in idx_raw:
+                idx_name = str(idx_row["name"])
+                idx_cols_raw = conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()
+                idx_cols = [
+                    r["name"]
+                    for r in sorted(idx_cols_raw, key=lambda x: x["seqno"])
+                    if r["name"] is not None
+                ]
+                indexes.append(
+                    {
+                        "name": idx_name,
+                        "columns": idx_cols,
+                        "unique": bool(idx_row["unique"]),
+                    }
+                )
+            indexes.sort(key=lambda x: (x["unique"], tuple(x["columns"]), x["name"]))
+
+            tbl_sql_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+            ).fetchone()
+            tbl_sql = str(tbl_sql_row["sql"] or "") if tbl_sql_row else ""
+            checks = sorted(
+                re.sub(r"\s+", " ", c.strip())
+                for c in re.findall(r"CHECK\s*\(([^)]+)\)", tbl_sql, re.IGNORECASE)
             )
             schema[tbl] = {
                 "columns": columns,
                 "primary_key": pks,
                 "foreign_keys": fks,
                 "indexes": indexes,
+                "check_constraints": checks,
             }
 
             order_clause = (
@@ -86,6 +109,18 @@ def snapshot_sqlite(db_path: Path, output_path: Path | None = None) -> dict[str,
                 f'SELECT * FROM "{tbl}"' + (f" ORDER BY {order_clause}" if order_clause else "")
             ).fetchall()
             data[tbl] = [dict(r) for r in rows]
+
+        db_objects = {"views": {}, "triggers": {}, "procedures": {}, "unsupported": []}
+        for obj_row in conn.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE type IN ('view', 'trigger') ORDER BY name"
+        ).fetchall():
+            norm_sql = re.sub(r"\s+", " ", str(obj_row["sql"] or "").strip())
+            if obj_row["type"] == "view":
+                db_objects["views"][str(obj_row["name"])] = norm_sql
+            elif obj_row["type"] == "trigger":
+                db_objects["triggers"][str(obj_row["name"])] = norm_sql
+        if any(db_objects.values()):
+            schema["__objects__"] = db_objects
     finally:
         conn.close()
 
@@ -102,13 +137,32 @@ def snapshot_sqlite(db_path: Path, output_path: Path | None = None) -> dict[str,
     return snapshot
 
 
+def _normalize_indexes(indexes: list[dict[str, Any]]) -> list[tuple[bool, tuple[str, ...]]]:
+    sig: set[tuple[bool, tuple[str, ...]]] = set()
+    for idx in indexes or []:
+        cols = tuple(str(c) for c in (idx.get("columns") or []))
+        sig.add((bool(idx.get("unique")), cols))
+    return sorted(sig)
+
+
+def _normalize_default(val: Any) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if s.upper().startswith("NULL"):
+        return None
+    if "::" in s:
+        s = s.split("::", 1)[0].strip()
+    return s
+
+
 def compare_schemas(
     source_schema: dict[str, Any],
     target_schema: dict[str, Any],
 ) -> dict[str, Any]:
-    """Compare source and target schemas for database continuity violations."""
-    src_tables = set(source_schema.keys())
-    tgt_tables = set(target_schema.keys())
+    """Compare source and target schemas strictly (columns, defaults, indexes, checks, views, triggers)."""
+    src_tables = {k for k in source_schema.keys() if not k.startswith("__")}
+    tgt_tables = {k for k in target_schema.keys() if not k.startswith("__")}
 
     missing_tables = sorted(src_tables - tgt_tables)
     extra_tables = sorted(tgt_tables - src_tables)
@@ -128,26 +182,71 @@ def compare_schemas(
             for prop in ("type", "notnull", "pk"):
                 if s_c.get(prop) != t_c.get(prop):
                     diffs[prop] = {"source": s_c.get(prop), "target": t_c.get(prop)}
+            s_def = _normalize_default(s_c.get("default"))
+            t_def = _normalize_default(t_c.get("default"))
+            if s_def != t_def:
+                diffs["default"] = {"source": s_def, "target": t_def}
             if diffs:
                 col_mismatches[col] = diffs
 
         fk_mismatch = source_schema[tbl].get("foreign_keys", []) != target_schema[tbl].get(
             "foreign_keys", []
         )
-        if missing_cols or extra_cols or col_mismatches or fk_mismatch:
+        src_idx_norm = _normalize_indexes(source_schema[tbl].get("indexes", []))
+        tgt_idx_norm = _normalize_indexes(target_schema[tbl].get("indexes", []))
+        idx_mismatch = src_idx_norm != tgt_idx_norm
+
+        src_chk = sorted(str(x) for x in (source_schema[tbl].get("check_constraints") or []))
+        tgt_chk = sorted(str(x) for x in (target_schema[tbl].get("check_constraints") or []))
+        check_mismatch = src_chk != tgt_chk
+
+        if missing_cols or extra_cols or col_mismatches or fk_mismatch or idx_mismatch or check_mismatch:
             table_diffs[tbl] = {
                 "missing_columns": missing_cols,
                 "extra_columns": extra_cols,
                 "column_mismatches": col_mismatches,
                 "foreign_key_mismatch": fk_mismatch,
+                "index_mismatch": idx_mismatch,
+                "check_constraint_mismatch": check_mismatch,
             }
 
-    compatible = not missing_tables and not table_diffs
+    src_objs = source_schema.get("__objects__") or {}
+    tgt_objs = target_schema.get("__objects__") or {}
+    object_diffs: dict[str, Any] = {}
+    for kind in ("views", "triggers"):
+        s_map = src_objs.get(kind) or {}
+        t_map = tgt_objs.get(kind) or {}
+        if s_map != t_map:
+            object_diffs[kind] = {
+                "missing_in_target": sorted(set(s_map) - set(t_map)),
+                "extra_in_target": sorted(set(t_map) - set(s_map)),
+                "definition_mismatches": sorted(k for k in (set(s_map) & set(t_map)) if s_map[k] != t_map[k]),
+            }
+
+    unverified_objects: list[dict[str, str]] = []
+    for side_label, obj_bag in (("source", src_objs), ("target", tgt_objs)):
+        for proc_name in sorted((obj_bag.get("procedures") or {}).keys()):
+            unverified_objects.append({"side": side_label, "kind": "procedure", "name": proc_name})
+        for item in obj_bag.get("unsupported") or []:
+            unverified_objects.append({"side": side_label, **dict(item)})
+
+    has_diff = bool(missing_tables or table_diffs or object_diffs)
+    if has_diff:
+        status = "failed"
+    elif unverified_objects:
+        status = "unverified"
+    else:
+        status = "verified"
+
+    compatible = not has_diff and not unverified_objects
     return {
         "compatible": compatible,
+        "status": status,
         "missing_tables": missing_tables,
         "extra_tables": extra_tables,
         "table_diffs": table_diffs,
+        "object_diffs": object_diffs,
+        "unverified_objects": unverified_objects,
     }
 
 
@@ -307,10 +406,12 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
         columns: dict[str, Any] = {}
         pks: list[str] = []
         fks: list[dict[str, Any]] = []
+        indexes: list[dict[str, Any]] = []
+        checks: list[str] = []
 
         for entry in _split_top_level_commas(body):
             upper = entry.upper()
-            if upper.startswith(("PRIMARY KEY", "CONSTRAINT ", "UNIQUE ", "KEY ", "INDEX ", "FULLTEXT ", "FOREIGN KEY")):
+            if upper.startswith(("PRIMARY KEY", "CONSTRAINT ", "UNIQUE ", "KEY ", "INDEX ", "FULLTEXT ", "FOREIGN KEY", "CHECK ")):
                 pk_m = re.search(r"PRIMARY\s+KEY\s*\(([^)]+)\)", entry, re.IGNORECASE)
                 if pk_m:
                     pks.extend(_strip_ident(c) for c in pk_m.group(1).split(","))
@@ -332,6 +433,16 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
                             "on_delete": "NO ACTION",
                         }
                     )
+                uq_m = re.search(r"\bUNIQUE\s+(?:KEY\s+|INDEX\s+)?(?:[`\"]?[A-Za-z0-9_]+[`\"]?\s*)?\(([^)]+)\)", entry, re.IGNORECASE)
+                if uq_m:
+                    indexes.append({"columns": [_strip_ident(c) for c in uq_m.group(1).split(",")], "unique": True})
+                else:
+                    ix_m = re.search(r"^(?:KEY|INDEX)\s+(?:[`\"]?[A-Za-z0-9_]+[`\"]?\s*)?\(([^)]+)\)", entry, re.IGNORECASE)
+                    if ix_m:
+                        indexes.append({"columns": [_strip_ident(c) for c in ix_m.group(1).split(",")], "unique": False})
+                chk_m = re.search(r"\bCHECK\s*\((.+)\)", entry, re.IGNORECASE)
+                if chk_m:
+                    checks.append(re.sub(r"\s+", " ", chk_m.group(1).strip()))
                 continue
 
             col_m = re.match(r'^([`"]?[A-Za-z0-9_]+[`"]?)\s+(.+)$', entry, re.DOTALL)
@@ -366,9 +477,36 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
             "columns": columns,
             "primary_key": pks,
             "foreign_keys": sorted(fks, key=lambda x: (x["from"], x["table"], x["to"])),
-            "indexes": [],
+            "indexes": sorted(indexes, key=lambda x: (x["unique"], tuple(x["columns"]))),
+            "check_constraints": sorted(checks),
             "dialect": dialect,
         }
+
+    # Parse standalone CREATE [UNIQUE] INDEX ... ON table (cols)
+    idx_stmt_re = re.compile(
+        r"CREATE\s+(UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)\s+ON\s+([^\s(]+)\s*\(([^)]+)\)",
+        re.IGNORECASE,
+    )
+    for m in idx_stmt_re.finditer(sql_text):
+        is_uniq = bool(m.group(1))
+        idx_name = _strip_ident(m.group(2))
+        tbl = _strip_ident(m.group(3))
+        cols = [_strip_ident(c.split()[0]) for c in m.group(4).split(",") if c.strip()]
+        if tbl in schema:
+            schema[tbl]["indexes"].append({"name": idx_name, "columns": cols, "unique": is_uniq})
+            schema[tbl]["indexes"].sort(key=lambda x: (x["unique"], tuple(x["columns"])))
+
+    db_objects: dict[str, Any] = {"views": {}, "triggers": {}, "procedures": {}, "unsupported": []}
+    for vm in re.finditer(r"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+([^\s(]+)\s+AS\s+([^;]+);", sql_text, re.IGNORECASE | re.DOTALL):
+        db_objects["views"][_strip_ident(vm.group(1))] = re.sub(r"\s+", " ", vm.group(2).strip())
+    for tm in re.finditer(r"CREATE\s+(?:OR\s+REPLACE\s+)?TRIGGER\s+([^\s]+)\s+([^;]+);", sql_text, re.IGNORECASE | re.DOTALL):
+        db_objects["triggers"][_strip_ident(tm.group(1))] = re.sub(r"\s+", " ", tm.group(2).strip())
+    for pm in re.finditer(r"CREATE\s+(?:OR\s+REPLACE\s+)?(PROCEDURE|FUNCTION)\s+([^\s(]+)", sql_text, re.IGNORECASE):
+        db_objects["procedures"][_strip_ident(pm.group(2))] = pm.group(1).upper()
+    for um in re.finditer(r"CREATE\s+(MATERIALIZED\s+VIEW|EXTENSION|TYPE|DOMAIN|RULE)\s+([^\s(;]+)", sql_text, re.IGNORECASE):
+        db_objects["unsupported"].append({"kind": um.group(1).lower(), "name": _strip_ident(um.group(2))})
+    if any(db_objects.values()):
+        schema["__objects__"] = db_objects
 
     # Parse pg_dump style ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY / FOREIGN KEY
     alter_pk_re = re.compile(
@@ -676,17 +814,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "snapshot-sqlite":
         snap = snapshot_sqlite(Path(args.db), Path(args.output))
-        print(json.dumps({"tables": sorted(snap["schema"].keys())}, indent=2))
+        print(json.dumps({"tables": sorted(k for k in snap["schema"].keys() if not k.startswith("__"))}, indent=2))
         return 0
 
     if args.command == "snapshot-pgsql":
         snap = snapshot_postgres(args.dsn, Path(args.output))
-        print(json.dumps({"tables": sorted(snap["schema"].keys())}, indent=2))
+        print(json.dumps({"tables": sorted(k for k in snap["schema"].keys() if not k.startswith("__"))}, indent=2))
         return 0
 
     if args.command == "snapshot-mysql":
         snap = snapshot_mysql(args.db, Path(args.output))
-        print(json.dumps({"tables": sorted(snap["schema"].keys())}, indent=2))
+        print(json.dumps({"tables": sorted(k for k in snap["schema"].keys() if not k.startswith("__"))}, indent=2))
         return 0
 
     if args.command == "parse-ddl":

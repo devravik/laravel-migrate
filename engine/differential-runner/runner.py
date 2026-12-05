@@ -38,6 +38,14 @@ def _strip_volatile(value: Any, volatile_fields: set[str]) -> Any:
     return value
 
 
+def _lookup_field_policy(field_policies: dict[str, Any], path: str, key: str | None = None) -> dict[str, Any] | None:
+    if path in field_policies:
+        return field_policies[path]
+    if key and key in field_policies:
+        return field_policies[key]
+    return None
+
+
 def compare_schema(expected: Any, actual: Any, path: str = "$") -> list[str]:
     """Compare inferred JSON schemas recursively."""
     diffs: list[str] = []
@@ -64,9 +72,34 @@ def compare_schema(expected: Any, actual: Any, path: str = "$") -> list[str]:
     return diffs
 
 
-def _diff_laravel_values(expected: Any, actual: Any, path: str = "$") -> list[str]:
-    """Compare non-volatile JSON values with explicit Laravel decimal/slice diagnostics."""
+def _diff_laravel_values(
+    expected: Any,
+    actual: Any,
+    path: str = "$",
+    field_policies: dict[str, Any] | None = None,
+    key_name: str | None = None,
+) -> list[str]:
+    """Compare JSON values honoring explicit field_policies (exact/deterministic/format/ignored)."""
     diffs: list[str] = []
+    policies = field_policies or {}
+    pol = _lookup_field_policy(policies, path, key_name)
+    if isinstance(pol, dict):
+        mode = str(pol.get("policy") or "exact")
+        if mode == "ignored":
+            if not str(pol.get("reason") or "").strip():
+                diffs.append(f"{path}: 'ignored' field policy requires a documented non-empty 'reason'")
+            return diffs
+        if mode == "format":
+            pattern = str(pol.get("pattern") or "")
+            if not pattern or not re.match(pattern, str(actual)):
+                diffs.append(f"{path}: value {actual!r} failed format policy /{pattern}/")
+            return diffs
+        if mode == "deterministic":
+            det_val = pol.get("value", expected)
+            if actual != det_val:
+                diffs.append(f"{path}: deterministic value mismatch: expected {det_val!r}, got {actual!r}")
+            return diffs
+
     if type(expected) is bool or type(actual) is bool:
         if expected is not actual:
             diffs.append(f"{path}: expected {expected!r}, got {actual!r}")
@@ -78,14 +111,14 @@ def _diff_laravel_values(expected: Any, actual: Any, path: str = "$") -> list[st
             elif k not in expected:
                 diffs.append(f"{path}.{k}: unexpected extra key in JSON body")
             else:
-                diffs.extend(_diff_laravel_values(expected[k], actual[k], f"{path}.{k}"))
+                diffs.extend(_diff_laravel_values(expected[k], actual[k], f"{path}.{k}", policies, key_name=k))
         return diffs
     if isinstance(expected, list) and isinstance(actual, list):
         if len(expected) != len(actual):
             diffs.append(f"{path}: expected array length {len(expected)}, got {len(actual)}")
             return diffs
         for idx, (ev, av) in enumerate(zip(expected, actual)):
-            diffs.extend(_diff_laravel_values(ev, av, f"{path}[{idx}]"))
+            diffs.extend(_diff_laravel_values(ev, av, f"{path}[{idx}]", policies))
         return diffs
     if isinstance(expected, list) and actual is None:
         diffs.append(f"{path}: expected array '[]', got null (check Go nil slice initialization)")
@@ -181,9 +214,10 @@ def evaluate_response(
             mismatches.extend(compare_schema(expected_resp["json_schema"], actual_schema))
 
         if expected_resp.get("json_body") is not None:
+            field_policies = expected_resp.get("field_policies") or {}
             norm_exp = _strip_volatile(expected_resp["json_body"], volatile)
             norm_act = _strip_volatile(parsed_actual, volatile)
-            mismatches.extend(_diff_laravel_values(norm_exp, norm_act))
+            mismatches.extend(_diff_laravel_values(norm_exp, norm_act, field_policies=field_policies))
 
         exp_val_keys = sorted(expected_resp.get("validation_error_keys") or [])
         if (exp_val_keys or expected_resp.get("require_validation_envelope")) and actual_status == 422:
@@ -235,8 +269,15 @@ def evaluate_response(
                 )
 
     status = "verified" if not mismatches else "failed"
-    if status == "verified" and contract.get("capture_mode") == "static_audit":
+    capture_mode = str(contract.get("capture_mode") or "static")
+    if status == "verified" and capture_mode in ("static_audit", "static"):
         status = "partially_verified"
+
+    evidence_tier = (
+        "static_discovery"
+        if capture_mode in ("static_audit", "static")
+        else ("workflow_verification" if contract.get("kind") == "workflow" else "target_replay")
+    )
 
     return {
         "contract_id": contract.get("contract_id"),
@@ -244,6 +285,7 @@ def evaluate_response(
         "method": contract.get("method"),
         "uri": contract.get("uri"),
         "status": status,
+        "evidence_tier": evidence_tier,
         "actual_status": actual_status,
         "expected_status": expected_status,
         "mismatches": mismatches,
@@ -333,6 +375,7 @@ def replay_workflow_contract(
         "method": "WORKFLOW",
         "uri": contract.get("uri"),
         "status": "verified" if not all_mismatches else "failed",
+        "evidence_tier": "workflow_verification",
         "step_count": len(step_results),
         "mismatches": all_mismatches,
     }

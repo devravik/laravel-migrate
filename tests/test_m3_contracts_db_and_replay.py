@@ -183,7 +183,14 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
 
                 c1 = capture_mod.capture_http_scenario(
                     src_url,
-                    {"contract_id": "orders.index.v1", "method": "GET", "uri": "/api/orders"},
+                    {
+                        "contract_id": "orders.index.v1",
+                        "method": "GET",
+                        "uri": "/api/orders",
+                        "field_policies": {
+                            "$.data[0].id": {"policy": "format", "pattern": r"^\d+$"},
+                        },
+                    },
                     contracts_dir,
                 )
                 c2 = capture_mod.capture_http_scenario(
@@ -342,6 +349,9 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
                             "uri": "/api/login",
                             "json_body": {"email": "ada@example.com"},
                             "extract": {"api_token": "json:token"},
+                            "field_policies": {
+                                "$.token": {"policy": "format", "pattern": r"^(src|tgt)-tok$"},
+                            },
                         },
                         {
                             "name": "me_authenticated",
@@ -901,6 +911,93 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             t_srv.shutdown()
             s_srv.server_close()
             t_srv.server_close()
+
+    def test_strict_schema_indexes_defaults_views_unverified_and_field_policies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            db1 = ws / "db1.sqlite"
+            db2 = ws / "db2.sqlite"
+            for db_p, default_val, unique_idx in ((db1, "'pending'", True), (db2, "'active'", False)):
+                conn = sqlite3.connect(db_p)
+                conn.execute(
+                    f"CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL, status TEXT NOT NULL DEFAULT {default_val}, CHECK (id > 0))"
+                )
+                if unique_idx:
+                    conn.execute("CREATE UNIQUE INDEX idx_items_code ON items (code)")
+                else:
+                    conn.execute("CREATE INDEX idx_items_code ON items (code)")
+                conn.execute("CREATE VIEW active_items AS SELECT id, code FROM items")
+                conn.commit()
+                conn.close()
+
+            s1 = db_mod.snapshot_sqlite(db1)
+            s2 = db_mod.snapshot_sqlite(db2)
+            cmp_res = db_mod.compare_schemas(s1["schema"], s2["schema"])
+            self.assertFalse(cmp_res["compatible"])
+            self.assertEqual(cmp_res["status"], "failed")
+            self.assertEqual(cmp_res["table_diffs"]["items"]["column_mismatches"]["status"]["default"], {"source": "'pending'", "target": "'active'"})
+            self.assertTrue(cmp_res["table_diffs"]["items"]["index_mismatch"])
+
+            # Unsupported DDL objects (procedures/extensions) must report unverified instead of silent compatible=True
+            pg_with_proc = db_mod.parse_sql_ddl_schema(
+                "CREATE TABLE t (id bigint NOT NULL); CREATE PROCEDURE p_sync() LANGUAGE SQL AS $$ SELECT 1; $$;",
+                dialect="pgsql",
+            )
+            proc_cmp = db_mod.compare_schemas(pg_with_proc, pg_with_proc)
+            self.assertFalse(proc_cmp["compatible"])
+            self.assertEqual(proc_cmp["status"], "unverified")
+            self.assertTrue(any(o["name"] == "p_sync" for o in proc_cmp["unverified_objects"]))
+
+        # Field policies: no silent ignoring of id/token when policies are absent, reason required for ignored
+        strict_contract = {
+            "contract_id": "strict.tok.v1",
+            "feature": "auth",
+            "method": "POST",
+            "uri": "/api/token",
+            "expected_response": {
+                "status": 200,
+                "json_body": {"id": 1, "token": "abc"},
+                "field_policies": {},
+            },
+        }
+        fail_implicit = runner_mod.evaluate_response(
+            strict_contract, 200, {"content-type": "application/json"}, json.dumps({"id": 2, "token": "xyz"})
+        )
+        self.assertEqual(fail_implicit["status"], "failed")
+        self.assertEqual(fail_implicit["evidence_tier"], "static_discovery")
+
+        empty_reason = {
+            **strict_contract,
+            "capture_mode": "live_http",
+            "expected_response": {
+                "status": 200,
+                "json_body": {"id": 1},
+                "field_policies": {"$.id": {"policy": "ignored", "reason": ""}},
+            },
+        }
+        fail_reason = runner_mod.evaluate_response(
+            empty_reason, 200, {"content-type": "application/json"}, json.dumps({"id": 2})
+        )
+        self.assertEqual(fail_reason["status"], "failed")
+        self.assertIn("non-empty 'reason'", fail_reason["mismatches"][0])
+
+        valid_policy = {
+            **strict_contract,
+            "capture_mode": "live_http",
+            "expected_response": {
+                "status": 200,
+                "json_body": {"id": 1, "token": "tok_src"},
+                "field_policies": {
+                    "$.id": {"policy": "ignored", "reason": "autoincrement primary key"},
+                    "$.token": {"policy": "format", "pattern": r"^tok_[a-z]+$"},
+                },
+            },
+        }
+        pass_policy = runner_mod.evaluate_response(
+            valid_policy, 200, {"content-type": "application/json"}, json.dumps({"id": 99, "token": "tok_tgt"})
+        )
+        self.assertEqual(pass_policy["status"], "verified")
+        self.assertEqual(pass_policy["evidence_tier"], "target_replay")
 
 
 if __name__ == "__main__":

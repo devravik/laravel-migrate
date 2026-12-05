@@ -80,15 +80,19 @@ def _compute_test_translation_coverage(
 def _reconcile_feature_statuses(
     diff: dict[str, Any] | None,
     component_statuses: dict[str, str],
-) -> dict[str, str]:
-    """Derive honest per-feature verification statuses from contract & global gates."""
+) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Derive honest per-feature verification statuses and evidence tiers."""
     if not diff or not diff.get("results"):
-        return {}
+        return {}, {}
 
     by_feature: dict[str, set[str]] = {}
+    tiers_by_feature: dict[str, set[str]] = {}
     for item in diff.get("results", []):
         feat = str(item.get("feature") or "core")
         by_feature.setdefault(feat, set()).add(str(item.get("status") or "unverified"))
+        tiers_by_feature.setdefault(feat, set()).add(
+            str(item.get("evidence_tier") or ("workflow_verification" if item.get("method") == "WORKFLOW" else "target_replay"))
+        )
 
     global_failed = (
         component_statuses["native_gates"] == "failed"
@@ -98,17 +102,21 @@ def _reconcile_feature_statuses(
 
     reconciled: dict[str, str] = {}
     for feat, statuses in sorted(by_feature.items()):
+        tiers = tiers_by_feature.get(feat, set())
+        only_static = tiers == {"static_discovery"}
         if "failed" in statuses or global_failed:
             reconciled[feat] = "failed"
         elif "blocked" in statuses or global_blocked:
             reconciled[feat] = "blocked"
+        elif only_static:
+            reconciled[feat] = "partially_verified"
         elif statuses == {"verified"} and component_statuses["native_gates"] in ("passed", "verified"):
             reconciled[feat] = "verified"
         elif "verified" in statuses or "partially_verified" in statuses:
             reconciled[feat] = "partially_verified"
         else:
             reconciled[feat] = "unverified"
-    return reconciled
+    return reconciled, {k: sorted(v) for k, v in sorted(tiers_by_feature.items())}
 
 
 def build_parity_report(
@@ -135,7 +143,7 @@ def build_parity_report(
         "database_parity": (
             "verified"
             if db_cmp and db_cmp.get("parity") is True and db_cmp.get("compatible", True)
-            else ("failed" if db_cmp else "unverified")
+            else ("unverified" if db_cmp and db_cmp.get("status") == "unverified" else ("failed" if db_cmp else "unverified"))
         ),
         "deployment_readiness": (dep or {}).get("status", "unverified"),
     }
@@ -149,7 +157,11 @@ def build_parity_report(
     if dep and isinstance(dep.get("observability"), dict):
         cutover_checks["observability"] = dep["observability"]
 
-    reconciled = _reconcile_feature_statuses(diff, component_statuses)
+    reconciled, evidence_tiers = _reconcile_feature_statuses(diff, component_statuses)
+    if db_cmp and db_cmp.get("parity") is True:
+        evidence_tiers.setdefault("_global", []).append("database_delta")
+    if diff and diff.get("mode") == "shadow_replay":
+        evidence_tiers.setdefault("_global", []).append("shadow_replay")
     if update_state and (mig / "state.json").is_file():
         for feat_id, st in reconciled.items():
             state = update_feature(
@@ -181,6 +193,7 @@ def build_parity_report(
         "overall_status": overall,
         "gates": component_statuses,
         "cutover_checks": cutover_checks,
+        "evidence_tiers": evidence_tiers,
         **({"test_translation_coverage": test_cov} if test_cov is not None else {}),
         "features": state.get("features", {}),
         "reconciled_from_contracts": reconciled,

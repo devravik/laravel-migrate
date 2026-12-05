@@ -173,9 +173,8 @@ def _build_expected_response(
         "expected_cookie_attributes": cookie_attrs,
         "expected_download": expected_download,
         "side_effects": _extract_side_effects(headers, parsed_json),
-        "volatile_fields": scenario.get(
-            "volatile_fields", ["id", "uuid", "created_at", "updated_at", "timestamp", "token"]
-        ),
+        "field_policies": dict(scenario.get("field_policies") or {}),
+        "volatile_fields": list(scenario.get("volatile_fields") or []),
     }
 
 

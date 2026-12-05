@@ -378,7 +378,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
 ## Phase 5 — Hardening, Verification Correctness & Real E2E Proof (M7–M11)
 
 ### 25. M7 — Verification Correctness (`compare_database.py`, `capture.py`, `runner.py`, `parity_report.py`)
-- **Status**: `[ ]` Pending
+- **Status**: `[x]` Completed — added strict schema diffs (`default`, `indexes`, `check_constraints`, `views`, `triggers`, explicit `unverified_objects`), explicit per-field normalization policies (`exact`, `deterministic`, `format`, `ignored` + reason), evidence-tier classification in `runner.py` & `parity_report.py`, and unit tests.
 - **Priority**: Critical
 - **Target Files**:
   - `engine/database-comparator/compare_database.py`
