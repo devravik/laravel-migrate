@@ -1,0 +1,150 @@
+"""Tests for M1 drift check, M4-M5 planner & target adapters, and M6 deployment & reporting."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_module(name: str, rel_path: str):
+    spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+state_mod = _load_module("state_manager_m6", "engine/checkpoint-manager/state_manager.py")
+audit_mod = _load_module("audit_m4", "engine/source-analysis/audit_laravel.py")
+fi_mod = _load_module("fi_m4", "engine/framework-intelligence/discover.py")
+capture_mod = _load_module("capture_m4", "engine/behaviour-capture/capture.py")
+planner_mod = _load_module("planner_m4", "engine/migration-planner/planner.py")
+adapter_mod = _load_module("adapter_m4", "engine/target-adapters/adapter.py")
+deploy_mod = _load_module("deploy_m6", "engine/deployment-generator/generator.py")
+report_mod = _load_module("report_m6", "engine/reporting/parity_report.py")
+
+
+class TestM4ToM6Pipeline(unittest.TestCase):
+    def test_end_to_end_drift_plan_adapter_deploy_and_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_app = ws / "shop"
+            (php_app / "routes").mkdir(parents=True)
+            (php_app / "app" / "Http" / "Controllers").mkdir(parents=True)
+            (php_app / "app" / "Models").mkdir(parents=True)
+            (php_app / "database" / "migrations").mkdir(parents=True)
+
+            (php_app / "composer.json").write_text(
+                json.dumps(
+                    {
+                        "require": {
+                            "php": "^8.4",
+                            "laravel/framework": "^12.0",
+                            "vendor/mystery-package": "^1.0",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (php_app / ".env.example").write_text("DB_CONNECTION=pgsql\nAPP_KEY=\n", encoding="utf-8")
+            (php_app / "routes" / "web.php").write_text(
+                "<?php\nRoute::post('/orders', [OrderController::class, 'store']);\n"
+                "Route::post('/auth/login', [AuthController::class, 'login']);\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Http" / "Controllers" / "OrderController.php").write_text("<?php\n", encoding="utf-8")
+            (php_app / "database" / "migrations" / "001_orders.php").write_text(
+                "<?php\nSchema::create('orders', function ($t) {});\n", encoding="utf-8"
+            )
+
+            go_app = ws / "shop-go"
+            (go_app / "handlers" / "auth").mkdir(parents=True)
+            (go_app / ".agents" / "skills" / "writing-laravel-go-apps").mkdir(parents=True)
+            (go_app / "go.mod").write_text(
+                "module shop-go\n\ngo 1.26\n\nrequire github.com/laravel/go v0.3.0\n",
+                encoding="utf-8",
+            )
+            (go_app / "AGENTS.md").write_text("# Laravel Go\n", encoding="utf-8")
+            (go_app / ".agents" / "skills" / "writing-laravel-go-apps" / "SKILL.md").write_text(
+                "---\nname: writing-laravel-go-apps\ndescription: Native Go apps.\n---\n",
+                encoding="utf-8",
+            )
+            (go_app / "handlers" / "auth" / "login.go").write_text("package auth\n", encoding="utf-8")
+
+            # M1 state + drift detection
+            state_mod.init_workspace(ws, source_path=php_app, go_target=go_app, active_target="go")
+            self.assertFalse(state_mod.check_source_drift(ws)["has_drift"])
+            (php_app / "routes" / "web.php").write_text(
+                "<?php\nRoute::post('/orders', [OrderController::class, 'store']);\n"
+                "Route::post('/auth/login', [AuthController::class, 'login']);\n"
+                "Route::get('/orders', [OrderController::class, 'index']);\n",
+                encoding="utf-8",
+            )
+            drift = state_mod.check_source_drift(ws)
+            self.assertTrue(drift["has_drift"])
+            self.assertIn("routes/web.php", drift["modified_files"])
+
+            # M1 audit + M2 FI + M3 static contracts + M4 plan
+            mig = ws / ".laravel-migrate"
+            audit_mod.audit_laravel_app(php_app, mig / "audit")
+            fi_mod.discover_framework_intelligence(go_app, "go", mig / "framework-intelligence" / "go")
+            capture_mod.extract_contracts_from_audit(mig / "audit", php_app, mig / "contracts")
+
+            plan = planner_mod.generate_migration_plan(
+                mig / "audit",
+                mig / "framework-intelligence" / "go",
+                mig / "contracts",
+                "go",
+                mig / "plans" / "go",
+                go_app,
+            )
+            self.assertEqual(plan["framework_version"], "v0.3.0")
+            self.assertEqual(plan["features"][0]["feature"], "auth")
+            self.assertTrue((mig / "plans" / "go" / "migration-plan.md").is_file())
+            mystery = [p for p in plan["package_compatibility"] if p["package"] == "vendor/mystery-package"][0]
+            self.assertEqual(mystery["classification"], "needs_review_or_unsupported")
+
+            # M4/M5 target inspection & PHP independence check
+            existing = adapter_mod.inspect_existing_target(go_app, "go")
+            self.assertEqual(existing["handlers"], ["handlers/auth/login.go"])
+            self.assertTrue(adapter_mod.check_php_independence(go_app)["independent"])
+
+            # Accidental PHP call must be caught
+            (go_app / "handlers" / "auth" / "bad.go").write_text(
+                'package auth\nfunc bad() { exec.Command("php", "artisan") }\n',
+                encoding="utf-8",
+            )
+            self.assertFalse(adapter_mod.check_php_independence(go_app)["independent"])
+            (go_app / "handlers" / "auth" / "bad.go").unlink()
+
+            # M6 deployment generation & verification
+            gen = deploy_mod.generate_deployment_artifacts(
+                go_app, "go", "shop-go", audit_database_json=mig / "audit" / "database.json"
+            )
+            self.assertIn("Dockerfile", gen["written"])
+            # Second run should preserve existing customized files without --force
+            gen2 = deploy_mod.generate_deployment_artifacts(go_app, "go", "shop-go")
+            self.assertEqual(gen2["written"], [])
+            self.assertIn("Dockerfile", gen2["skipped_existing"])
+
+            dep_check = deploy_mod.verify_deployment(go_app)
+            self.assertTrue(dep_check["ready"])
+            (mig / "verification" / "deployment-check.json").write_text(
+                json.dumps(dep_check), encoding="utf-8"
+            )
+
+            # Parity report aggregation
+            state_mod.update_feature(ws, "auth", "verified", target="go")
+            report = report_mod.build_parity_report(ws)
+            self.assertEqual(report["gates"]["deployment_readiness"], "verified")
+            self.assertTrue((mig / "reports" / "parity-report.md").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

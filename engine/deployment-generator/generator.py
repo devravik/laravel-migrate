@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""M6 Deployment Artifact Generator & Operational Readiness Verifier."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+ENGINE_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ENGINE_DIR / "target-adapters"))
+
+from adapter import check_php_independence  # noqa: E402
+
+
+REQUIRED_DEPLOYMENT_FILES = (
+    "Dockerfile",
+    "docker-compose.yml",
+    "production.env.example",
+    "workers/worker.conf",
+    "scheduler/cron",
+    "health-checks/verify-health.sh",
+    "rollback.md",
+)
+
+SECRET_KEY_RE = re.compile(r"(KEY|SECRET|PASSWORD|PASS|TOKEN|CREDENTIAL|PRIVATE)", re.IGNORECASE)
+
+
+def _render_dockerfile(kind: str, app_name: str) -> str:
+    if kind == "go":
+        return (
+            "FROM golang:1.26-bookworm AS builder\n"
+            "WORKDIR /app\n"
+            "COPY go.mod go.sum ./\n"
+            "RUN go mod download\n"
+            "COPY . .\n"
+            f"RUN CGO_ENABLED=0 go build -o /out/{app_name} .\n\n"
+            "FROM gcr.io/distroless/base-debian12\n"
+            "WORKDIR /app\n"
+            f"COPY --from=builder /out/{app_name} /usr/local/bin/{app_name}\n"
+            "EXPOSE 8080\n"
+            f'ENTRYPOINT ["/usr/local/bin/{app_name}"]\n'
+        )
+    return (
+        "FROM rust:1.85-bookworm AS builder\n"
+        "WORKDIR /app\n"
+        "COPY Cargo.toml Cargo.lock ./\n"
+        "COPY src ./src\n"
+        "RUN cargo build --release\n\n"
+        "FROM debian:bookworm-slim\n"
+        "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*\n"
+        "WORKDIR /app\n"
+        f"COPY --from=builder /app/target/release/{app_name} /usr/local/bin/{app_name}\n"
+        "EXPOSE 8080\n"
+        f'ENTRYPOINT ["/usr/local/bin/{app_name}"]\n'
+    )
+
+
+def _render_compose(app_name: str, db_driver: str) -> str:
+    db_service = ""
+    if db_driver in ("pgsql", "postgres", "postgresql"):
+        db_service = (
+            "  db:\n"
+            "    image: postgres:16-alpine\n"
+            "    environment:\n"
+            "      POSTGRES_DB: app\n"
+            "      POSTGRES_USER: app\n"
+            "      POSTGRES_PASSWORD: change_me\n"
+        )
+    elif db_driver in ("mysql", "mariadb"):
+        db_service = (
+            "  db:\n"
+            "    image: mysql:8.4\n"
+            "    environment:\n"
+            "      MYSQL_DATABASE: app\n"
+            "      MYSQL_USER: app\n"
+            "      MYSQL_PASSWORD: change_me\n"
+            "      MYSQL_ROOT_PASSWORD: change_me_root\n"
+        )
+    return (
+        "services:\n"
+        "  app:\n"
+        "    build:\n"
+        "      context: ..\n"
+        "      dockerfile: deployment/Dockerfile\n"
+        "    env_file:\n"
+        "      - production.env.example\n"
+        "    ports:\n"
+        '      - "8080:8080"\n'
+        "    stop_grace_period: 30s\n"
+        "  worker:\n"
+        "    build:\n"
+        "      context: ..\n"
+        "      dockerfile: deployment/Dockerfile\n"
+        '    command: ["queue:work"]\n'
+        "    stop_grace_period: 60s\n"
+        "  redis:\n"
+        "    image: redis:7-alpine\n"
+        + db_service
+    )
+
+
+def _render_env_example(env_keys: list[str], db_driver: str) -> str:
+    keys = sorted(set(env_keys) | {"APP_ENV", "APP_PORT", "DB_CONNECTION", "REDIS_URL"})
+    lines: list[str] = ["# Production environment contract (populate via secret manager; never commit real secrets)"]
+    for k in keys:
+        if k == "APP_ENV":
+            lines.append("APP_ENV=production")
+        elif k == "APP_PORT":
+            lines.append("APP_PORT=8080")
+        elif k == "DB_CONNECTION":
+            lines.append(f"DB_CONNECTION={db_driver}")
+        elif SECRET_KEY_RE.search(k):
+            lines.append(f"{k}=")
+        else:
+            lines.append(f"{k}=")
+    return "\n".join(lines) + "\n"
+
+
+def generate_deployment_artifacts(
+    target_dir: Path,
+    kind: str,
+    app_name: str,
+    audit_database_json: Path | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Generate deployment/ artifacts inside target_dir without clobbering existing files."""
+    if kind not in ("go", "rust"):
+        raise ValueError(f"Unsupported kind: {kind}")
+
+    db_driver = "pgsql"
+    env_keys: list[str] = []
+    if audit_database_json and audit_database_json.is_file():
+        db_info = json.loads(audit_database_json.read_text(encoding="utf-8"))
+        db_driver = str((db_info.get("env_metadata") or {}).get("DB_CONNECTION", "pgsql") or "pgsql")
+        env_keys = list(db_info.get("env_keys_present") or [])
+
+    dep_dir = target_dir.resolve() / "deployment"
+    files_to_write: dict[str, str] = {
+        "Dockerfile": _render_dockerfile(kind, app_name),
+        "docker-compose.yml": _render_compose(app_name, db_driver),
+        "production.env.example": _render_env_example(env_keys, db_driver),
+        f"service/{app_name}.service": (
+            "[Unit]\n"
+            f"Description={app_name} (Laravel {kind.capitalize()})\n"
+            "After=network.target\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"ExecStart=/usr/local/bin/{app_name}\n"
+            "Restart=on-failure\n"
+            "TimeoutStopSec=30\n"
+            "KillSignal=SIGTERM\n\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n"
+        ),
+        "workers/worker.conf": (
+            f"# Queue worker invocation for {app_name}\n"
+            f"command=/usr/local/bin/{app_name} queue:work\n"
+            "stop_signal=SIGTERM\n"
+            "stop_wait_secs=60\n"
+        ),
+        "scheduler/cron": (
+            f"* * * * * /usr/local/bin/{app_name} schedule:run >> /var/log/{app_name}-scheduler.log 2>&1\n"
+        ),
+        "health-checks/verify-health.sh": (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'URL="${1:-http://127.0.0.1:8080/up}"\n'
+            'curl -fsS --max-time 5 "${URL}"\n'
+        ),
+        "rollback.md": (
+            f"# Cutover & Rollback Runbook ({app_name})\n\n"
+            "## Safe Production Cutover Sequence\n\n"
+            "1. Validate fresh production database backup & test restore on staging.\n"
+            "2. Enable maintenance / write-freeze window on the legacy PHP app.\n"
+            "3. Verify final database consistency and pending queue drain.\n"
+            f"4. Switch traffic to `{app_name}` ({kind}) using the existing production database.\n"
+            "5. Run smoke tests and monitor error logs, latency, and queue throughput.\n\n"
+            "## Rollback Procedure\n\n"
+            "1. Drain traffic away from the Go/Rust binary.\n"
+            "2. Re-enable traffic routing to the preserved Laravel PHP application.\n"
+            "3. Inspect failed requests/jobs before attempting another cutover.\n"
+        ),
+    }
+
+    written: list[str] = []
+    skipped_existing: list[str] = []
+    for rel, content in files_to_write.items():
+        dest = dep_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists() and not force:
+            skipped_existing.append(rel)
+            continue
+        dest.write_text(content, encoding="utf-8")
+        if dest.suffix == ".sh":
+            dest.chmod(0o755)
+        written.append(rel)
+
+    return {
+        "deployment_dir": str(dep_dir),
+        "written": written,
+        "skipped_existing": skipped_existing,
+    }
+
+
+def verify_deployment(target_dir: Path) -> dict[str, Any]:
+    """Audit deployment readiness and PHP runtime independence."""
+    root = target_dir.resolve()
+    dep_dir = root / "deployment"
+    missing = [rel for rel in REQUIRED_DEPLOYMENT_FILES if not (dep_dir / rel).is_file()]
+    php_check = check_php_independence(root)
+
+    leaked_secrets: list[str] = []
+    env_ex = dep_dir / "production.env.example"
+    if env_ex.is_file():
+        for line in env_ex.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.strip().startswith("#"):
+                k, v = line.split("=", 1)
+                if SECRET_KEY_RE.search(k) and v.strip():
+                    leaked_secrets.append(k.strip())
+
+    ready = not missing and php_check["independent"] and not leaked_secrets
+    return {
+        "ready": ready,
+        "status": "verified" if ready else "failed",
+        "missing_artifacts": missing,
+        "php_runtime_independent": php_check["independent"],
+        "php_findings": php_check["findings"],
+        "secret_values_in_env_example": leaked_secrets,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Generate or verify target deployment artifacts.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_gen = sub.add_parser("generate", help="Generate deployment artifacts in target/deployment/.")
+    p_gen.add_argument("--target", required=True)
+    p_gen.add_argument("--kind", required=True, choices=["go", "rust"])
+    p_gen.add_argument("--app-name", required=True)
+    p_gen.add_argument("--audit-db")
+    p_gen.add_argument("--force", action="store_true")
+
+    p_ver = sub.add_parser("verify", help="Verify deployment readiness & PHP independence.")
+    p_ver.add_argument("--target", required=True)
+
+    args = parser.parse_args(argv)
+    if args.command == "generate":
+        res = generate_deployment_artifacts(
+            Path(args.target),
+            args.kind,
+            args.app_name,
+            Path(args.audit_db) if args.audit_db else None,
+            force=args.force,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    res = verify_deployment(Path(args.target))
+    print(json.dumps(res, indent=2))
+    return 0 if res["ready"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
