@@ -372,3 +372,75 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - Add optional CI workflow generation (`deployment/ci/ci.yml` for Go `go test -race` / Rust `cargo clippy && cargo test`) and `crates.io` license/yanked metadata checks in `package_advisor.py`.
 - **Acceptance Criteria**:
   - Shadow-replay diffs live PHP vs target responses directly, `crates.io` license/yanked fields propagate when online/mocked, and CI workflow generation + verification pass unit tests.
+
+---
+
+## Phase 5 — Hardening, Verification Correctness & Real E2E Proof (M7–M11)
+
+### 25. M7 — Verification Correctness (`compare_database.py`, `capture.py`, `runner.py`, `parity_report.py`)
+- **Status**: `[ ]` Pending
+- **Priority**: Critical
+- **Target Files**:
+  - `engine/database-comparator/compare_database.py`
+  - `engine/behaviour-capture/capture.py`
+  - `engine/differential-runner/runner.py`
+  - `engine/reporting/parity_report.py`
+  - `tests/test_m3_contracts_db_and_replay.py`
+- **Scope**:
+  - **Strict Schema Fingerprinting**: Upgrade `compare_schemas` to compare column `default` values, `indexes` (names, columns, uniqueness), `check_constraints`, `triggers`, `views`, and `stored_procedures`. Any schema object type not extractable/comparable by the current driver/parser must be explicitly reported under `unverified_objects` and prevent silent `compatible: True` when unsupported DDL objects exist.
+  - **Contract-Specific Field Normalization**: Replace blanket default stripping of `id`, `uuid`, `created_at`, `updated_at`, `timestamp`, `token` with explicit per-field normalization policies (`exact`, `deterministic`, `format` regex/ISO, or `ignored` with documented `reason`), warning/failing when unannotated fields differ.
+  - **Explicit Evidence Tiers**: Classify contract/report evidence distinctly (`static_discovery`, `source_live_capture`, `target_replay`, `database_delta`, `workflow_verification`) so statically inferred routes never receive `verified` status on compilation alone.
+- **Acceptance Criteria**:
+  - `compare_schemas` catches default/index/check/trigger/view mismatches and marks unsupported DB objects explicitly `unverified`; `runner.py` enforces per-field normalization policies (`exact` / `format` / `ignored` with reason); `parity_report.py` emits per-feature evidence tiers.
+
+### 26. M8 — Safety & Path Hardening (`safety-guard.py`)
+- **Status**: `[ ]` Pending
+- **Priority**: Critical
+- **Target Files**:
+  - `hooks/scripts/safety-guard.py`
+  - `tests/test_framework_intelligence_and_state.py`
+- **Scope**:
+  - **Shell Write & Redirect Detection**: Detect bash/run_command mutations (`>`, `>>`, `tee`, `sed -i`, `cp`, `mv`, `rm`, `touch`, `install`, `chmod`, `python3 -c` file writes) targeting the read-only PHP source directory or unapproved Go/Rust target directories.
+  - **Symlink Resolution**: Resolve all path arguments (`Path.resolve()`) and shell targets so symlink traversal cannot bypass `_is_within`.
+  - **Isolated DB Connection Profile Check**: Flag non-isolated / production-looking DB commands or env targets during verification runs unless explicitly scoped to isolated test DBs.
+  - **Bypass Tests**: Add adversarial hook-bypass unit tests (symlinks, `sed -i`, shell redirects, `cp` into PHP source, target bash write before `approve-plan`).
+- **Acceptance Criteria**:
+  - Adversarial bash/symlink bypass attempts targeting PHP source or unapproved target directories are reliably blocked by `safety-guard.py`.
+
+### 27. M9 — Target-Aware Deployment & Framework Evidence (`generator.py`, `state_manager.py`, `skills/migrate/SKILL.md`)
+- **Status**: `[ ]` Pending
+- **Priority**: High
+- **Target Files**:
+  - `engine/deployment-generator/generator.py`
+  - `engine/checkpoint-manager/state_manager.py`
+  - `skills/migrate/SKILL.md`
+  - `tests/test_m4_m6_planner_adapters_and_deployment.py`
+- **Scope**:
+  - **Toolchain & Target-Aware Dockerfiles**: Extract actual Go version from target `go.mod` and Rust toolchain version/MSRV from `Cargo.toml`/`rust-toolchain.toml` instead of hardcoding `golang:1.26-bookworm` / `rust:1.85-bookworm`. Include Node/Vite asset build stages when `frontend_stack.uses_vite` is true, and copy full needed Rust runtime assets (`resources/`, `database/` if present).
+  - **Compose & Command Verification**: Stop referencing `production.env.example` directly in Compose (`env_file: .env` with explicit setup note) and verify `queue:work` / `schedule:run` handlers exist in target Go/Rust sources (reporting missing entrypoints in `verify_deployment`). Add optional `docker build` dry-run/smoke check when `docker` is requested.
+  - **Framework Instruction Audit Trail**: Add `record_framework_evidence` in `state_manager.py` persisting per-feature `{feature, framework, framework_version, loaded_instructions, documentation_references, implementation_reviewed}` in `.laravel-migrate/state.json`.
+- **Acceptance Criteria**:
+  - Deployment configs derive exact versions & asset stages from real target files and verify worker/scheduler subcommands; `state_manager.py` enforces/records loaded skill evidence cleanly.
+
+### 28. M10 — Honest Documentation & Workspace Scope Positioning (`README.md`)
+- **Status**: `[ ]` Pending
+- **Priority**: Medium-High
+- **Target Files**:
+  - `README.md`
+  - `skills/{audit,plan,verify}/SKILL.md`
+- **Scope**:
+  - Replace over-broad marketing claims (e.g., *"with zero production data loss"*, unconditional *"Production-Hardened Coverage"*) with accurate engineering claims distinguishing deterministic verification checks from areas requiring live staging replay/developer review.
+  - Explicitly document workspace discovery depth (workspace root + immediate child directories only) and strict evidence tiers (`static_discovery` vs live `target_replay` + `database_delta`).
+- **Acceptance Criteria**:
+  - `README.md` accurately states scope, evidence guarantees, and workspace layout boundaries without unsubstantiated claims.
+
+### 29. M11 — Real `laravel new` End-to-End Integration Proof
+- **Status**: `[ ]` Pending
+- **Priority**: High
+- **Target Files**:
+  - `tests/test_e2e_real_laravel_migration.py` (new)
+- **Scope**:
+  - Create a representative PHP Laravel fixture app (auth, relational schema + migrations, HTTP CRUD, transactional write, queued job, seeded data) backed by SQLite, and execute the full toolkit pipeline against real `laravel new --go` and `laravel new --rust` scaffolds (or real compiled Go/Rust sample servers when `laravel` CLI / `go` / `cargo` are available on the machine) verifying actual build, live HTTP replay, and isolated SQLite database delta parity.
+  - Ensure unit tests skip gracefully with an explicit skip reason when external binaries (`laravel`, `go`, `cargo`) are absent (e.g., minimal CI containers), while running full live E2E when toolchains are installed locally!
+- **Acceptance Criteria**:
+  - Full E2E test builds & runs live PHP-contract + DB-delta verification against official Go/Rust scaffolds when `laravel`/`go`/`cargo` exist on PATH, and reports clearly without false-positives.
