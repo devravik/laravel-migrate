@@ -640,22 +640,22 @@ This roadmap tracks pending improvements and hardening items after the initial M
 
 ---
 
-## Phase 9 — State Compatibility Layer & End-to-End Framework Verification (M31–M36)
+## Phase 9 — State Compatibility Enforcement & Production E2E Verification (M31–M42)
 
 ### 45. M31 — P0: Real Composer-Installed Laravel Package Interoperability
-- **Status**: `[~]` Partial — `tests/test_live_php_interop.py` boots a real `composer create-project laravel/laravel` app (`Illuminate\Encryption\Encrypter` + `previousKeys()` bidirectional encrypt/decrypt, `UrlGenerator::temporarySignedRoute` + `hasValidSignature()`, `Hash::make()`, `php artisan migrate --force`, and `audit_laravel_app(run_artisan=True)`). Still pending: live Sanctum token persistence/revocation middleware, DB-backed PHP session handoff, and live Laravel-dispatched `serialize()` queue job drain/bridge execution.
+- **Status**: `[~]` Partial (`Detected & Interop-Verified` for `Encrypter`/`UrlGenerator`/`Hash`; `Pending` for Sanctum/session/queue E2E) — `tests/test_live_php_interop.py` boots a real `composer create-project laravel/laravel` app (`Illuminate\Encryption\Encrypter` + `previousKeys()` bidirectional encrypt/decrypt, `UrlGenerator::temporarySignedRoute` + `hasValidSignature()`, `Hash::make()`, `php artisan migrate --force`, and `audit_laravel_app(run_artisan=True)`). Covered further in **M39**.
 - **Priority**: P0
 
-### 46. M32 — P0: Real PostgreSQL Migration Parity
-- **Status**: `[~]` Partial — `generate_postgres_ddl_from_effective_schema()` translates audited Laravel PHP migrations into PostgreSQL DDL, applied against live `postgres:16` in CI (`tests/test_live_postgres_and_docker_runtime.py`) and checked via `pg_catalog` schema parity, `compare_applied_migrations`, strict `updated_at` failure/policy delta parity, and `check_sequence_continuity`. Still pending: executing real target `laravel new --go` / `--rust` migration runners against live PostgreSQL.
+### 46. M32 — P0: Real PostgreSQL Migration Parity & Single-Transaction Catalog Snapshots
+- **Status**: `[~]` Partial — `generate_postgres_ddl_from_effective_schema()` separates table creation from deferred `ALTER TABLE` foreign keys (handling mutual/circular FKs and multi-schema tables via `_pg_ident`), `snapshot_postgres()` runs `POSTGRES_CATALOG_SQL` and `row_to_json` inside a **single `REPEATABLE READ READ ONLY` transaction**, and `tests/test_live_postgres_and_docker_runtime.py` verifies live Postgres 16 multi-schema + circular FK DDL parity and protected-column normalization rules (`PROTECTED_COLUMN_NAMES`). Real `php artisan migrate` -> target `laravel new --go`/`--rust` runner execution tracked in **M38**.
 - **Priority**: P0
 
-### 47. M33 — P1: Full Compose Runtime Lifecycle
-- **Status**: `[~]` Partial — builds generated multi-stage `Dockerfile`, validates `docker compose config -q`, runs live DB check + `/up` + `/orders` + clean `SIGTERM` shutdown, verifies `.env` exclusion from container build context, and confirms host volume write persistence across `docker restart`. Still pending: spinning up multi-container Compose stack (app + Postgres + Redis + worker + scheduler) under active in-flight traffic and non-root container UID enforcement.
+### 47. M33 — P1: Runtime Binary vs Container Separation & Real Docker Lifecycle Verification
+- **Status**: `[~]` Partial — `verify_deployment_runtime()` strictly distinguishes `binary_start_verified` (host binary) from `container_start_verified` (`docker_run=True` live container `/up` + stop exit `0`) and `compose_stack_start_verified` (`docker compose config --format json`), and `tests/test_live_postgres_and_docker_runtime.py` validates Compose JSON structure, inspects `docker save` image tar bytes for zero secret leakage, and verifies persistent container restart writes. Multi-service Postgres + Redis + worker + scheduler Compose stack execution tracked in **M40**.
 - **Priority**: P1
 
-### 48. M34 — P1: First-Class State Compatibility & Rolling Cutover Continuity
-- **Status**: `[~]` Partial — added `classify_state_boundaries()` in `audit_laravel.py` and surfaced `state_compatibility` in `parity-report.{json,md}` classifying `database_records`, `sessions_and_auth`, `queues_and_events`, `crypt_encrypted_fields`, `cache_and_redis`, `files_and_object_storage`, and `external_integrations` with `target_reads_old`, `old_reads_new`, `strategy`, `rollback_implication`, and `cutover_requirement`. Still pending: automated PHP/target dual-traffic coexistence & rollback-after-target-write E2E rehearsal.
+### 48. M34 — P1: Protected Column Normalization & Mandatory State Compatibility Planning
+- **Status**: `[~]` Partial — `compare_deltas()` blocks unapproved `ignored`/`deterministic` normalization on protected columns (`id`, FK, tenant/owner, financial/monetary, security/auth), requires explicit pattern/transform presets for `deterministic` and finite non-negative `max_delta` for `tolerance`, and records `affected_row_count` per policy. Rolling PHP/target dual-traffic coexistence & post-write rollback E2E tracked in **M41**.
 - **Priority**: P1
 
 ### 49. M35 — P1: Laravel Semantic Regression Suite
@@ -663,7 +663,20 @@ This roadmap tracks pending improvements and hardening items after the initial M
 - **Priority**: P1
 - **Scope**: Executable parity tests covering middleware ordering/aliases/terminables, service container scoped/singleton bindings, deferred providers, nested/wildcard/localized validation, Gates/Policy `before`/`after` inheritance, event subscribers & `afterCommit` dispatch, Eloquent custom casts/scopes/models, API resource conditional wrapping, and Redis locking/eviction semantics.
 
-### 50. M36 — P2: Runnable 6-Archetype Compatibility Corpus Execution
+### 50. M36 / M42 — P2: Runnable 6-Archetype Compatibility Corpus Execution
 - **Status**: `[ ]` Pending
 - **Priority**: P2
 - **Scope**: Convert all 6 synthetic corpus archetypes (`laravel-api-shop`, `laravel-saas`, `laravel-admin`, `laravel-heavy-queue`, `laravel-integration`, `laravel-legacy`) into runnable Composer-installed Laravel PHP sources paired with migrated Go/Rust applications passing runtime behavioral assertions (order rollbacks/idempotency, tenant isolation, admin upload/CSV/encrypted settings, queue retry/batches/locks, S3/OAuth/webhook timeouts, polymorphic/raw-SQL legacy boot).
+
+### 51. M37 — P0: Enforced State Compatibility Gate (Audit -> Plan -> Verify -> Parity)
+- **Status**: `[x]` Implemented & Gate-Enforced — `classify_state_boundaries()` resolves drivers from `.env` + `config/*.php` defaults and emits `detected`, `strategy_selected`, `approval_required`, `implementation_status`, `verification_status`, and `rollback_verified`; `planner.py` consumes `inventory["state_compatibility"]` into `plan.json` / `migration-plan.md` (`state_compatibility` feature + `state_approvals_required`); `state_manager.py verify-state` records `.laravel-migrate/verification/state-compatibility.json`; `parity_report.py` enforces `state_compatibility` as a **mandatory 9th gate** blocking `overall_status = "verified"` when any boundary is unverified, unapproved, failed, or lacks rollback verification.
+- **Priority**: P0
+
+### 52. M38–M41 — Remaining Production Verification Backlog
+- **Status**: `[ ]` Pending
+- **Priority**: P0–P1
+- **Scope**:
+  - **M38 (P0)**: Full PHP `artisan migrate` on PostgreSQL -> toolkit-generated Go/Rust migration files -> native target framework migration runner -> concurrent write, savepoint, transaction, and rollback E2E.
+  - **M39 (P1)**: Real Sanctum token persistence & revocation middleware, DB-backed PHP session handoff, and Laravel-dispatched `serialize()` queue drain/bridge E2E.
+  - **M40 (P1)**: Full multi-container Compose stack (app + Postgres + Redis + worker + scheduler) runtime lifecycle with non-root container UID enforcement and active request shutdown.
+  - **M41 (P1)**: Live PHP/target dual-traffic coexistence and rollback verification after target-format writes.

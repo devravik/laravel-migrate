@@ -457,6 +457,28 @@ def generate_migration_plan(
         for cyc in cycles
     ]
 
+    state_boundaries = list(inventory.get("state_compatibility") or [])
+    state_approvals_required = [b["boundary_id"] for b in state_boundaries if b.get("approval_required")]
+    if state_boundaries:
+        sb_notes = [
+            f"{b['boundary_id']} ({b['strategy_selected']}): {b['cutover_requirement']}"
+            for b in state_boundaries
+        ]
+        sc_entry = build_feature_plan_entry(
+            feature="state_compatibility",
+            target_kind=target_kind,
+            framework_version=fw_version,
+            source_files=[b["source_location"] for b in state_boundaries if b.get("source_location")],
+            native_skills=discovered_skill_names,
+            contract_ids=[str(c.get("contract_id")) for c in contracts if c.get("contract_id")],
+            target_files=[".laravel-migrate/verification/state-compatibility.json"],
+            priority=1,
+        )
+        sc_entry["required_checks"] = sorted({*sc_entry["required_checks"], *sb_notes})
+        sc_entry["state_boundaries"] = [b["boundary_id"] for b in state_boundaries]
+        entries.append(sc_entry)
+        entries_by_feature["state_compatibility"] = sc_entry
+
     plan = {
         "schema_version": 1,
         "source_path": inventory.get("source_path"),
@@ -469,6 +491,8 @@ def generate_migration_plan(
         "dependency_cycles": cycles,
         "dependency_cycle_resolutions": cycle_resolutions,
         "external_integrations": ext_integrations,
+        "state_boundaries": state_boundaries,
+        "state_approvals_required": state_approvals_required,
         "database_continuity": {
             "driver": (database.get("env_metadata") or {}).get("DB_CONNECTION", "unknown"),
             "tables_to_preserve": database.get("created_tables", []),
@@ -585,6 +609,22 @@ def generate_migration_plan(
         if mt.get("detected"):
             md_lines.append(
                 f"- Multi-tenancy active (packages={mt.get('packages', [])}, tables={mt.get('tenant_scoped_tables', [])}) -> enforce tenant scoping on all tenant queries."
+            )
+
+    if state_boundaries:
+        md_lines.extend(
+            [
+                "",
+                "## State Compatibility & Cutover Boundaries (Enforced)",
+                "",
+                "| Boundary | Strategy | Approval Required | Rollback Implication | Cutover Requirement |",
+                "| :--- | :--- | :---: | :--- | :--- |",
+            ]
+        )
+        for b in state_boundaries:
+            md_lines.append(
+                f"| `{b['boundary_id']}` | `{b['strategy_selected']}` | `{'YES' if b.get('approval_required') else 'no'}` "
+                f"| {b['rollback_implication']} | {b['cutover_requirement']} |"
             )
 
     md_lines.extend(

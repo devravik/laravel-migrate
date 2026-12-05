@@ -336,6 +336,7 @@ def build_parity_report(
     mig_hist = _load_optional(mig / "verification" / "migration-history.json")
     applied_mig = _load_optional(mig / "verification" / "applied-migrations.json")
     sec_scan = _load_optional(mig / "verification" / "security-scan.json")
+    state_ver = _load_optional(mig / "verification" / "state-compatibility.json")
     audit_inv = _load_optional(mig / "audit" / "inventory.json")
 
     cat_info = (db_cmp or {}).get("catalog_inspection") or {}
@@ -361,6 +362,76 @@ def build_parity_report(
         except (OSError, json.JSONDecodeError, FileNotFoundError):
             source_drift_status = "failed"
 
+    detected_boundaries = list((audit_inv or {}).get("state_compatibility") or [])
+    rec_boundaries = (state_ver or {}).get("boundaries") if isinstance((state_ver or {}).get("boundaries"), dict) else {}
+    merged_boundaries: list[dict[str, Any]] = []
+    boundary_eval_statuses: list[str] = []
+
+    if detected_boundaries:
+        for b in detected_boundaries:
+            bid = str(b.get("boundary_id") or "")
+            rec = rec_boundaries.get(bid) if bid else None
+            if not isinstance(rec, dict):
+                merged_boundaries.append({**b, "approved": False})
+                boundary_eval_statuses.append("unverified")
+                continue
+            impl_st = str(rec.get("implementation_status") or b.get("implementation_status") or "pending")
+            ver_st = str(rec.get("verification_status") or b.get("verification_status") or "unverified")
+            strat_sel = str(rec.get("strategy_selected") or b.get("strategy_selected") or b.get("strategy") or "preserve")
+            rb_ok = bool(rec.get("rollback_verified", False))
+            app_ok = bool(rec.get("approved", False))
+            merged = {
+                **b,
+                "strategy_selected": strat_sel,
+                "implementation_status": impl_st,
+                "verification_status": ver_st,
+                "rollback_verified": rb_ok,
+                "approved": app_ok,
+                "evidence": rec.get("evidence") or "",
+            }
+            if impl_st == "failed" or ver_st == "failed":
+                b_gate = "failed"
+            elif b.get("approval_required") and not app_ok:
+                b_gate = "blocked"
+            elif impl_st != "implemented" or ver_st == "unverified":
+                b_gate = "unverified"
+            elif ver_st == "partially_verified" or (strat_sel in ("preserve", "bridge", "transform") and not rb_ok):
+                b_gate = "partially_verified"
+            else:
+                b_gate = "verified"
+            merged["gate_status"] = b_gate
+            merged_boundaries.append(merged)
+            boundary_eval_statuses.append(b_gate)
+
+        bs_set = set(boundary_eval_statuses)
+        if "failed" in bs_set:
+            state_comp_status = "failed"
+        elif "blocked" in bs_set:
+            state_comp_status = "blocked"
+        elif bs_set == {"verified"}:
+            state_comp_status = "verified"
+        elif "verified" in bs_set or "partially_verified" in bs_set:
+            state_comp_status = "partially_verified"
+        else:
+            state_comp_status = "unverified"
+    elif rec_boundaries:
+        for bid, rec in sorted(rec_boundaries.items()):
+            impl_st = str(rec.get("implementation_status") or "pending")
+            ver_st = str(rec.get("verification_status") or "unverified")
+            merged_boundaries.append({**rec, "boundary_id": bid})
+            boundary_eval_statuses.append("failed" if (impl_st == "failed" or ver_st == "failed") else ver_st)
+        bs_set = set(boundary_eval_statuses)
+        if "failed" in bs_set:
+            state_comp_status = "failed"
+        elif bs_set == {"verified"}:
+            state_comp_status = "verified"
+        elif "verified" in bs_set or "partially_verified" in bs_set:
+            state_comp_status = "partially_verified"
+        else:
+            state_comp_status = "unverified"
+    else:
+        state_comp_status = "unverified"
+
     component_statuses = {
         "native_gates": (gates or {}).get("overall_status", "unverified"),
         "security_scan": (
@@ -380,12 +451,14 @@ def build_parity_report(
             if applied_mig is not None
             else "unverified"
         ),
+        "state_compatibility": state_comp_status,
         "deployment_readiness": (dep or {}).get("status", "unverified"),
         "source_drift": source_drift_status,
     }
     cutover_checks: dict[str, Any] = {
         "migration_history": component_statuses["migration_history"],
         "applied_migrations": component_statuses["applied_migrations"],
+        "state_compatibility": component_statuses["state_compatibility"],
         "security_scan": component_statuses["security_scan"],
         "source_drift": component_statuses["source_drift"],
     }
@@ -420,7 +493,7 @@ def build_parity_report(
 
     test_cov = _compute_test_translation_coverage(audit_inv, state)
     ledger = build_compatibility_ledger(ws)
-    state_boundaries = (audit_inv or {}).get("state_compatibility") or []
+    state_boundaries = merged_boundaries
 
     report = {
         "schema_version": 1,
@@ -492,7 +565,7 @@ def build_parity_report(
             md_lines.append(
                 f"| `{sb.get('boundary_id', '')}` | `{sb.get('source_format', '')}` -> `{sb.get('target_format', '')}` "
                 f"| `{sb.get('target_reads_old', False)}` | `{sb.get('old_reads_new', False)}` "
-                f"| `{sb.get('strategy', '')}` | {sb.get('cutover_requirement', '')} |"
+                f"| `{sb.get('strategy_selected', sb.get('strategy', ''))}` | `{sb.get('verification_status', 'unverified')}` (rollback=`{sb.get('rollback_verified', False)}`) — {sb.get('cutover_requirement', '')} |"
             )
 
     md_lines.extend(["", "## Feature Statuses", ""])

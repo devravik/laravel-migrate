@@ -1500,7 +1500,36 @@ def inspect_external_integrations(
     return integrations
 
 
+def _resolve_laravel_runtime_driver(
+    source_dir: Path,
+    env_meta: dict[str, str],
+    env_keys: tuple[str, ...],
+    config_file: str,
+    config_keys: tuple[str, ...],
+    fallback: str,
+) -> tuple[str, str]:
+    """Resolve driver from .env/.env.example first, then config/*.php env() defaults, then fallback."""
+    for ek in env_keys:
+        val = (env_meta.get(ek) or "").strip()
+        if val:
+            return val, ".env"
+    cfg_path = source_dir / config_file
+    if cfg_path.is_file():
+        txt = _read_text(cfg_path)
+        for ck in config_keys:
+            m = re.search(
+                rf"['\"]{re.escape(ck)}['\"]\s*=>\s*(?:env\s*\([^,)]+,\s*['\"]([^'\"]+)['\"]\s*\)|['\"]([^'\"]+)['\"])",
+                txt,
+            )
+            if m:
+                chosen = (m.group(1) or m.group(2) or "").strip()
+                if chosen:
+                    return chosen, config_file
+    return fallback, "default_fallback"
+
+
 def classify_state_boundaries(
+    source_dir: Path,
     database: dict[str, Any],
     data_compatibility: dict[str, Any],
     deep_context: dict[str, Any],
@@ -1508,133 +1537,181 @@ def classify_state_boundaries(
     webhooks: dict[str, Any],
     external_integrations: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Classify persistent state boundaries, compatibility formats, and rollback/cutover rules."""
+    """Classify persistent state boundaries, effective drivers, rollback rules, and M37 verification statuses."""
     env_meta = database.get("env_metadata") or {}
-    db_driver = str(env_meta.get("DB_CONNECTION") or "unknown")
-    session_driver = str(env_meta.get("SESSION_DRIVER") or "file")
-    queue_driver = str(env_meta.get("QUEUE_CONNECTION") or "sync")
-    cache_driver = str(env_meta.get("CACHE_STORE") or env_meta.get("CACHE_DRIVER") or "file")
+    db_driver, db_src = _resolve_laravel_runtime_driver(
+        source_dir, env_meta, ("DB_CONNECTION",), "config/database.php", ("default",), "unknown"
+    )
+    session_driver, sess_src = _resolve_laravel_runtime_driver(
+        source_dir, env_meta, ("SESSION_DRIVER",), "config/session.php", ("driver",), "file"
+    )
+    queue_driver, q_src = _resolve_laravel_runtime_driver(
+        source_dir, env_meta, ("QUEUE_CONNECTION",), "config/queue.php", ("default",), "sync"
+    )
+    cache_driver, cache_src = _resolve_laravel_runtime_driver(
+        source_dir, env_meta, ("CACHE_STORE", "CACHE_DRIVER"), "config/cache.php", ("default",), "file"
+    )
+
+    def _with_gate_fields(item: dict[str, Any], approval_req: bool) -> dict[str, Any]:
+        return {
+            **item,
+            "detected": True,
+            "strategy_selected": item["strategy"],
+            "approval_required": approval_req,
+            "implementation_status": "pending",
+            "verification_status": "unverified",
+            "rollback_verified": False,
+        }
 
     boundaries: list[dict[str, Any]] = [
-        {
-            "boundary_id": "state.database_records",
-            "category": "database_records",
-            "source_format": f"{db_driver}_tables_and_migrations",
-            "source_location": "database/migrations",
-            "target_format": f"{db_driver}_tables_and_migrations",
-            "target_reads_old": True,
-            "old_reads_new": True,
-            "strategy": "preserve",
-            "rollback_implication": "Schema rollback must preserve backward-compatible columns during rolling expand-contract cutover.",
-            "verification_test": "compare_schemas + compute_delta + check_sequence_continuity",
-            "cutover_requirement": "Sequences synced >= source and zero unapproved schema/row diffs",
-        }
+        _with_gate_fields(
+            {
+                "boundary_id": "state.database_records",
+                "category": "database_records",
+                "effective_config_source": db_src,
+                "source_format": f"{db_driver}_tables_and_migrations",
+                "source_location": "database/migrations",
+                "target_format": f"{db_driver}_tables_and_migrations",
+                "target_reads_old": True,
+                "old_reads_new": True,
+                "strategy": "preserve",
+                "rollback_implication": "Schema rollback must preserve backward-compatible columns during rolling expand-contract cutover.",
+                "verification_test": "compare_schemas + compute_delta + check_sequence_continuity",
+                "cutover_requirement": "Sequences synced >= source and zero unapproved schema/row diffs",
+            },
+            approval_req=False,
+        )
     ]
 
     if session_driver != "sync":
         target_reads_old = session_driver in ("cookie", "jwt")
+        strat = "bridge" if session_driver in ("database", "redis") else "invalidate_with_approval"
         boundaries.append(
-            {
-                "boundary_id": "state.sessions_and_auth",
-                "category": "sessions_and_auth",
-                "source_format": f"laravel_session_{session_driver}_php_serialize",
-                "source_location": "config/session.php",
-                "target_format": "target_session_or_token_store",
-                "target_reads_old": target_reads_old,
-                "old_reads_new": False,
-                "strategy": "bridge" if session_driver in ("database", "redis") else "invalidate_with_approval",
-                "rollback_implication": "Users with target-only sessions lose session state on rollback unless shared store/bridge reads both formats.",
-                "verification_test": "authenticated workflow + signed/Sanctum token parity probe",
-                "cutover_requirement": "Either dual-read session bridge verified or session invalidation approved",
-            }
+            _with_gate_fields(
+                {
+                    "boundary_id": "state.sessions_and_auth",
+                    "category": "sessions_and_auth",
+                    "effective_config_source": sess_src,
+                    "source_format": f"laravel_session_{session_driver}_php_serialize",
+                    "source_location": "config/session.php",
+                    "target_format": "target_session_or_token_store",
+                    "target_reads_old": target_reads_old,
+                    "old_reads_new": False,
+                    "strategy": strat,
+                    "rollback_implication": "Users with target-only sessions lose session state on rollback unless shared store/bridge reads both formats.",
+                    "verification_test": "authenticated workflow + signed/Sanctum token parity probe",
+                    "cutover_requirement": "Either dual-read session bridge verified or session invalidation approved",
+                },
+                approval_req=True,
+            )
         )
 
     jobs = async_and_infra.get("job_details") or []
     if jobs or queue_driver != "sync":
         boundaries.append(
-            {
-                "boundary_id": "state.queues_and_events",
-                "category": "queues_and_events",
-                "source_format": f"laravel_queue_{queue_driver}_php_serialize",
-                "source_location": "app/Jobs",
-                "target_format": "target_json_job_payload",
-                "target_reads_old": False,
-                "old_reads_new": False,
-                "strategy": "drain",
-                "rollback_implication": "Target-enqueued JSON jobs cannot be unserialized by legacy PHP workers during rollback without a bridge.",
-                "verification_test": "inspect_php_serialized_payload + verify_cutover_rehearsal(pending_php_jobs=0)",
-                "cutover_requirement": "Drain pending PHP serialized jobs to 0 or enable explicit queue bridge",
-            }
+            _with_gate_fields(
+                {
+                    "boundary_id": "state.queues_and_events",
+                    "category": "queues_and_events",
+                    "effective_config_source": q_src,
+                    "source_format": f"laravel_queue_{queue_driver}_php_serialize",
+                    "source_location": "app/Jobs",
+                    "target_format": "target_json_job_payload",
+                    "target_reads_old": False,
+                    "old_reads_new": False,
+                    "strategy": "drain",
+                    "rollback_implication": "Target-enqueued JSON jobs cannot be unserialized by legacy PHP workers during rollback without a bridge.",
+                    "verification_test": "inspect_php_serialized_payload + verify_cutover_rehearsal(pending_php_jobs=0)",
+                    "cutover_requirement": "Drain pending PHP serialized jobs to 0 or enable explicit queue bridge",
+                },
+                approval_req=True,
+            )
         )
 
     dc_warnings = " ".join(str(w) for w in (data_compatibility.get("warnings") or []))
     if "Crypt" in dc_warnings or "encrypted" in dc_warnings.lower():
         boundaries.append(
-            {
-                "boundary_id": "state.crypt_encrypted_fields",
-                "category": "database_records",
-                "source_format": "laravel_crypt_aes_cbc_or_gcm_envelope",
-                "source_location": "APP_KEY / APP_PREVIOUS_KEYS",
-                "target_format": "compatible_crypt_envelope",
-                "target_reads_old": True,
-                "old_reads_new": True,
-                "strategy": "preserve",
-                "rollback_implication": "Re-encrypted rows with a target-only key break PHP rollback unless shared via APP_PREVIOUS_KEYS.",
-                "verification_test": "verify_laravel_crypt_envelope (bidirectional PHP & target keys)",
-                "cutover_requirement": "Share active & previous APP_KEY secrets identically across both runtimes",
-            }
+            _with_gate_fields(
+                {
+                    "boundary_id": "state.crypt_encrypted_fields",
+                    "category": "database_records",
+                    "effective_config_source": ".env",
+                    "source_format": "laravel_crypt_aes_cbc_or_gcm_envelope",
+                    "source_location": "APP_KEY / APP_PREVIOUS_KEYS",
+                    "target_format": "compatible_crypt_envelope",
+                    "target_reads_old": True,
+                    "old_reads_new": True,
+                    "strategy": "preserve",
+                    "rollback_implication": "Re-encrypted rows with a target-only key break PHP rollback unless shared via APP_PREVIOUS_KEYS.",
+                    "verification_test": "verify_laravel_crypt_envelope (bidirectional PHP & target keys)",
+                    "cutover_requirement": "Share active & previous APP_KEY secrets identically across both runtimes",
+                },
+                approval_req=True,
+            )
         )
 
     if cache_driver != "array":
         boundaries.append(
-            {
-                "boundary_id": "state.cache_and_redis",
-                "category": "cache_and_redis",
-                "source_format": f"laravel_cache_{cache_driver}",
-                "source_location": "config/cache.php",
-                "target_format": "target_json_cache",
-                "target_reads_old": False,
-                "old_reads_new": False,
-                "strategy": "invalidate_with_approval",
-                "rollback_implication": "Cache keys using PHP serialize() cause decode errors on rollback if key prefix collides.",
-                "verification_test": "namespace_prefix_isolation_check",
-                "cutover_requirement": "Use distinct target cache key prefix or flush cache at cutover",
-            }
+            _with_gate_fields(
+                {
+                    "boundary_id": "state.cache_and_redis",
+                    "category": "cache_and_redis",
+                    "effective_config_source": cache_src,
+                    "source_format": f"laravel_cache_{cache_driver}",
+                    "source_location": "config/cache.php",
+                    "target_format": "target_json_cache",
+                    "target_reads_old": False,
+                    "old_reads_new": False,
+                    "strategy": "invalidate_with_approval",
+                    "rollback_implication": "Cache keys using PHP serialize() cause decode errors on rollback if key prefix collides.",
+                    "verification_test": "namespace_prefix_isolation_check",
+                    "cutover_requirement": "Use distinct target cache key prefix or flush cache at cutover",
+                },
+                approval_req=True,
+            )
         )
 
     disks = async_and_infra.get("storage_disks") or []
     if disks:
         boundaries.append(
-            {
-                "boundary_id": "state.files_and_object_storage",
-                "category": "files_and_object_storage",
-                "source_format": "flysystem_disk_paths",
-                "source_location": "config/filesystems.php",
-                "target_format": "shared_local_or_s3_paths",
-                "target_reads_old": True,
-                "old_reads_new": True,
-                "strategy": "preserve",
-                "rollback_implication": "Uploaded objects in target remain readable by PHP as long as object key paths stay identical.",
-                "verification_test": "upload/download parity + path preservation check",
-                "cutover_requirement": "Preserve disk roots/buckets and signed download paths",
-            }
+            _with_gate_fields(
+                {
+                    "boundary_id": "state.files_and_object_storage",
+                    "category": "files_and_object_storage",
+                    "effective_config_source": "config/filesystems.php",
+                    "source_format": "flysystem_disk_paths",
+                    "source_location": "config/filesystems.php",
+                    "target_format": "shared_local_or_s3_paths",
+                    "target_reads_old": True,
+                    "old_reads_new": True,
+                    "strategy": "preserve",
+                    "rollback_implication": "Uploaded objects in target remain readable by PHP as long as object key paths stay identical.",
+                    "verification_test": "upload/download parity + path preservation check",
+                    "cutover_requirement": "Preserve disk roots/buckets and signed download paths",
+                },
+                approval_req=False,
+            )
         )
 
     if external_integrations or (webhooks.get("inbound_routes") or []):
         boundaries.append(
-            {
-                "boundary_id": "state.external_integrations",
-                "category": "external_integrations",
-                "source_format": "webhook_hmac_and_provider_callbacks",
-                "source_location": "config/services.php",
-                "target_format": "constant_time_hmac_and_idempotent_callbacks",
-                "target_reads_old": True,
-                "old_reads_new": True,
-                "strategy": "preserve",
-                "rollback_implication": "Duplicate webhook/payment callbacks during cutover require idempotency key preservation.",
-                "verification_test": "webhook HMAC signature + idempotent replay contract",
-                "cutover_requirement": "Sandbox credentials tested and webhook secrets unchanged",
-            }
+            _with_gate_fields(
+                {
+                    "boundary_id": "state.external_integrations",
+                    "category": "external_integrations",
+                    "effective_config_source": "config/services.php",
+                    "source_format": "webhook_hmac_and_provider_callbacks",
+                    "source_location": "config/services.php",
+                    "target_format": "constant_time_hmac_and_idempotent_callbacks",
+                    "target_reads_old": True,
+                    "old_reads_new": True,
+                    "strategy": "preserve",
+                    "rollback_implication": "Duplicate webhook/payment callbacks during cutover require idempotency key preservation.",
+                    "verification_test": "webhook HMAC signature + idempotent replay contract",
+                    "cutover_requirement": "Sandbox credentials tested and webhook secrets unchanged",
+                },
+                approval_req=False,
+            )
         )
 
     return boundaries
@@ -1675,7 +1752,7 @@ def audit_laravel_app(
     runtime_reconciliation = reconcile_source_and_runtime(static_routes, runtime_info, test_cases)
     external_integrations = inspect_external_integrations(src, packages, database.get("env_keys_present"))
     state_compatibility = classify_state_boundaries(
-        database, data_compatibility, deep_context, async_and_infra, webhooks, external_integrations
+        src, database, data_compatibility, deep_context, async_and_infra, webhooks, external_integrations
     )
 
     inventory = {
