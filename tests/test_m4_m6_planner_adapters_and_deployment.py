@@ -167,6 +167,110 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertEqual(reloaded_state["features"]["orders"]["status"], "failed")
             self.assertTrue((mig / "reports" / "parity-report.md").is_file())
 
+    def test_planner_covers_console_scheduler_mail_webhooks_roles_broadcast_storage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_app = ws / "enterprise-php"
+            for rel in (
+                "routes",
+                "config",
+                "app/Console/Commands",
+                "app/Mail",
+                "app/Notifications",
+                "app/Policies",
+                "app/Providers",
+                "app/Http/Middleware",
+                "database/migrations",
+            ):
+                (php_app / rel).mkdir(parents=True, exist_ok=True)
+            (php_app / "composer.json").write_text(
+                json.dumps(
+                    {
+                        "require": {
+                            "laravel/framework": "^12.0",
+                            "spatie/laravel-webhook-server": "^3.0",
+                            "laravel/scout": "^10.0",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (php_app / "routes" / "web.php").write_text(
+                "<?php\nRoute::post('/webhooks/billing', [BillingWebhook::class, 'handle']);\n",
+                encoding="utf-8",
+            )
+            (php_app / "routes" / "console.php").write_text(
+                "<?php\nSchedule::command('billing:sync')->daily();\n",
+                encoding="utf-8",
+            )
+            (php_app / "routes" / "channels.php").write_text(
+                "<?php\nBroadcast::channel('users.{id}', fn() => true);\n",
+                encoding="utf-8",
+            )
+            (php_app / "config" / "filesystems.php").write_text(
+                "<?php return ['disks' => [\n  'local' => [],\n  's3' => [],\n]];\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Console" / "Commands" / "SyncBilling.php").write_text(
+                "<?php class SyncBilling { protected $signature = 'billing:sync'; }\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Mail" / "InvoiceMail.php").write_text("<?php class InvoiceMail {}\n", encoding="utf-8")
+            (php_app / "app" / "Notifications" / "PaidNotice.php").write_text(
+                "<?php class PaidNotice { public function via() { return ['mail', 'database']; } }\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Policies" / "InvoicePolicy.php").write_text(
+                "<?php class InvoicePolicy { public function view($u) {} }\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Providers" / "AppServiceProvider.php").write_text(
+                "<?php Gate::define('export-ledger', fn($u) => true);\n",
+                encoding="utf-8",
+            )
+
+            mig = ws / ".laravel-migrate"
+            audit_mod.audit_laravel_app(php_app, mig / "audit")
+            (mig / "framework-intelligence" / "rust").mkdir(parents=True)
+            (mig / "framework-intelligence" / "rust" / "skills-index.json").write_text(
+                json.dumps(
+                    {
+                        "skills": [
+                            {"name": "writing-laravel-rust-apps"},
+                            {"name": "auth-and-authorization"},
+                            {"name": "queues-and-workflows"},
+                            {"name": "database-and-models"},
+                            {"name": "validation-and-input"},
+                            {"name": "testing-laravel-rust-apps"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            plan = planner_mod.generate_migration_plan(
+                mig / "audit",
+                mig / "framework-intelligence" / "rust",
+                mig / "contracts",
+                "rust",
+                mig / "plans" / "rust",
+            )
+            feature_names = {f["feature"] for f in plan["features"]}
+            for expected in (
+                "roles_permissions",
+                "console",
+                "scheduler",
+                "notifications_mail",
+                "webhooks",
+                "broadcasting",
+                "storage",
+            ):
+                self.assertIn(expected, feature_names)
+
+            pkgs = {p["package"]: p["classification"] for p in plan["package_compatibility"]}
+            self.assertEqual(pkgs["spatie/laravel-webhook-server"], "custom_port_required")
+            self.assertEqual(pkgs["laravel/scout"], "custom_port_required")
+
 
 if __name__ == "__main__":
     unittest.main()

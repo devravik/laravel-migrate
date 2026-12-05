@@ -16,10 +16,19 @@ KNOWN_PACKAGE_CAPABILITIES: dict[str, dict[str, str]] = {
     "laravel/framework": {"classification": "native_builtin", "note": "Covered by Laravel Go / Laravel Rust core."},
     "laravel/sanctum": {"classification": "native_review", "note": "Verify token/session auth APIs in target auth-and-authorization skill."},
     "laravel/breeze": {"classification": "native_review", "note": "Port auth routes/Inertia pages using target auth & frontend skills."},
+    "laravel/fortify": {"classification": "native_review", "note": "Port auth actions, 2FA, and password resets via target auth-and-authorization skill."},
+    "laravel/jetstream": {"classification": "custom_port_required", "note": "Teams, API tokens, and profile flows require native feature porting."},
     "laravel/horizon": {"classification": "custom_port_required", "note": "Dashboard UI has no automatic 1:1 port; use target queue worker metrics."},
     "laravel/tinker": {"classification": "not_required", "note": "Interactive PHP REPL not required in compiled target."},
+    "laravel/scout": {"classification": "custom_port_required", "note": "Search indexing/driver integration requires native Go/Rust search client."},
+    "laravel/socialite": {"classification": "custom_port_required", "note": "OAuth provider flows require native OAuth2 client integration."},
+    "laravel/reverb": {"classification": "native_review", "note": "Verify broadcasting/WebSocket support in routes/channels and target docs."},
+    "laravel/pennant": {"classification": "custom_port_required", "note": "Feature flag storage & evaluation require native port preserving DB schema."},
     "inertiajs/inertia-laravel": {"classification": "native_builtin", "note": "Supported via target inertia-frontend skill."},
     "spatie/laravel-permission": {"classification": "custom_port_required", "note": "Port roles/permissions tables via database continuity & target policies."},
+    "spatie/laravel-activitylog": {"classification": "custom_port_required", "note": "Port activity log writes/listeners preserving activity_log schema."},
+    "spatie/laravel-webhook-server": {"classification": "custom_port_required", "note": "Port outbound signed webhook jobs using target queue & HTTP client."},
+    "spatie/laravel-webhook-client": {"classification": "custom_port_required", "note": "Port inbound webhook signature verification & async job processing."},
     "laravel/cashier": {"classification": "needs_review_or_unsupported", "note": "Stripe/Paddle billing webhooks & SDK require explicit native port."},
 }
 
@@ -173,15 +182,22 @@ def generate_migration_plan(
     all_source_files = (
         inventory.get("controllers", [])
         + inventory.get("requests", [])
+        + inventory.get("middleware", [])
         + inventory.get("models", [])
         + inventory.get("policies", [])
         + inventory.get("services", [])
+        + inventory.get("actions", [])
         + inventory.get("jobs", [])
         + inventory.get("events", [])
         + inventory.get("listeners", [])
+        + inventory.get("observers", [])
+        + inventory.get("mail", [])
+        + inventory.get("notifications", [])
+        + inventory.get("commands", [])
     )
 
     entries: list[dict[str, Any]] = []
+    entries_by_feature: dict[str, dict[str, Any]] = {}
     for idx, feat in enumerate(ordered_features, start=1):
         matched_src = _match_files(all_source_files, feat)
         for route in inventory.get("routes", []):
@@ -207,18 +223,103 @@ def generate_migration_plan(
                 f"tests/{feat}_test.rs",
             ]
 
-        entries.append(
-            build_feature_plan_entry(
-                feature=feat,
+        entry = build_feature_plan_entry(
+            feature=feat,
+            target_kind=target_kind,
+            framework_version=fw_version,
+            source_files=matched_src,
+            native_skills=discovered_skill_names,
+            contract_ids=feat_contracts,
+            target_files=target_files,
+            priority=idx,
+        )
+        entries.append(entry)
+        entries_by_feature[feat] = entry
+
+    # Add or enrich cross-cutting & non-HTTP subsystems
+    rp = inventory.get("roles_permissions") or {}
+    wh = inventory.get("webhooks") or {}
+    subsystem_specs: list[tuple[str, list[str], list[str], list[str]]] = []
+
+    if inventory.get("policies") or rp.get("gates") or rp.get("role_permission_files") or rp.get("route_authorization_middleware"):
+        src_files = list(inventory.get("policies", [])) + list(rp.get("role_permission_files", [])) + [
+            g["file"] for g in rp.get("gates", []) if g.get("file")
+        ]
+        t_files = (
+            ["models/", "policies/", "tests/feature/auth_test.go"]
+            if target_kind == "go"
+            else ["src/models/", "src/http/middleware/", "tests/auth_test.rs"]
+        )
+        subsystem_specs.append(("roles_permissions", src_files, ["auth-and-authorization", "database-and-models"], t_files))
+
+    if inventory.get("commands"):
+        t_files = (
+            ["commands/", "bootstrap/app.go"]
+            if target_kind == "go"
+            else ["src/console/", "src/app.rs"]
+        )
+        subsystem_specs.append(("console", list(inventory.get("commands", [])), [f"writing-laravel-{target_kind}-apps", f"testing-laravel-{target_kind}-apps"], t_files))
+
+    if inventory.get("schedules"):
+        src_files = sorted({str(s.get("file", "")) for s in inventory.get("schedules", []) if s.get("file")})
+        t_files = (
+            ["commands/", "bootstrap/app.go", "deployment/scheduler/cron"]
+            if target_kind == "go"
+            else ["src/console/", "src/app.rs", "deployment/scheduler/cron"]
+        )
+        subsystem_specs.append(("scheduler", src_files, ["queues-and-workflows"], t_files))
+
+    if inventory.get("mail") or inventory.get("notifications"):
+        src_files = list(inventory.get("mail", [])) + list(inventory.get("notifications", []))
+        t_files = (
+            ["jobs/", "events/", "tests/feature/notifications_test.go"]
+            if target_kind == "go"
+            else ["src/events/", "src/listeners/", "tests/notifications_test.rs"]
+        )
+        subsystem_specs.append(("notifications_mail", src_files, ["queues-and-workflows"], t_files))
+
+    if wh.get("inbound_routes") or wh.get("signature_verification_files") or wh.get("outbound_dispatcher_files"):
+        src_files = (
+            list(wh.get("signature_verification_files", []))
+            + list(wh.get("outbound_dispatcher_files", []))
+            + [str(r.get("file", "")) for r in wh.get("inbound_routes", []) if r.get("file")]
+        )
+        t_files = (
+            ["handlers/webhooks/", "jobs/"]
+            if target_kind == "go"
+            else ["src/http/handlers/webhooks.rs", "src/http/middleware/"]
+        )
+        subsystem_specs.append(("webhooks", src_files, ["validation-and-input", "queues-and-workflows"], t_files))
+
+    if inventory.get("broadcast_channels"):
+        t_files = ["routes/channels.go"] if target_kind == "go" else ["src/routes/channels.rs"]
+        subsystem_specs.append(("broadcasting", ["routes/channels.php"], ["auth-and-authorization"], t_files))
+
+    non_local_disks = [d for d in inventory.get("storage_disks", []) if d not in ("local",)]
+    if non_local_disks:
+        t_files = ["bootstrap/app.go", "deployment/production.env.example"] if target_kind == "go" else ["src/config/", "deployment/production.env.example"]
+        subsystem_specs.append(("storage", ["config/filesystems.php"], [f"writing-laravel-{target_kind}-apps"], t_files))
+
+    for sub_name, sub_files, skill_hints, sub_targets in subsystem_specs:
+        filtered_skills = [s for s in skill_hints if s in discovered_skill_names] or discovered_skill_names
+        sub_contracts = [str(c["contract_id"]) for c in contracts if c.get("feature") == sub_name] or [f"{sub_name}.baseline.v1"]
+        if sub_name in entries_by_feature:
+            existing = entries_by_feature[sub_name]
+            existing["source"]["files"] = sorted(set(existing["source"]["files"]) | set(sub_files))
+            existing["native_guidance"]["skills"] = sorted(set(existing["native_guidance"]["skills"]) | set(filtered_skills))
+        else:
+            entry = build_feature_plan_entry(
+                feature=sub_name,
                 target_kind=target_kind,
                 framework_version=fw_version,
-                source_files=matched_src,
-                native_skills=discovered_skill_names,
-                contract_ids=feat_contracts,
-                target_files=target_files,
-                priority=idx,
+                source_files=sub_files,
+                native_skills=filtered_skills,
+                contract_ids=sub_contracts,
+                target_files=sub_targets,
+                priority=len(entries) + 1,
             )
-        )
+            entries.append(entry)
+            entries_by_feature[sub_name] = entry
 
     pkg_assessments = analyze_package_compatibility(packages)
     plan = {
@@ -231,6 +332,18 @@ def generate_migration_plan(
         "database_continuity": {
             "driver": (database.get("env_metadata") or {}).get("DB_CONNECTION", "unknown"),
             "tables_to_preserve": database.get("created_tables", []),
+        },
+        "subsystems_summary": {
+            "commands": len(inventory.get("commands", [])),
+            "schedules": len(inventory.get("schedules", [])),
+            "mail": len(inventory.get("mail", [])),
+            "notifications": len(inventory.get("notifications", [])),
+            "webhooks_inbound": len(wh.get("inbound_routes", [])),
+            "policies": len(inventory.get("policies", [])),
+            "gates": len(rp.get("gates", [])),
+            "observers": len(inventory.get("observers", [])),
+            "broadcast_channels": len(inventory.get("broadcast_channels", [])),
+            "storage_disks": inventory.get("storage_disks", []),
         },
         "discovered_target_skills": discovered_skill_names,
         "package_compatibility": pkg_assessments,

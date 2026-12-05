@@ -145,6 +145,7 @@ This roadmap tracks pending improvements and hardening items after the initial M
   - All subsystem details are deterministically emitted into `inventory.json` and summarized in `audit-report.md` without modifying source PHP files.
 
 ### 10. Subsystem-Aware Migration Planner & Expanded Package Registry (`planner.py`)
+- **Status**: `[x]` Completed — expanded `KNOWN_PACKAGE_CAPABILITIES`, included all subsystem files in planning, and added explicit dependency-ordered feature plans for `roles_permissions`, `console`, `scheduler`, `notifications_mail`, `webhooks`, `broadcasting`, and `storage`.
 - **Priority**: High
 - **Target Files**:
   - `engine/migration-planner/planner.py`
