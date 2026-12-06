@@ -955,6 +955,48 @@ return new class extends Migration {
             self.assertIn("pg_get_serial_sequence('\"orders\"', 'id')", sync_sql)
             self.assertNotIn("uuids", sync_sql)
 
+    def test_custom_sanctum_guard_without_composer_sanctum_never_duplicates_login_route(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_dir = ws / "php-app"
+            for d in ("routes", "app/Http/Controllers", "app/Models", "database/migrations"):
+                (php_dir / d).mkdir(parents=True, exist_ok=True)
+            (php_dir / "composer.json").write_text(
+                json.dumps({"name": "acme/custom-sanctum", "require": {"php": "^8.2", "laravel/framework": "^12.0"}}),
+                encoding="utf-8",
+            )
+            (php_dir / "database" / "migrations" / "2026_01_01_000001_create_orders_table.php").write_text(
+                "<?php\nSchema::create('orders', function (Blueprint $table) { $table->id(); $table->string('code'); $table->timestamps(); });\n",
+                encoding="utf-8",
+            )
+            (php_dir / "routes" / "api.php").write_text(
+                "<?php\nuse Illuminate\\Support\\Facades\\Route;\n"
+                "Route::post('/login', fn () => response()->json(['token' => '1|abc']));\n"
+                "Route::middleware('auth:sanctum')->group(function () { Route::apiResource('orders', OrderController::class); });\n",
+                encoding="utf-8",
+            )
+            audit_dir = ws / ".laravel-migrate" / "audit"
+            audit_mod.audit_laravel_app(php_dir, audit_dir)
+
+            go_dir = ws / "go-app"
+            rust_dir = ws / "rust-app"
+            (go_dir / "bootstrap").mkdir(parents=True)
+            (go_dir / "go.mod").write_text("module customgo\n\ngo 1.24\n", encoding="utf-8")
+            (rust_dir / "src").mkdir(parents=True)
+            (rust_dir / "Cargo.toml").write_text('[package]\nname = "custom_rust"\nversion = "0.1.0"\nedition = "2024"\n', encoding="utf-8")
+
+            scaffold_mod.generate_from_audit(audit_dir, go_dir, "go", allow_overwrite=True)
+            scaffold_mod.generate_from_audit(audit_dir, rust_dir, "rust", allow_overwrite=True)
+
+            go_api = (go_dir / "routes" / "laravel_migrate_generated.go").read_text(encoding="utf-8")
+            rs_api = (rust_dir / "src" / "routes" / "api.rs").read_text(encoding="utf-8")
+            self.assertEqual(go_api.count('"/login"'), 1, go_api)
+            self.assertNotIn("custom.CustomPostLogin", go_api)
+            self.assertNotIn("handlers/custom", go_api)
+            self.assertEqual(rs_api.count('"/login"'), 1, rs_api)
+            self.assertNotIn("custom::custom_post_login", rs_api)
+            self.assertNotIn("handlers::custom", rs_api)
+
 
 if __name__ == "__main__":
     unittest.main()
