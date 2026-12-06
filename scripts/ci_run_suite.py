@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import os
 import sys
 import unittest
@@ -24,6 +25,13 @@ def _matches_exclude(test_id: str, patterns: list[str]) -> bool:
         if not pat:
             continue
         norm = pat[6:] if pat.startswith("tests.") else pat
+        if "*" in norm or "?" in norm:
+            if (
+                fnmatch.fnmatchcase(test_id, pat)
+                or fnmatch.fnmatchcase(test_id, norm)
+                or fnmatch.fnmatchcase(test_id.split(".", 1)[0], norm)
+            ):
+                return True
         if (
             test_id == pat
             or test_id == norm

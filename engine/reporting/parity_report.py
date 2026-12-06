@@ -414,6 +414,150 @@ def build_compatibility_ledger(
     }
 
 
+def _compute_switch_readiness(
+    ws: Path,
+    mig: Path,
+    state: dict[str, Any],
+    audit_inv: dict[str, Any] | None,
+    dep: dict[str, Any] | None,
+    three_way: dict[str, Any] | None,
+    component_statuses: dict[str, str],
+    merged_boundaries: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Evaluate practical customer-identical PHP <-> Go <-> Rust switch readiness."""
+    blockers: list[str] = []
+    checks: dict[str, str] = {}
+
+    active = state.get("active_target")
+    t_meta = (state.get("targets") or {}).get(active) if active else None
+    t_root = Path(t_meta["path"]) if isinstance(t_meta, dict) and t_meta.get("path") else None
+
+    route_map_candidates: list[Path] = []
+    if active:
+        route_map_candidates.append(mig / "generated" / str(active) / "route-mapping.json")
+    if t_root is not None:
+        if active:
+            route_map_candidates.append(t_root.parent / ".laravel-migrate-generated" / str(active) / "route-mapping.json")
+        route_map_candidates.append(t_root / ".laravel-migrate-generated" / "route-mapping.json")
+    route_map_candidates.extend([mig / "contracts" / "route-mapping.json", mig / "contracts" / "route-mappings.json"])
+
+    route_map_doc: dict[str, Any] | None = None
+    for cand in route_map_candidates:
+        route_map_doc = _load_optional(cand)
+        if route_map_doc is not None:
+            break
+
+    if route_map_doc and isinstance(route_map_doc.get("routes"), list):
+        rm_list = route_map_doc["routes"]
+        non_impl = [
+            f"{r.get('method')} {r.get('uri')} ({r.get('status')})"
+            for r in rm_list
+            if str(r.get("status") or "").lower() not in ("implemented", "verified")
+        ]
+        if non_impl:
+            checks["route_crud_coverage"] = "partially_verified"
+            blockers.append(f"unimplemented routes in target mapping: {non_impl[:5]}")
+        elif rm_list:
+            checks["route_crud_coverage"] = "verified"
+        else:
+            checks["route_crud_coverage"] = "unverified"
+    else:
+        checks["route_crud_coverage"] = "unverified"
+        blockers.append("missing target route-mapping.json")
+
+    hidden_models: list[dict[str, Any]] = []
+    for hm in (audit_inv or {}).get("models") or []:
+        if isinstance(hm, dict) and hm.get("hidden"):
+            hidden_models.append(hm)
+    md_map = (audit_inv or {}).get("model_details") or {}
+    if isinstance(md_map, dict):
+        for m_rel, md in md_map.items():
+            if isinstance(md, dict) and md.get("hidden"):
+                hidden_models.append({"name": Path(str(m_rel)).stem, **md})
+
+    if hidden_models and t_root is not None and t_root.is_dir():
+        unprotected: list[str] = []
+        for hm in hidden_models:
+            tbl_guess = str(hm.get("table") or hm.get("name") or "").lower()
+            if not tbl_guess:
+                continue
+            model_files = list(t_root.glob("models/*.go")) + list(t_root.glob("src/models/*.rs"))
+            found_guard = False
+            for mf in model_files:
+                txt = mf.read_text(encoding="utf-8", errors="replace")
+                txt_alnum = re.sub(r"[^a-z0-9]+", "", txt.lower())
+                if any(
+                    re.sub(r"[^a-z0-9]+", "", col.lower()) in txt_alnum
+                    and ('json:"-"' in txt or "#[serde(skip_serializing" in txt)
+                    for col in (hm.get("hidden") or [])
+                ):
+                    found_guard = True
+                    break
+            if not found_guard:
+                unprotected.append(str(hm.get("name") or tbl_guess))
+        if unprotected:
+            checks["model_hidden_redaction"] = "failed"
+            blockers.append(f"$hidden fields missing json redaction in generated models: {unprotected}")
+        else:
+            checks["model_hidden_redaction"] = "verified"
+    elif hidden_models:
+        checks["model_hidden_redaction"] = "unverified"
+    else:
+        checks["model_hidden_redaction"] = "verified"
+
+    gw = (dep or {}).get("gateway_switcher") if isinstance(dep, dict) else None
+    if isinstance(gw, dict) and gw.get("configured") is True:
+        checks["gateway_switcher"] = "verified"
+    elif isinstance(gw, dict):
+        checks["gateway_switcher"] = "failed"
+        blockers.append("gateway switcher (nginx.conf / switch-backend.sh / coexistence compose) incomplete")
+    else:
+        checks["gateway_switcher"] = "unverified"
+
+    if three_way is not None:
+        tw_st = str(three_way.get("overall_status") or ("verified" if three_way.get("passed") else "failed"))
+        handoff_ok = bool(three_way.get("handoff_verified", True)) if three_way.get("handoff_results") else True
+        if tw_st == "verified" and handoff_ok:
+            checks["three_way_runtime_parity"] = "verified"
+        else:
+            checks["three_way_runtime_parity"] = "failed"
+            blockers.extend(list(three_way.get("mismatches") or ["three-way runtime parity check failed"])[:5])
+    else:
+        checks["three_way_runtime_parity"] = component_statuses.get("differential_contracts", "unverified")
+        if checks["three_way_runtime_parity"] != "verified":
+            blockers.append("three-way or differential contract parity not yet verified")
+
+    if not (audit_inv or {}).get("state_compatibility"):
+        checks["state_compatibility"] = "verified"
+    else:
+        checks["state_compatibility"] = component_statuses.get("state_compatibility", "unverified")
+        if checks["state_compatibility"] in ("failed", "blocked"):
+            blockers.append(f"state_compatibility gate is {checks['state_compatibility']}")
+
+    checks["database_parity"] = component_statuses.get("database_parity", "unverified")
+    if checks["database_parity"] == "failed":
+        blockers.append("database_parity gate failed")
+
+    vals = set(checks.values())
+    if "failed" in vals:
+        status = "failed"
+    elif "blocked" in vals:
+        status = "blocked"
+    elif all(v == "verified" for v in vals):
+        status = "verified"
+    elif any(v in ("verified", "partially_verified") for v in vals):
+        status = "partially_verified"
+    else:
+        status = "unverified"
+
+    return {
+        "status": status,
+        "ready_to_switch": status == "verified" and len(blockers) == 0,
+        "checks": checks,
+        "blockers": blockers,
+    }
+
+
 def _reconcile_feature_statuses(
     diff: dict[str, Any] | None,
     component_statuses: dict[str, str],
@@ -469,6 +613,9 @@ def build_parity_report(
     applied_mig = _load_optional(mig / "verification" / "applied-migrations.json")
     sec_scan = _load_optional(mig / "verification" / "security-scan.json")
     state_ver = _load_optional(mig / "verification" / "state-compatibility.json")
+    three_way = _load_optional(mig / "verification" / "three-way-parity.json") or _load_optional(
+        mig / "reports" / "three-way-parity.json"
+    )
     audit_inv = _load_optional(mig / "audit" / "inventory.json")
 
     cat_info = (db_cmp or {}).get("catalog_inspection") or {}
@@ -495,7 +642,8 @@ def build_parity_report(
             source_drift_status = "failed"
 
     detected_boundaries = list((audit_inv or {}).get("state_compatibility") or [])
-    rec_boundaries = (state_ver or {}).get("boundaries") if isinstance((state_ver or {}).get("boundaries"), dict) else {}
+    raw_boundaries = (state_ver or {}).get("boundaries")
+    rec_boundaries: dict[str, Any] = raw_boundaries if isinstance(raw_boundaries, dict) else {}
     merged_boundaries: list[dict[str, Any]] = []
     boundary_eval_statuses: list[str] = []
 
@@ -724,8 +872,22 @@ def build_parity_report(
     component_statuses["compatibility_ledger"] = ledger["summary"]["ledger_gate_status"]
     cutover_checks["compatibility_ledger"] = component_statuses["compatibility_ledger"]
 
+    switch_readiness = _compute_switch_readiness(
+        ws=ws,
+        mig=mig,
+        state=state,
+        audit_inv=audit_inv,
+        dep=dep,
+        three_way=three_way,
+        component_statuses=component_statuses,
+        merged_boundaries=merged_boundaries,
+    )
+    cutover_checks["switch_readiness"] = switch_readiness["status"]
+    ledger["summary"]["switch_readiness"] = switch_readiness["status"]
+    ledger["summary"]["ready_to_switch"] = switch_readiness["ready_to_switch"]
+
     vals = set(component_statuses.values())
-    if "failed" in vals:
+    if "failed" in vals or switch_readiness["status"] == "failed":
         overall = "failed"
     elif "blocked" in vals:
         overall = "blocked"
@@ -746,6 +908,7 @@ def build_parity_report(
         "overall_status": overall,
         "gates": component_statuses,
         "cutover_checks": cutover_checks,
+        "switch_readiness": switch_readiness,
         "evidence_tiers": evidence_tiers,
         **({"test_translation_coverage": test_cov} if test_cov is not None else {}),
         "compatibility_ledger_summary": ledger["summary"],
@@ -773,6 +936,19 @@ def build_parity_report(
         md_lines.extend(["", "## Cutover & Observability Checks", ""])
         for chk, val in sorted(cutover_checks.items()):
             md_lines.append(f"- `{chk}`: `{val}`")
+
+    md_lines.extend(
+        [
+            "",
+            "## Production Switch Readiness (PHP <-> Go <-> Rust)",
+            "",
+            f"- **Status**: `{switch_readiness['status']}` (`ready_to_switch={switch_readiness['ready_to_switch']}`)",
+        ]
+    )
+    for sck, scv in sorted(switch_readiness["checks"].items()):
+        md_lines.append(f"- `{sck}`: `{scv}`")
+    if switch_readiness["blockers"]:
+        md_lines.append(f"- **Blockers**: {switch_readiness['blockers']}")
 
     if test_cov is not None:
         md_lines.extend(

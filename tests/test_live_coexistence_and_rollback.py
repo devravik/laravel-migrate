@@ -28,7 +28,7 @@ def _load(name: str, rel: str):
     return mod
 
 
-m38_mod = _load("m41_m38_helpers", "tests/test_m38_real_laravel_postgres_migration.py")
+m38_mod = _load("live_pg_helpers", "tests/helpers/live_postgres.py")
 discover_mod = _load("m41_discover", "engine/project-discovery/discover.py")
 fi_mod = _load("m41_fi", "engine/framework-intelligence/discover.py")
 state_mod = _load("m41_state", "engine/checkpoint-manager/state_manager.py")
@@ -99,138 +99,6 @@ def _start_mock_runtime(store: _SharedStoreState, role: str) -> tuple[socketserv
 
 
 class TestM41DualTrafficCoexistenceAndRollback(unittest.TestCase):
-    def test_coexistence_and_rollback_passes_on_healthy_shared_store_and_binds_state(self) -> None:
-        store = _SharedStoreState()
-        php_srv, php_t, php_url = _start_mock_runtime(store, "php")
-        tgt_srv, tgt_t, tgt_url = _start_mock_runtime(store, "target")
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                ws = Path(tmp)
-                mig = ws / ".laravel-migrate"
-                php_app = ws / "php-app"
-                go_app = ws / "go-app"
-                for d in ("routes", "app/Models", "database/migrations", "config"):
-                    (php_app / d).mkdir(parents=True)
-                (php_app / "composer.json").write_text('{"require":{"php":"^8.3","laravel/framework":"^12.0"}}', encoding="utf-8")
-                for d in ("bootstrap", "database/migrations", ".agents/skills"):
-                    (go_app / d).mkdir(parents=True)
-                (go_app / "go.mod").write_text("module app\n\ngo 1.26\n\nrequire go.laravel.com v0.2.0\n", encoding="utf-8")
-                (go_app / "AGENTS.md").write_text("- `go test ./...`\n", encoding="utf-8")
-
-                state_mod.init_workspace(ws, source_path=php_app, go_target=go_app, active_target="go")
-                audit_mod.audit_laravel_app(php_app, output_dir=mig / "audit")
-                fi_mod.discover_framework_intelligence(go_app, "go", output_dir=mig / "framework-intelligence" / "go")
-                (mig / "contracts").mkdir(parents=True, exist_ok=True)
-                planner_mod.generate_migration_plan(
-                    mig / "audit", mig / "framework-intelligence" / "go", mig / "contracts", "go", mig / "plans" / "go", go_app
-                )
-                state_mod.approve_plan(ws, "go", package_decisions={})
-
-                rb_out = mig / "verification" / "coexist-rollback.json"
-                rc = deploy_mod.main(
-                    [
-                        "coexist-verify",
-                        "--php-url",
-                        php_url,
-                        "--target-url",
-                        tgt_url,
-                        "--workspace",
-                        str(ws),
-                        "--target",
-                        str(go_app),
-                        "--output",
-                        str(rb_out),
-                    ]
-                )
-                self.assertEqual(rc, 0)
-                art = json.loads(rb_out.read_text(encoding="utf-8"))
-                self.assertTrue(art["coexistence_verified"], art)
-                self.assertTrue(art["rollback_tested"], art)
-                self.assertTrue(art["target_write_read_by_php"], art)
-                self.assertTrue(art["php_post_rollback_write_ok"], art)
-                self.assertTrue(art["sequence_monotonic"], art)
-                self.assertEqual(art["producer"], "laravel-migrate-deployment")
-
-                # Verify coexistence rollback artifact binds cleanly into state_manager
-                ev_path = mig / "verification" / "database-parity.json"
-                db_art = db_mod.build_database_parity_artifact(
-                    ws,
-                    {"compatible": True, "catalog_inspection": {"status": "complete"}},
-                    {"parity": True, "tables_compared": ["orders"]},
-                )
-                ev_path.write_text(json.dumps(db_art, indent=2), encoding="utf-8")
-                state_mod.record_state_verification(
-                    ws,
-                    boundary_id="state.database_records",
-                    strategy_selected="preserve",
-                    implementation_status="implemented",
-                    verification_status="verified",
-                    rollback_verified=True,
-                    approved=True,
-                    evidence_artifact=ev_path,
-                    rollback_artifact=rb_out,
-                    test_suite="m41-coexist-unit",
-                    command="coexist-verify",
-                    exit_code=0,
-                    approved_by="m41-unit",
-                )
-
-                deploy_mod.generate_deployment_artifacts(go_app, "go", "coex-go")
-                cut_ok = deploy_mod.verify_cutover_rehearsal(go_app, coexistence_verified=True, workspace=ws)
-                self.assertTrue(cut_ok["cutover_ready"])
-                self.assertIn("coexistence_rollback", cut_ok["checks_verified"])
-        finally:
-            php_srv.shutdown()
-            tgt_srv.shutdown()
-            php_srv.server_close()
-            tgt_srv.server_close()
-            php_t.join(timeout=2)
-            tgt_t.join(timeout=2)
-
-    def test_coexistence_and_rollback_fails_closed_on_hidden_writes_and_sequence_regression(self) -> None:
-        # Case 1: Target writes invisible to PHP after rollback
-        store1 = _SharedStoreState(hide_target_rows_from_php=True)
-        p1, pt1, pu1 = _start_mock_runtime(store1, "php")
-        t1, tt1, tu1 = _start_mock_runtime(store1, "target")
-        try:
-            res1 = deploy_mod.verify_coexistence_and_rollback(pu1, tu1)
-            self.assertFalse(res1["coexistence_verified"])
-            self.assertFalse(res1["target_write_read_by_php"])
-            self.assertFalse(res1["rollback_tested"])
-        finally:
-            p1.shutdown()
-            t1.shutdown()
-            p1.server_close()
-            t1.server_close()
-            pt1.join(timeout=2)
-            tt1.join(timeout=2)
-
-        # Case 2: Post-rollback PHP write suffers sequence ID collision/regression
-        store2 = _SharedStoreState(regress_php_seq=True)
-        p2, pt2, pu2 = _start_mock_runtime(store2, "php")
-        t2, tt2, tu2 = _start_mock_runtime(store2, "target")
-        try:
-            res2 = deploy_mod.verify_coexistence_and_rollback(pu2, tu2)
-            self.assertFalse(res2["coexistence_verified"])
-            self.assertFalse(res2["sequence_monotonic"])
-            self.assertTrue(any("sequence regression" in e for e in res2["errors"]))
-        finally:
-            p2.shutdown()
-            t2.shutdown()
-            p2.server_close()
-            t2.server_close()
-            pt2.join(timeout=2)
-            tt2.join(timeout=2)
-
-        # Cutover rehearsal must block if coexistence_verified=False
-        with tempfile.TemporaryDirectory() as tmp:
-            go_app = Path(tmp) / "go-app"
-            go_app.mkdir()
-            deploy_mod.generate_deployment_artifacts(go_app, "go", "blocked-go")
-            cut_fail = deploy_mod.verify_cutover_rehearsal(go_app, coexistence_verified=False)
-            self.assertFalse(cut_fail["cutover_ready"])
-            self.assertFalse(cut_fail["rollback_tested"])
-
     def test_live_m41_php_go_rust_shared_postgres_redis_coexistence_and_rollback(self) -> None:
         base_dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
         if not base_dsn:

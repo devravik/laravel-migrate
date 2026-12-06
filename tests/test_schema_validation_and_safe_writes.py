@@ -24,137 +24,14 @@ def _load(name: str, rel: str):
 
 
 scaffold_mod = _load("m53_scaffold", "engine/target-adapters/scaffold_target.py")
+complex_fx = _load("schema_complex_fx", "tests/helpers/complex_schema_fixture.py")
 
 
 class TestM53M54M55SchemaValidationAndSafeWrites(unittest.TestCase):
-    def _write_complex_audit(self, ws: Path) -> Path:
-        audit_dir = ws / ".laravel-migrate" / "audit"
-        audit_dir.mkdir(parents=True, exist_ok=True)
-        (audit_dir / "inventory.json").write_text(
-            json.dumps(
-                {
-                    "routes": [
-                        {"method": "GET", "uri": "/api/adjustments", "controller": "AdjustmentController@index"},
-                        {"method": "POST", "uri": "/api/adjustments", "controller": "AdjustmentController@store"},
-                        {"method": "PUT", "uri": "/api/adjustments/{id}", "controller": "AdjustmentController@update"},
-                        {"method": "POST", "uri": "/api/webhooks/stripe", "controller": "WebhookController@stripe"},
-                        {"method": "GET", "uri": "/api/legacy-export", "controller": "LegacyController@export"},
-                    ],
-                    "request_rules": {
-                        "StoreAdjustmentRequest": {
-                            "tenant_id": "required|integer|min:1",
-                            "delta": "required|integer|min:-100",
-                            "kind": "required|string",
-                            "reason_code": "nullable|required_if:kind,override",
-                            "notes": "nullable|string|max:500",
-                            "metadata": "sometimes|json",
-                            "approved_by": "present",
-                            "internal_ref": "prohibited",
-                        }
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        (audit_dir / "database.json").write_text(
-            json.dumps(
-                {
-                    "effective_schema": {
-                        "tables": {
-                            "users": {
-                                "primary_key": ["id"],
-                                "columns": {
-                                    "id": {"type": "BIGINT", "notnull": True},
-                                    "name": {"type": "VARCHAR(255)", "notnull": True},
-                                    "email": {"type": "VARCHAR(255)", "notnull": True},
-                                    "tenant_id": {"type": "BIGINT", "notnull": False},
-                                    "account_type": {"type": "VARCHAR(32)", "notnull": True, "default": "'standard'"},
-                                    "is_active": {"type": "TINYINT(1)", "notnull": True, "default": "1"},
-                                },
-                                "indexes": [
-                                    {"columns": ["tenant_id", "email"], "unique": True, "name": "users_tenant_email_unique"}
-                                ],
-                                "foreign_keys": [],
-                            },
-                            "tenants": {
-                                "primary_key": ["id"],
-                                "columns": {
-                                    "id": {"type": "UUID", "notnull": True, "default": "gen_random_uuid()"},
-                                    "slug": {"type": "VARCHAR(64)", "notnull": True},
-                                    "lead_account_id": {"type": "VARCHAR(36)", "notnull": False},
-                                    "created_at": {"type": "TIMESTAMPTZ", "notnull": False, "default": "CURRENT_TIMESTAMP"},
-                                    "updated_at": {"type": "TIMESTAMPTZ", "notnull": False, "default": "CURRENT_TIMESTAMP"},
-                                },
-                                "indexes": [
-                                    {"columns": ["slug"], "unique": True, "where": "deleted_at IS NULL", "name": "tenants_active_slug_uidx"}
-                                ],
-                                "foreign_keys": [
-                                    {"columns": ["lead_account_id"], "table": "accounts", "references": ["code"], "on_delete": "SET NULL"}
-                                ],
-                            },
-                            "accounts": {
-                                "primary_key": ["tenant_id", "account_id"],
-                                "columns": {
-                                    "tenant_id": {"type": "UUID", "notnull": True},
-                                    "account_id": {"type": "BIGINT UNSIGNED", "notnull": True},
-                                    "code": {"type": "VARCHAR(32)", "notnull": True},
-                                    "balance_cents": {"type": "INTEGER", "notnull": True, "default": "0"},
-                                    "status": {"type": "ENUM('open','frozen')", "notnull": True, "default": "'open'"},
-                                },
-                                "indexes": [
-                                    {"columns": ["code"], "unique": True},
-                                    {"columns": ["tenant_id", "code"], "unique": True, "deferrable": True, "name": "accounts_tenant_code_def"},
-                                    {"columns": ["tenant_id", "status", "account_id"], "unique": False, "name": "accounts_lookup_idx"},
-                                ],
-                                "foreign_keys": [
-                                    {"columns": ["tenant_id"], "table": "tenants", "references": ["id"], "on_delete": "CASCADE"}
-                                ],
-                            },
-                            "adjustments": {
-                                "primary_key": ["id"],
-                                "columns": {
-                                    "id": {"type": "UUID", "notnull": True, "default": "gen_random_uuid()"},
-                                    "tenant_id": {"type": "UUID", "notnull": True},
-                                    "account_id": {"type": "BIGINT UNSIGNED", "notnull": True},
-                                    "delta": {"type": "INTEGER", "notnull": True, "default": "0"},
-                                    "retry_count": {"type": "INTEGER", "notnull": True, "default": "0"},
-                                    "kind": {"type": "VARCHAR(32)", "notnull": True},
-                                    "reason_code": {"type": "VARCHAR(64)", "notnull": False},
-                                    "notes": {"type": "TEXT", "notnull": False},
-                                    "optional_memo": {"type": "VARCHAR(255)", "notnull": False},
-                                    "metadata": {"type": "JSONB", "notnull": False},
-                                    "approved_by": {"type": "VARCHAR(64)", "notnull": False},
-                                    "internal_ref": {"type": "VARCHAR(64)", "notnull": False},
-                                    "raw_blob": {"type": "BYTEA", "notnull": False},
-                                    "created_at": {"type": "TIMESTAMP", "notnull": False},
-                                    "updated_at": {"type": "TIMESTAMP", "notnull": False},
-                                },
-                                "indexes": [
-                                    {"columns": ["tenant_id", "kind"], "unique": False}
-                                ],
-                                "foreign_keys": [
-                                    {
-                                        "columns": ["tenant_id", "account_id"],
-                                        "table": "accounts",
-                                        "references": ["tenant_id", "account_id"],
-                                        "on_delete": "CASCADE",
-                                        "on_update": "RESTRICT",
-                                    }
-                                ],
-                                "checks": [{"name": "adjustments_kind_nonempty", "condition": "kind <> ''"}],
-                            },
-                        }
-                    }
-                }
-            ),
-            encoding="utf-8",
-        )
-        return audit_dir
-
     def test_m53_m55_pks_defaults_nullability_validation_and_composite_constraints(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
-            audit_dir = self._write_complex_audit(ws)
+            audit_dir = complex_fx.write_complex_audit(ws)
             go_dir = ws / "app-go"
             if shutil.which("laravel") and shutil.which("go"):
                 net_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
@@ -225,14 +102,14 @@ class TestM53M54M55SchemaValidationAndSafeWrites(unittest.TestCase):
             by_route = {r["route"]: r["status"] for r in res["route_mappings"]}
             self.assertEqual(by_route["GET /api/adjustments"], "implemented")
             self.assertEqual(by_route["POST /api/adjustments"], "implemented")
-            self.assertEqual(by_route["PUT /api/adjustments/{id}"], "unverified")
+            self.assertEqual(by_route["PUT /api/adjustments/{id}"], "implemented")
             self.assertEqual(by_route["POST /api/webhooks/stripe"], "unsupported")
             self.assertEqual(by_route["GET /api/legacy-export"], "intentionally_removed_with_approval")
 
     def test_m54_never_overwrites_existing_target_files_without_approval(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
-            audit_dir = self._write_complex_audit(ws)
+            audit_dir = complex_fx.write_complex_audit(ws)
             go_dir = ws / "app-go"
             (go_dir / "routes").mkdir(parents=True)
             (go_dir / "handlers" / "adjustments").mkdir(parents=True)
@@ -367,7 +244,7 @@ class TestM53M54M55SchemaValidationAndSafeWrites(unittest.TestCase):
     def test_m67_rust_complex_schema_generation_parity_offline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
-            audit_dir = self._write_complex_audit(ws)
+            audit_dir = complex_fx.write_complex_audit(ws)
             go_dir = ws / "app-go"
             rust_dir = ws / "app-rust"
             (go_dir / "database" / "migrations").mkdir(parents=True)
@@ -438,6 +315,104 @@ class TestM53M54M55SchemaValidationAndSafeWrites(unittest.TestCase):
             self.assertIn("stored_as(", m_rs)
             self.assertIn("use_current()", m_rs)
             self.assertIn("metrics_lower_slug_idx", m_rs)
+
+    def test_scaffold_target_generates_native_go_and_rust_from_audited_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            audit_dir = ws / "php-app" / ".laravel-migrate" / "audit"
+            audit_dir.mkdir(parents=True)
+            (audit_dir / "inventory.json").write_text(
+                json.dumps(
+                    {
+                        "app_name": "shop",
+                        "routes": [
+                            {"method": "GET", "uri": "/api/orders", "controller": "OrderController@index"},
+                            {"method": "POST", "uri": "/api/orders", "controller": "OrderController@store", "request": "StoreOrderRequest"},
+                        ],
+                        "request_rules": {
+                            "StoreOrderRequest": {
+                                "customer_id": "required|integer|min:1",
+                                "sku": "required|string|max:64|unique:orders,sku",
+                                "quantity": "required|integer|min:1",
+                                "unit_price": "required|numeric|min:0",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (audit_dir / "database.json").write_text(
+                json.dumps(
+                    {
+                        "effective_schema": {
+                            "customers": {
+                                "primary_key": ["id"],
+                                "indexes": [{"columns": ["uuid"], "unique": True}],
+                                "columns": {
+                                    "id": {"type": "BIGINT", "notnull": True},
+                                    "uuid": {"type": "VARCHAR(36)", "notnull": True},
+                                    "created_at": {"type": "TIMESTAMP", "notnull": False},
+                                    "updated_at": {"type": "TIMESTAMP", "notnull": False},
+                                },
+                            },
+                            "orders": {
+                                "primary_key": ["id"],
+                                "indexes": [{"columns": ["sku"], "unique": True}],
+                                "columns": {
+                                    "id": {"type": "BIGINT", "notnull": True},
+                                    "customer_id": {"type": "BIGINT", "notnull": True},
+                                    "sku": {"type": "VARCHAR(64)", "notnull": True},
+                                    "quantity": {"type": "INTEGER", "notnull": True},
+                                    "unit_price": {"type": "DECIMAL(12, 2)", "notnull": True},
+                                    "notes": {"type": "VARCHAR(255)", "notnull": False},
+                                    "created_at": {"type": "TIMESTAMP", "notnull": False},
+                                    "updated_at": {"type": "TIMESTAMP", "notnull": False},
+                                },
+                                "foreign_keys": [
+                                    {"from": "customer_id", "table": "customers", "to": "id", "on_delete": "CASCADE"},
+                                ],
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            go_dir = ws / "go-app"
+            go_dir.mkdir()
+            (go_dir / "go.mod").write_text("module app\n\ngo 1.26.0\n", encoding="utf-8")
+            (go_dir / "database" / "migrations").mkdir(parents=True)
+            (go_dir / "database" / "migrations" / "migrations.go").write_text("package migrations\nvar All = []db.Migration{}\n", encoding="utf-8")
+
+            res_go = scaffold_mod.generate_from_audit(audit_dir, go_dir, "go")
+            self.assertEqual(res_go["tables_migrated"], ["customers", "orders"])
+            order_go = (go_dir / "models" / "order.go").read_text(encoding="utf-8")
+            customer_go = (go_dir / "models" / "customer.go").read_text(encoding="utf-8")
+            self.assertRegex(order_go, r"\bID\s+int64\b")
+            self.assertRegex(order_go, r"\bCustomerID\s+int64\b")
+            self.assertRegex(customer_go, r"\bUUID\s+string\b")
+            self.assertIn("numeric.Decimal", order_go)
+            self.assertRegex(order_go, r"\bNotes\s+\*string\b")
+            handler_go = (go_dir / "handlers" / "orders" / "orders.go").read_text(encoding="utf-8")
+            self.assertIn("db.TransactionValue", handler_go)
+            self.assertIn("model.Unique[models.Order]()", handler_go)
+            mig_go = (go_dir / "database" / "migrations" / "2026_12_05_000002_create_orders_table.go").read_text(encoding="utf-8")
+            self.assertIn("table.ID()", mig_go)
+            self.assertIn('table.ForeignID("customer_id").References("customers").CascadeOnDelete()', mig_go)
+            self.assertIn('table.Decimal("unit_price", 12, 2)', mig_go)
+
+            rust_dir = ws / "rust-app"
+            rust_dir.mkdir()
+            res_rust = scaffold_mod.generate_from_audit(audit_dir, rust_dir, "rust")
+            self.assertEqual(res_rust["tables_migrated"], ["customers", "orders"])
+            order_rs = (rust_dir / "src" / "models" / "order.rs").read_text(encoding="utf-8")
+            self.assertIn("pub unit_price: Decimal", order_rs)
+            self.assertIn("pub notes: Option<String>", order_rs)
+            handler_rs = (rust_dir / "src" / "http" / "handlers" / "orders.rs").read_text(encoding="utf-8")
+            self.assertIn("use laravel::http::Created;", handler_rs)
+            self.assertIn("#[laravel::input(fills = Order)]", handler_rs)
+            self.assertIn("db::transaction", handler_rs)
+            self.assertIn("unique(Order::sku)", handler_rs)
 
 
 if __name__ == "__main__":

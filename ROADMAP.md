@@ -792,3 +792,44 @@ This roadmap tracks pending improvements and hardening items after the initial M
 ### 78. M67 — P1: Configurable Inventory-Derived Fingerprints, Rust Schema Parity & All-Job `--fail-on-skip` CI
 - **Status**: `[x]` Implemented (`engine/checkpoint-manager/state_manager.py`, `tests/test_m51_m52_drift_locks_and_evidence.py`, `tests/test_m67_rust_schema_parity.py`, `scripts/ci_run_suite.py`, `.github/workflows/ci.yml`) — Added `_resolve_fingerprint_patterns()` (honoring `.laravel-migrate/fingerprint-config.json` and `audit/inventory.json` `custom_source_dirs` like `Modules/`, `packages/`, `src/`, plus YAML/TOML/JSON/Makefile/scripts/SQL/certs), `_compute_nonsecret_config_digest()` with secret redaction, Rust complex schema/deferred FK/generated-column parity (`cargo check`), per-suite test count publishing, `--exclude-tests`, and `--fail-on-skip` enforcement across all 5 CI jobs (`python-engine`, `go-framework`, `rust-framework`, `live-postgres-docker-and-php-interop`, `live-mysql-integration`).
 - **Priority**: P1
+
+---
+
+## Practical Legacy Production Cutover & 3-Way Runtime Switching Parity (M68–M73)
+
+Senior Laravel engineering review of practical drop-in cutover requirements where customers see zero difference switching across **PHP ↔ Go ↔ Rust** in production:
+
+### 79. M68 — P0: Deep Legacy PHP Source Audit (Array/Inline Validation, Schema Dumps & Resource Mapping)
+- **Status**: `[x]` Implemented (`engine/source-analysis/audit_laravel.py`)
+- **Practical Gaps Identified**:
+  - `RULE_ENTRY_RE` misses standard Laravel array-syntax rules (`['required', 'string', 'max:255', Rule::unique(...)->ignore(...)]`), multiline arrays, and inline controller `$request->validate([...])` / `Validator::make(...)` calls.
+  - `database/schema/*.sql` dumps (`schema_dumps`) are listed but not parsed into baseline `effective_schema` before replaying incremental `migrations`, leaving schema-dumped legacy apps incomplete.
+  - `_parse_blueprint_operations()` omits `->default(...)`, `->useCurrent()`, `->storedAs(...)`/`->virtualAs(...)`, `->unsigned()`, enum value lists, named composite unique/index definitions, composite FKs, and `DB::statement` `CHECK` constraints.
+  - Routes do not capture linked controller actions (`index`/`show`/`store`/`update`/`destroy`), pagination style (`paginate`/`simplePaginate`/`cursorPaginate`), or explicit route-key bindings (`{order:slug}`).
+- **Acceptance Criteria**: Accurately extracts array & inline validation rules, merges `database/schema/*.sql` dumps chronologically with subsequent migrations, preserves Blueprint defaults/generated columns/composite FKs/enums/checks, and maps resource controller actions + pagination metadata cleanly.
+
+### 80. M69 — P0: Full Customer-Identical HTTP Resource Lifecycle, `$hidden`, `SoftDeletes`, Pagination, Errors & Auth Wiring
+- **Status**: `[x]` Implemented (`engine/target-adapters/scaffold_target.py`)
+- **Practical Gaps Identified**:
+  - `scaffold_target.py` only emits `Index` (`GET /{tbl}`) and `Store` (`POST /{tbl}`), missing `Show` (`GET /{tbl}/{id}`), `Update` (`PUT`/`PATCH /{tbl}/{id}`), `Destroy` (`DELETE /{tbl}/{id}`), and `/up` + `/health` endpoints.
+  - Model `hidden` fields (`$hidden = ['password', 'remember_token']`) are not redacted (`json:"-"` in Go, `#[serde(skip_serializing)]` in Rust), risking credential/secret leaks.
+  - `SoftDeletes` tables/models (`deleted_at`) do not filter `deleted_at IS NULL` on reads/updates or perform soft deletes on `DELETE`.
+  - `Index` always returns `{ "<tbl>": [...] }` instead of Laravel `{ "data": [...], "links": ..., "meta": ... }` pagination envelopes and `JsonResource` projections, and lacks `auth:sanctum` middleware auto-wiring and `tenant_id` scoping.
+  - Laravel JSON error envelopes (`401`, `403`, `404`, `422`) and `Rule::unique(...)->ignore(id)` update validation are incomplete.
+- **Acceptance Criteria**: Go and Rust generators both emit `Index`, `Show`, `Store`, `Update`, `Destroy`, `/up`, and `/health`; enforce `$hidden`, `SoftDeletes`, pagination envelopes, Sanctum middleware on protected routes, tenant isolation, update unique-ignore validation, and standardized Laravel JSON errors; compile cleanly via `go build ./...` and `cargo check`.
+
+### 81. M70 — P0: Async Commands/Jobs/Scheduler Generation, Traffic-Switching Gateway & 3-Way Runtime Runner
+- **Status**: `[x]` Implemented (`engine/target-adapters/scaffold_target.py`, `engine/deployment-generator/generator.py`, `engine/differential-runner/runner.py`)
+- **Practical Gaps Identified**:
+  - Audited Artisan commands, `ShouldQueue` jobs (`tries`, `queue`), and schedules (`cron`/`withoutOverlapping`/`onOneServer`) produce zero native Go/Rust code stubs.
+  - Deployment generator lacks a unified traffic-switching reverse proxy (`deployment/gateway/nginx.conf`, `deployment/gateway/switch-backend.sh`, `deployment/docker-compose.coexistence.yml`) enabling atomic production switching across `php | go | rust` and safe `X-Backend-Target` dark-launch routing.
+  - Differential runner lacks a built-in 3-way parity comparator (`compare_three_way_runtimes()`) and mid-session cross-backend handoff verifier (`PHP -> Go -> Rust -> PHP` sharing PostgreSQL + Redis + Storage).
+- **Acceptance Criteria**: Native Go/Rust commands/jobs/schedule scaffolds generated when audited; gateway switcher configs + coexistence compose stack generated and syntax/health validated; `compare_three_way_runtimes()` proves identical responses and mid-session state continuity across PHP, Go, and Rust.
+
+### 82. M71 — P1: Production Switch Readiness Gate (`switch_readiness`)
+- **Status**: `[x]` Implemented (`engine/reporting/parity_report.py`)
+- **Acceptance Criteria**: `compatibility-ledger.json` and `parity-report.json` evaluate and enforce `switch_readiness` across route CRUD/auth/$hidden/SoftDeletes coverage, 3-way/differential equivalence, gateway switcher readiness, bidirectional session/crypto/signed-URL portability, and database parity.
+
+### 83. M72–M73 — P0: Full-Stack Legacy Production Switch Benchmark (PHP ↔ Go ↔ Rust Live 3-Way Cutover Proof)
+- **Status**: `[x]` Implemented (`tests/test_legacy_cutover_audit_and_gateway.py`, `tests/test_toolchain_go_legacy_crud_compile.py`, `tests/test_toolchain_rust_legacy_crud_compile.py`, `tests/test_live_three_way_production_switch.py`)
+- **Acceptance Criteria**: Offline unit/compile suite passes `--fail-on-skip`; live benchmark migrates a Composer-installed `laravel/laravel` app (`database/schema/*.sql` dump + incremental migrations + `$hidden` + `SoftDeletes` + array/inline FormRequests + full CRUD `apiResource` + pagination + Sanctum auth + `$2y$` password hashing + queued job + scheduled task) to compiled Go & Rust targets sharing PostgreSQL 16 and Redis 7, executing identical 3-way requests (`PHP == Go == Rust`) and mid-session switching (`PHP -> Go -> Rust -> PHP`).

@@ -1325,17 +1325,243 @@ def verify_streaming_inertia_proxy_parity(
     return {"passed": passed, "status": "verified" if passed else "failed", "checks": checks, "mismatches": mismatches}
 
 
+def _resolve_template_vars(value: Any, ctx_vars: dict[str, Any]) -> Any:
+    if isinstance(value, str):
+        out = value
+        for k, v in ctx_vars.items():
+            out = out.replace("{" + str(k) + "}", str(v))
+        return out
+    if isinstance(value, dict):
+        return {k: _resolve_template_vars(v, ctx_vars) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_resolve_template_vars(v, ctx_vars) for v in value]
+    return value
+
+
+def _normalize_backend_origin(value: Any, origin: str) -> Any:
+    if isinstance(value, str):
+        return value.replace(origin, "__BACKEND_ORIGIN__") if origin else value
+    if isinstance(value, dict):
+        return {k: _normalize_backend_origin(v, origin) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_backend_origin(item, origin) for item in value]
+    return value
+
+
+def _check_forbidden_json_fields(payload: Any, forbid_fields: set[str], path: str = "$") -> list[str]:
+    if not forbid_fields:
+        return []
+    leaks: list[str] = []
+    if isinstance(payload, dict):
+        for k, v in payload.items():
+            p = f"{path}.{k}"
+            if k in forbid_fields:
+                leaks.append(f"forbidden hidden field '{p}' leaked in JSON response")
+            leaks.extend(_check_forbidden_json_fields(v, forbid_fields, p))
+    elif isinstance(payload, list):
+        for idx, item in enumerate(payload):
+            leaks.extend(_check_forbidden_json_fields(item, forbid_fields, f"{path}[{idx}]"))
+    return leaks
+
+
+def compare_three_way_runtimes(
+    php_url: str,
+    go_url: str,
+    rust_url: str,
+    requests_spec: list[dict[str, Any]],
+    session_handoff_steps: list[dict[str, Any]] | None = None,
+    timeout: float = 10.0,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """Compare live PHP, Go, and Rust runtimes side-by-side plus mid-session backend switching."""
+    backends = {
+        "php": php_url.rstrip("/"),
+        "go": go_url.rstrip("/"),
+        "rust": rust_url.rstrip("/"),
+    }
+    request_results: list[dict[str, Any]] = []
+    handoff_results: list[dict[str, Any]] = []
+    mismatches: list[str] = []
+
+    for idx, spec in enumerate(requests_spec):
+        req_name = str(spec.get("name") or f"request_{idx + 1}")
+        req_payload = {
+            "method": str(spec.get("method") or "GET").upper(),
+            "uri": str(spec.get("uri") or "/"),
+            "headers": dict(spec.get("headers") or {"Accept": "application/json"}),
+            **({"json_body": spec["json_body"]} if "json_body" in spec else {}),
+            **({"body": spec["body"]} if "body" in spec else {}),
+        }
+        volatile = set(spec.get("volatile_fields") or ("created_at", "updated_at", "timestamp", "request_id"))
+        field_policies = dict(spec.get("field_policies") or {})
+        forbid_fields = {str(x) for x in (spec.get("forbid_fields") or [])}
+
+        # Stateless client per backend for identical baseline probing
+        per_backend: dict[str, dict[str, Any]] = {}
+        for bk, b_url in backends.items():
+            cli = HttpSessionClient()
+            res = cli.execute(b_url, req_payload, timeout=timeout)
+            per_backend[bk] = res
+
+        php_res = per_backend["php"]
+        req_diffs: list[str] = []
+        exp_status = spec.get("expected_status")
+        if exp_status is not None and php_res.get("status") != int(exp_status):
+            req_diffs.append(f"{req_name}: php status {php_res.get('status')} != expected {exp_status}")
+
+        php_json = php_res.get("json")
+        if forbid_fields and php_json is not None:
+            for leak in _check_forbidden_json_fields(php_json, forbid_fields):
+                req_diffs.append(f"{req_name} [php]: {leak}")
+
+        for bk in ("go", "rust"):
+            t_res = per_backend[bk]
+            if t_res.get("status") != php_res.get("status"):
+                req_diffs.append(
+                    f"{req_name} [{bk}]: status {t_res.get('status')} != php {php_res.get('status')} (body={t_res.get('body', '')[:160]})"
+                )
+            t_json = t_res.get("json")
+            if forbid_fields and t_json is not None:
+                for leak in _check_forbidden_json_fields(t_json, forbid_fields):
+                    req_diffs.append(f"{req_name} [{bk}]: {leak}")
+            if php_json is not None and t_json is not None:
+                norm_exp = _normalize_backend_origin(_strip_volatile(php_json, volatile), backends["php"])
+                norm_act = _normalize_backend_origin(_strip_volatile(t_json, volatile), backends[bk])
+                for diff_msg in _diff_laravel_values(norm_exp, norm_act, field_policies=field_policies):
+                    req_diffs.append(f"{req_name} [{bk}]: {diff_msg}")
+            elif (php_json is None) != (t_json is None):
+                req_diffs.append(f"{req_name} [{bk}]: JSON presence mismatch against php")
+            elif str(php_res.get("body", "")) != str(t_res.get("body", "")) and not spec.get("ignore_raw_body"):
+                req_diffs.append(f"{req_name} [{bk}]: raw response body mismatch against php")
+
+        mismatches.extend(req_diffs)
+        request_results.append(
+            {
+                "name": req_name,
+                "method": req_payload["method"],
+                "uri": req_payload["uri"],
+                "statuses": {bk: per_backend[bk].get("status") for bk in ("php", "go", "rust")},
+                "passed": len(req_diffs) == 0,
+                "mismatches": req_diffs,
+            }
+        )
+
+    # Stateful mid-session switching across PHP -> Go -> Rust -> PHP using one shared client/token
+    handoff_client = HttpSessionClient()
+    handoff_vars: dict[str, Any] = {}
+    for idx, step in enumerate(session_handoff_steps or []):
+        bk = str(step.get("backend") or "php").lower()
+        if bk not in backends:
+            mismatches.append(f"handoff step {idx + 1}: unknown backend '{bk}'")
+            continue
+        step_name = str(step.get("name") or f"handoff_{idx + 1}_{bk}")
+        headers = _resolve_template_vars(dict(step.get("headers") or {"Accept": "application/json"}), handoff_vars)
+        if handoff_vars.get("token") and "Authorization" not in headers and not step.get("omit_bearer"):
+            headers["Authorization"] = f"Bearer {handoff_vars['token']}"
+        req_payload = {
+            "method": str(step.get("method") or "GET").upper(),
+            "uri": str(_resolve_template_vars(str(step.get("uri") or "/"), handoff_vars)),
+            "headers": headers,
+        }
+        if "json_body" in step:
+            req_payload["json_body"] = _resolve_template_vars(step["json_body"], handoff_vars)
+        if "body" in step:
+            req_payload["body"] = _resolve_template_vars(step["body"], handoff_vars)
+
+        res = handoff_client.execute(backends[bk], req_payload, timeout=timeout)
+        step_diffs: list[str] = []
+        exp_status = step.get("expected_status")
+        if exp_status is not None:
+            exp_list = list(exp_status) if isinstance(exp_status, (list, tuple)) else [int(exp_status)]
+            if res.get("status") not in exp_list:
+                step_diffs.append(f"{step_name} [{bk}]: status {res.get('status')} not in {exp_list} (body={res.get('body', '')[:160]})")
+
+        res_json = res.get("json")
+        if isinstance(res_json, dict):
+            if step.get("capture_id_from_json") and step["capture_id_from_json"] in res_json:
+                handoff_vars["id"] = res_json[step["capture_id_from_json"]]
+            if step.get("capture_token_from_json") and step["capture_token_from_json"] in res_json:
+                handoff_vars["token"] = res_json[step["capture_token_from_json"]]
+            for var_name, j_key in (step.get("capture_vars") or {}).items():
+                if j_key in res_json:
+                    handoff_vars[var_name] = res_json[j_key]
+
+        forbid_step = {str(x) for x in (step.get("forbid_fields") or [])}
+        if forbid_step and res_json is not None:
+            for leak in _check_forbidden_json_fields(res_json, forbid_step):
+                step_diffs.append(f"{step_name} [{bk}]: {leak}")
+
+        exp_contains = step.get("assert_json_contains") or {}
+        if exp_contains:
+            if not isinstance(res_json, dict):
+                step_diffs.append(f"{step_name} [{bk}]: expected JSON object for assert_json_contains")
+            else:
+                resolved_contains = _resolve_template_vars(exp_contains, handoff_vars)
+                for k, v in resolved_contains.items():
+                    if res_json.get(k) != v:
+                        step_diffs.append(f"{step_name} [{bk}]: expected {k}={v!r}, got {res_json.get(k)!r}")
+
+        mismatches.extend(step_diffs)
+        handoff_results.append(
+            {
+                "name": step_name,
+                "backend": bk,
+                "method": req_payload["method"],
+                "uri": req_payload["uri"],
+                "status": res.get("status"),
+                "passed": len(step_diffs) == 0,
+                "mismatches": step_diffs,
+            }
+        )
+
+    total_checks = len(request_results) + len(handoff_results)
+    passed = len(mismatches) == 0 and total_checks > 0
+    result = {
+        "schema_version": 1,
+        "producer": "laravel-migrate-runner",
+        "mode": "three_way_runtime_parity",
+        "overall_status": "verified" if passed else "failed",
+        "passed": passed,
+        "targets": backends,
+        "request_results": request_results,
+        "handoff_results": handoff_results,
+        "handoff_verified": bool(handoff_results) and all(h["passed"] for h in handoff_results),
+        "mismatches": mismatches,
+    }
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Replay behavioural contracts against target app.")
     parser.add_argument("--contracts-dir", help="Directory of ActionContract JSON files.")
     parser.add_argument("--shadow-source-url", help="Live PHP baseline URL for read-only shadow replay.")
+    parser.add_argument("--three-way", action="store_true", help="Run live 3-way parity comparison (PHP == Go == Rust) + session handoff.")
+    parser.add_argument("--php-url", help="Live PHP URL for 3-way comparison.")
+    parser.add_argument("--go-url", help="Live Go URL for 3-way comparison.")
+    parser.add_argument("--rust-url", help="Live Rust URL for 3-way comparison.")
+    parser.add_argument("--handoff-file", help="Optional JSON file with requests and handoff steps for --three-way.")
     parser.add_argument("--routes-file", help="JSON list of routes or audit inventory.json for shadow replay.")
     parser.add_argument("--target-url", help="Base HTTP URL of running target app.")
     parser.add_argument("--target-cwd", help="Working directory for CLI contract replay.")
     parser.add_argument("--output", help="Optional path for verification JSON output.")
     args = parser.parse_args(argv)
 
-    if args.shadow_source_url:
+    if args.three_way:
+        if not (args.php_url and args.go_url and args.rust_url and args.handoff_file):
+            parser.error("--three-way requires --php-url, --go-url, --rust-url, and --handoff-file")
+        spec = json.loads(Path(args.handoff_file).read_text(encoding="utf-8"))
+        res = compare_three_way_runtimes(
+            args.php_url,
+            args.go_url,
+            args.rust_url,
+            list(spec.get("requests") or []),
+            session_handoff_steps=list(spec.get("handoff_steps") or []),
+            output_path=Path(args.output) if args.output else None,
+        )
+    elif args.shadow_source_url:
         if not args.target_url or not args.routes_file:
             parser.error("--shadow-source-url requires --target-url and --routes-file")
         raw_routes = json.loads(Path(args.routes_file).read_text(encoding="utf-8"))

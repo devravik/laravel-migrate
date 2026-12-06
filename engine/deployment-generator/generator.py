@@ -503,6 +503,196 @@ def _read_json_dict(path: Path | None) -> dict[str, Any] | None:
     return loaded if isinstance(loaded, dict) else None
 
 
+def _render_gateway_nginx_conf(
+    app_name: str,
+    php_upstream: str = "php:8000",
+    go_upstream: str = "go:8080",
+    rust_upstream: str = "rust:8080",
+) -> str:
+    """Render an Nginx coexistence gateway supporting atomic PHP <-> Go <-> Rust switching."""
+    return (
+        f"# Atomic 3-Way Cutover Gateway for {app_name} (PHP <-> Go <-> Rust)\n"
+        "map $http_x_backend_target $override_backend {\n"
+        "    default \"\";\n"
+        "    php     php_backend;\n"
+        "    go      go_backend;\n"
+        "    rust    rust_backend;\n"
+        "}\n\n"
+        "upstream php_backend  { server " + php_upstream + "; }\n"
+        "upstream go_backend   { server " + go_upstream + "; }\n"
+        "upstream rust_backend { server " + rust_upstream + "; }\n\n"
+        "server {\n"
+        "    listen 8080;\n"
+        "    server_name _;\n\n"
+        "    include /etc/nginx/conf.d/active-backend.conf;\n"
+        "    set $resolved_backend $active_backend;\n"
+        "    if ($override_backend != \"\") {\n"
+        "        set $resolved_backend $override_backend;\n"
+        "    }\n\n"
+        "    location = /gateway/health {\n"
+        "        default_type application/json;\n"
+        "        return 200 '{\"gateway\":\"ok\",\"active_backend\":\"'\"$active_backend\"'\"}';\n"
+        "    }\n\n"
+        "    location / {\n"
+        "        proxy_pass http://$resolved_backend;\n"
+        "        proxy_http_version 1.1;\n"
+        "        proxy_set_header Host $http_host;\n"
+        "        proxy_set_header X-Real-IP $remote_addr;\n"
+        "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
+        "        proxy_set_header X-Forwarded-Proto $scheme;\n"
+        "        proxy_set_header X-Forwarded-Host $http_host;\n"
+        "        proxy_set_header Upgrade $http_upgrade;\n"
+        "        proxy_set_header Connection $http_connection;\n"
+        "        proxy_buffering off;\n"
+        "    }\n"
+        "}\n"
+    )
+
+
+def _render_active_backend_conf(default_backend: str = "php_backend") -> str:
+    return (
+        "# Managed atomically by gateway/switch-backend.sh (php_backend | go_backend | rust_backend)\n"
+        f'set $active_backend "{default_backend}";\n'
+    )
+
+
+def _render_switch_backend_script(app_name: str) -> str:
+    return f"""#!/usr/bin/env bash
+set -euo pipefail
+
+# Atomically switch live production traffic for {app_name} across php | go | rust
+SCRIPT_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
+CONF_FILE="${{ACTIVE_BACKEND_CONF:-$SCRIPT_DIR/active-backend.conf}}"
+TARGET="${{1:-}}"
+HEALTH_URL=""
+DRY_RUN=0
+
+shift || true
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --health-url)
+      HEALTH_URL="${{2:-}}"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$TARGET" in
+  php)  UPSTREAM="php_backend" ;;
+  go)   UPSTREAM="go_backend" ;;
+  rust) UPSTREAM="rust_backend" ;;
+  *)
+    echo "Usage: $0 <php|go|rust> [--health-url URL] [--dry-run]" >&2
+    exit 2
+    ;;
+esac
+
+if [[ -n "$HEALTH_URL" && "$DRY_RUN" -eq 0 ]]; then
+  curl -fsS --max-time 5 "$HEALTH_URL" >/dev/null
+fi
+
+TMP_FILE="${{CONF_FILE}}.tmp.$$"
+cat >"$TMP_FILE" <<EOF
+# Managed atomically by gateway/switch-backend.sh (php_backend | go_backend | rust_backend)
+set \\$active_backend "${{UPSTREAM}}";
+EOF
+mv -f "$TMP_FILE" "$CONF_FILE"
+
+RELOADED="skipped"
+if [[ "$DRY_RUN" -eq 0 ]] && command -v nginx >/dev/null 2>&1; then
+  if nginx -t >/dev/null 2>&1; then
+    nginx -s reload >/dev/null 2>&1 && RELOADED="nginx" || true
+  fi
+fi
+
+printf '{{"app":"%s","switched_to":"%s","upstream":"%s","conf":"%s","reload":"%s","dry_run":%s}}\\n' \\
+  "{app_name}" "$TARGET" "$UPSTREAM" "$CONF_FILE" "$RELOADED" "$([[ $DRY_RUN -eq 1 ]] && echo true || echo false)"
+"""
+
+
+def _render_coexistence_compose(app_name: str, db_driver: str) -> str:
+    if "mysql" in db_driver.lower():
+        db_service = (
+            "  db:\n"
+            "    image: mysql:8.4\n"
+            "    environment:\n"
+            "      MYSQL_DATABASE: ${DB_DATABASE:-app}\n"
+            "      MYSQL_USER: ${DB_USERNAME:-app}\n"
+            "      MYSQL_PASSWORD: ${DB_PASSWORD:-secret}\n"
+            "      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-root}\n"
+            "    ports:\n"
+            "      - \"3306:3306\"\n"
+        )
+    else:
+        db_service = (
+            "  db:\n"
+            "    image: postgres:16-alpine\n"
+            "    environment:\n"
+            "      POSTGRES_DB: ${DB_DATABASE:-app}\n"
+            "      POSTGRES_USER: ${DB_USERNAME:-app}\n"
+            "      POSTGRES_PASSWORD: ${DB_PASSWORD:-secret}\n"
+            "    ports:\n"
+            "      - \"5432:5432\"\n"
+        )
+    return (
+        f"# 3-Way Production Coexistence Stack for {app_name} (PHP <-> Go <-> Rust)\n"
+        "services:\n"
+        + db_service
+        + "  redis:\n"
+        "    image: redis:7-alpine\n"
+        "    ports:\n"
+        "      - \"6379:6379\"\n"
+        "  php:\n"
+        "    image: php:8.3-cli-alpine\n"
+        "    working_dir: /var/www/php\n"
+        "    env_file: .env\n"
+        "    volumes:\n"
+        "      - shared-storage:/var/www/storage\n"
+        "    depends_on:\n"
+        "      - db\n"
+        "      - redis\n"
+        "  go:\n"
+        "    build:\n"
+        "      context: ..\n"
+        "      dockerfile: deployment/Dockerfile\n"
+        "    env_file: .env\n"
+        "    volumes:\n"
+        "      - shared-storage:/var/www/storage\n"
+        "    depends_on:\n"
+        "      - db\n"
+        "      - redis\n"
+        "  rust:\n"
+        f"    image: {app_name}-rust:latest\n"
+        "    env_file: .env\n"
+        "    volumes:\n"
+        "      - shared-storage:/var/www/storage\n"
+        "    depends_on:\n"
+        "      - db\n"
+        "      - redis\n"
+        "  gateway:\n"
+        "    image: nginx:1.27-alpine\n"
+        "    ports:\n"
+        "      - \"8080:8080\"\n"
+        "    volumes:\n"
+        "      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro\n"
+        "      - ./gateway/active-backend.conf:/etc/nginx/conf.d/active-backend.conf\n"
+        "    depends_on:\n"
+        "      - php\n"
+        "      - go\n"
+        "      - rust\n"
+        "volumes:\n"
+        "  shared-storage:\n"
+    )
+
+
 def generate_deployment_artifacts(
     target_dir: Path,
     kind: str,
@@ -619,6 +809,10 @@ def generate_deployment_artifacts(
             queues=queues,
             inv=inv,
         ),
+        "gateway/nginx.conf": _render_gateway_nginx_conf(app_name),
+        "gateway/active-backend.conf": _render_active_backend_conf("php_backend"),
+        "gateway/switch-backend.sh": _render_switch_backend_script(app_name),
+        "docker-compose.coexistence.yml": _render_coexistence_compose(app_name, db_driver),
         "rollback.md": (
             f"# Cutover & Rollback Runbook ({app_name})\n\n"
             "## Safe Production Cutover Sequence\n\n"
@@ -682,9 +876,9 @@ def _scan_observability(root: Path, dep_dir: Path) -> dict[str, Any]:
             has_health_route = True
         if any(tok in text for tok in ("log/slog", "slog.", "tracing::", "env_logger", "prometheus", "/metrics")):
             has_structured_logging = True
-        if "queue:work" in text:
+        if "queue:work" in text or "go.laravel.com/queue" in text or "laravel::queue" in text:
             has_queue_work = True
-        if "schedule:run" in text:
+        if "schedule:run" in text or "go.laravel.com/schedule" in text or "laravel::schedule" in text:
             has_schedule_run = True
 
     return {
@@ -765,6 +959,19 @@ def verify_deployment(
         user_directives = re.findall(r"^\s*USER\s+([^\s#]+)", dockerfile_path.read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
         dockerfile_non_root = bool(user_directives) and user_directives[-1].lower() not in ("root", "0", "root:root", "0:0")
 
+    gw_files = ("gateway/nginx.conf", "gateway/active-backend.conf", "gateway/switch-backend.sh", "docker-compose.coexistence.yml")
+    gw_present = {rel: (dep_dir / rel).is_file() for rel in gw_files}
+    sw_script = dep_dir / "gateway" / "switch-backend.sh"
+    sw_exec = sw_script.is_file() and os.access(sw_script, os.X_OK)
+    gw_text = (dep_dir / "gateway" / "nginx.conf").read_text(encoding="utf-8", errors="replace") if gw_present["gateway/nginx.conf"] else ""
+    gw_upstreams_ok = all(u in gw_text for u in ("php_backend", "go_backend", "rust_backend"))
+    gateway_switcher = {
+        "configured": all(gw_present.values()) and sw_exec and gw_upstreams_ok,
+        "files_present": gw_present,
+        "executable_switch_script": sw_exec,
+        "upstreams_defined": ["php_backend", "go_backend", "rust_backend"] if gw_upstreams_ok else [],
+    }
+
     ready = (
         not missing
         and not dockerignore_gaps
@@ -823,6 +1030,7 @@ def verify_deployment(
         "expected_subcommands": expected_subcommands,
         "missing_entrypoints": missing_entrypoints,
         "observability": observability,
+        "gateway_switcher": gateway_switcher,
     }
 
 
@@ -1349,9 +1557,12 @@ def _http_json_probe(
     method: str = "GET",
     payload: dict[str, Any] | None = None,
     timeout: float = 5.0,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, Any]:
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Accept": "application/json"}
+    if extra_headers:
+        headers.update({str(k): str(v) for k, v in extra_headers.items()})
     if body is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
@@ -1475,9 +1686,13 @@ def verify_coexistence_and_rollback(
     allow_remote_url: bool = False,
     target_dir: Path | None = None,
     workspace: Path | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """M41: Verify live PHP/target dual-traffic coexistence on shared DB/Redis and rollback safety after target writes."""
     r_route = read_route or write_route
+    probe = lambda url, method="GET", payload=None: _http_json_probe(  # noqa: E731
+        opener, url, method=method, payload=payload, extra_headers=extra_headers
+    )
     errors: list[str] = []
     for label, u in (("php_url", php_url), ("target_url", target_url)):
         err = _validate_probe_url(u, allow_remote=allow_remote_url)
@@ -1513,7 +1728,7 @@ def verify_coexistence_and_rollback(
         # 1. PHP write -> Target reads from shared DB
         p1 = _mk_php("pre")
         p1_marker = str(p1.get(marker_field) or "")
-        st, body = _http_json_probe(opener, f"{php_url.rstrip('/')}{write_route}", method="POST", payload=p1)
+        st, body = probe(f"{php_url.rstrip('/')}{write_route}", method="POST", payload=p1)
         if st in (200, 201):
             php_write_ok = True
             rid = _extract_row_id(body)
@@ -1523,7 +1738,7 @@ def verify_coexistence_and_rollback(
             errors.append(f"PHP pre-coexistence write returned status {st}: {body}")
 
         if php_write_ok:
-            st_r, body_r = _http_json_probe(opener, f"{target_url.rstrip('/')}{r_route}")
+            st_r, body_r = probe(f"{target_url.rstrip('/')}{r_route}")
             if st_r == 200 and _response_contains_marker(body_r, marker_field, p1_marker):
                 target_reads_php = True
             else:
@@ -1537,7 +1752,7 @@ def verify_coexistence_and_rollback(
             concurrent_tasks.append(("target", f"{target_url.rstrip('/')}{write_route}", _mk_tgt(f"c{idx}")))
         with ThreadPoolExecutor(max_workers=min(4, len(concurrent_tasks))) as pool:
             futs = [
-                (who, pool.submit(_http_json_probe, opener, url, "POST", payload))
+                (who, pool.submit(probe, url, "POST", payload))
                 for who, url, payload in concurrent_tasks
             ]
             for who, fut in futs:
@@ -1554,7 +1769,7 @@ def verify_coexistence_and_rollback(
         # 3. Cutover phase: Target writes record -> Rollback phase: PHP reads Target-written record
         t_cut = _mk_tgt("cutover")
         t_marker = str(t_cut.get(marker_field) or "")
-        st_tc, body_tc = _http_json_probe(opener, f"{target_url.rstrip('/')}{write_route}", method="POST", payload=t_cut)
+        st_tc, body_tc = probe(f"{target_url.rstrip('/')}{write_route}", method="POST", payload=t_cut)
         if st_tc in (200, 201):
             target_write_ok = True
             target_cutover_id = _extract_row_id(body_tc)
@@ -1564,7 +1779,7 @@ def verify_coexistence_and_rollback(
             errors.append(f"Target cutover write failed with status {st_tc}: {body_tc}")
 
         if target_write_ok:
-            st_pr, body_pr = _http_json_probe(opener, f"{php_url.rstrip('/')}{r_route}")
+            st_pr, body_pr = probe(f"{php_url.rstrip('/')}{r_route}")
             if st_pr == 200 and _response_contains_marker(body_pr, marker_field, t_marker):
                 php_reads_target = True
             else:
@@ -1573,13 +1788,13 @@ def verify_coexistence_and_rollback(
         # 4. Post-rollback PHP write must succeed with monotonic sequence ID > target write ID
         p_rb = _mk_php("rollback")
         p_rb_marker = str(p_rb.get(marker_field) or "")
-        st_rb, body_rb = _http_json_probe(opener, f"{php_url.rstrip('/')}{write_route}", method="POST", payload=p_rb)
+        st_rb, body_rb = probe(f"{php_url.rstrip('/')}{write_route}", method="POST", payload=p_rb)
         if st_rb in (200, 201):
             php_post_rollback_ok = True
             php_rollback_id = _extract_row_id(body_rb)
             if php_rollback_id is not None:
                 all_ids.append(php_rollback_id)
-            st_chk, body_chk = _http_json_probe(opener, f"{php_url.rstrip('/')}{r_route}")
+            st_chk, body_chk = probe(f"{php_url.rstrip('/')}{r_route}")
             if st_chk != 200 or not _response_contains_marker(body_chk, marker_field, p_rb_marker):
                 php_post_rollback_ok = False
                 errors.append(f"PHP post-rollback row '{p_rb_marker}' missing on immediate readback")

@@ -24,7 +24,7 @@ def _load(name: str, rel: str):
 
 
 scaffold_mod = _load("m67_scaffold", "engine/target-adapters/scaffold_target.py")
-m53_mod = _load("m67_m53", "tests/test_m53_m54_m55_schema_validation_and_safe_writes.py")
+complex_fx = _load("rust_schema_complex_fx", "tests/helpers/complex_schema_fixture.py")
 
 
 class TestM67RustToolchainSchemaCompile(unittest.TestCase):
@@ -33,10 +33,9 @@ class TestM67RustToolchainSchemaCompile(unittest.TestCase):
         self.assertIsNotNone(shutil.which("cargo"), "Requires `cargo` Rust toolchain on PATH.")
 
         net_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
-        helper = m53_mod.TestM53M54M55SchemaValidationAndSafeWrites()
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
-            audit_dir = helper._write_complex_audit(ws)
+            audit_dir = complex_fx.write_complex_audit(ws)
             rust_dir = ws / "app-rust"
             subprocess.run(["laravel", "new", "app-rust", "--rust"], cwd=str(ws), env=net_env, check=True, capture_output=True)
 

@@ -28,24 +28,9 @@ jobs:
         run: >-
           python3 scripts/ci_run_suite.py --fail-on-skip --job-name "python-engine"
           --exclude-tests
-          test_live_php_interop
-          test_live_postgres_and_docker_runtime
-          test_m38_real_laravel_postgres_migration
-          test_m39_sanctum_session_and_queue_e2e
-          test_m41_dual_traffic_coexistence_and_rollback
-          test_m65_live_schema_execution
-          test_m67_rust_schema_parity
-          test_m40_compose_stack_and_non_root.TestM40ComposeStackAndNonRoot.test_live_m40_full_compose_stack_app_db_redis_worker_scheduler_non_root
-          test_m43_mysql_ddl_freeze_and_rw_split.TestM43MySqlDdlFreezeAndRwSplit.test_live_m43_mysql8_ddl_freeze_and_multi_connection_rw_split_parity
-          test_m43_mysql_ddl_freeze_and_rw_split.TestM43MySqlDdlFreezeAndRwSplit.test_live_m66_mysql8_composite_pk_and_cross_engine_sqlite_streaming
-          test_m43_mysql_ddl_freeze_and_rw_split.TestM43MySqlDdlFreezeAndRwSplit.test_live_m65_mysql8_generated_schema_execution_constraints_and_rollback
-          test_m45_m46_m47_db_eloquent_and_tenant_semantics.TestM45M46M47DbEloquentAndTenantSemantics.test_live_m45_m46_m47_postgres_eloquent_transactions_and_pooled_tenant_isolation
-          test_m50_and_m35_orchestration_and_semantics.TestM50AndM35OrchestrationAndSemantics.test_m35_laravel_semantic_regressions_live_composer_and_redis_locks
-          test_m56_m57_session_queue_sanctum_and_rollback.TestM56M57SessionQueueSanctumAndRollback.test_m56_m57_live_sanctum_abilities_session_queue_and_full_rollback
-          test_m59_m60_streaming_and_legacy_corpus.TestM59M63M66LivePostgres
-          test_e2e_real_laravel_migration.TestRealCompiledE2EMigration
-          test_e2e_real_laravel_migration.TestScaffoldedLaravelFrameworkE2E
-          test_e2e_real_laravel_migration.TestRealFrameworkMigrationE2E
+          "test_live_*"
+          "test_toolchain_*"
+          test_e2e_real_laravel_migration
 
       - name: Check Bash script syntax
         run: bash -n scripts/*.sh
@@ -89,8 +74,9 @@ jobs:
           tests.test_e2e_real_laravel_migration.TestRealCompiledE2EMigration.test_e2e_php_source_to_compiled_go_binary_and_sqlite_parity
           tests.test_e2e_real_laravel_migration.TestScaffoldedLaravelFrameworkE2E.test_e2e_scaffolded_laravel_go_project_pipeline
           tests.test_e2e_real_laravel_migration.TestRealFrameworkMigrationE2E.test_e2e_migrate_php_app_into_genuine_laravel_go_scaffold
-          tests.test_m53_m54_m55_schema_validation_and_safe_writes
-          tests.test_m42_m48_m49_corpus_frontend_and_ops
+          tests.test_schema_validation_and_safe_writes
+          tests.test_frontend_streaming_and_ops
+          tests.test_toolchain_go_legacy_crud_compile
 
   rust-framework:
     runs-on: ubuntu-latest
@@ -124,8 +110,9 @@ jobs:
           tests.test_e2e_real_laravel_migration.TestRealCompiledE2EMigration.test_e2e_compiled_rust_binary_differential_replay
           tests.test_e2e_real_laravel_migration.TestScaffoldedLaravelFrameworkE2E.test_e2e_scaffolded_laravel_rust_project_pipeline
           tests.test_e2e_real_laravel_migration.TestRealFrameworkMigrationE2E.test_e2e_migrate_php_app_into_genuine_laravel_rust_scaffold
-          tests.test_m67_rust_schema_parity
-          tests.test_m53_m54_m55_schema_validation_and_safe_writes
+          tests.test_toolchain_rust_schema_compile
+          tests.test_schema_validation_and_safe_writes
+          tests.test_toolchain_rust_legacy_crud_compile
 
   live-postgres-docker-and-php-interop:
     runs-on: ubuntu-latest
@@ -193,17 +180,15 @@ jobs:
           python3 scripts/ci_run_suite.py --fail-on-skip --job-name "live-postgres-docker-and-php-interop"
           tests.test_live_php_interop
           tests.test_live_postgres_and_docker_runtime
-          tests.test_m38_real_laravel_postgres_migration
-          tests.test_m39_sanctum_session_and_queue_e2e
-          tests.test_m40_compose_stack_and_non_root
-          tests.test_m41_dual_traffic_coexistence_and_rollback
-          tests.test_m45_m46_m47_db_eloquent_and_tenant_semantics
-          tests.test_m50_and_m35_orchestration_and_semantics
-          tests.test_m51_m52_drift_locks_and_evidence
-          tests.test_m53_m54_m55_schema_validation_and_safe_writes
-          tests.test_m56_m57_session_queue_sanctum_and_rollback
-          tests.test_m59_m60_streaming_and_legacy_corpus
-          tests.test_m65_live_schema_execution
+          tests.test_live_postgres_full_migration
+          tests.test_live_postgres_schema_execution
+          tests.test_live_sanctum_session_and_queue
+          tests.test_live_docker_compose_stack
+          tests.test_live_coexistence_and_rollback
+          tests.test_live_eloquent_transactions_and_tenants
+          tests.test_live_laravel_semantics_and_redis_locks
+          tests.test_live_postgres_streaming_and_erp_parity
+          tests.test_live_three_way_production_switch
 
   live-mysql-integration:
     runs-on: ubuntu-latest
@@ -248,4 +233,4 @@ jobs:
           TEST_MYSQL_DSN: mysql://root:root@127.0.0.1:3306/laravel_app
         run: >-
           python3 scripts/ci_run_suite.py --fail-on-skip --job-name "live-mysql-integration"
-          tests.test_m43_mysql_ddl_freeze_and_rw_split
+          tests.test_live_mysql_ddl_freeze_and_streaming
