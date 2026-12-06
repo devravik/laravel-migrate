@@ -46,9 +46,9 @@ print("MYSQL_DB=" + shlex.quote(u.path.lstrip("/")))
       if [ -n "${MYSQL_PASS}" ]; then
         export MYSQL_PWD="${MYSQL_PASS}"
       fi
-      exec mysqldump --no-data --skip-comments --host="${MYSQL_HOST}" --port="${MYSQL_PORT}" --user="${MYSQL_USER}" "${MYSQL_DB}" > "${OUTPUT}"
+      exec mysqldump --single-transaction --no-data --skip-comments --host="${MYSQL_HOST}" --port="${MYSQL_PORT}" --user="${MYSQL_USER}" "${MYSQL_DB}" > "${OUTPUT}"
     else
-      exec mysqldump --no-data --skip-comments "${SOURCE}" > "${OUTPUT}"
+      exec mysqldump --single-transaction --no-data --skip-comments "${SOURCE}" > "${OUTPUT}"
     fi
     ;;
   *)

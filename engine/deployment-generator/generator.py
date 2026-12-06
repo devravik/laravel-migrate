@@ -191,6 +191,7 @@ def _render_dockerfile(
             else "FROM gcr.io/distroless/base-debian12:nonroot\n"
         )
         user_directive = "USER 10001:10001\n" if cgo == "1" else "USER nonroot:nonroot\n"
+        copy_go_dirs = "".join(f"COPY --from=builder /app/{d} ./{d}\n" for d in tc.get("runtime_dirs") or ())
         return (
             asset_stage
             + f"FROM golang:{tc['go_version']}-bookworm AS builder\n"
@@ -203,6 +204,7 @@ def _render_dockerfile(
             + runtime_base
             + "WORKDIR /app\n"
             f"COPY --from=builder /out/{app_name} /usr/local/bin/{app_name}\n"
+            + copy_go_dirs
             + copy_vite
             + user_directive
             + "EXPOSE 8080\n"
@@ -357,6 +359,11 @@ def _render_compose(
         + ("    volumes:\n" + sqlite_vol if sqlite_vol else "")
         + "    ports:\n"
         '      - "127.0.0.1:${APP_PORT:-8080}:8080"\n'
+        "    healthcheck:\n"
+        '      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/up >/dev/null 2>&1 || exit 1"]\n'
+        "      interval: 10s\n"
+        "      timeout: 3s\n"
+        "      retries: 5\n"
         "    stop_grace_period: 30s\n"
         + worker_service
         + scheduler_service
@@ -378,6 +385,8 @@ def _render_env_example(
     extra_keys: set[str] = {
         "APP_ENV",
         "APP_KEY",
+        "APP_PREVIOUS_KEYS",
+        "APP_CIPHER",
         "APP_PORT",
         "APP_TIMEZONE",
         "DB_CONNECTION",
@@ -386,9 +395,14 @@ def _render_env_example(
         "DB_DATABASE",
         "DB_USERNAME",
         "DB_PASSWORD",
+        "CACHE_PREFIX",
         "LOG_CHANNEL",
         "LOG_LEVEL",
+        "QUEUE_CONNECTION",
         "REDIS_URL",
+        "REDIS_PREFIX",
+        "SESSION_DRIVER",
+        "SESSION_COOKIE",
         "TRUSTED_PROXIES",
     }
     if storage_disks and any(d != "local" for d in storage_disks):
@@ -410,7 +424,17 @@ def _render_env_example(
         elif k == "APP_TIMEZONE":
             lines.append(f"APP_TIMEZONE={app_timezone or 'UTC'}")
         elif k == "TRUSTED_PROXIES":
-            lines.append("TRUSTED_PROXIES=*")
+            lines.append("TRUSTED_PROXIES=127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16")
+        elif k == "APP_CIPHER":
+            lines.append("APP_CIPHER=AES-256-CBC")
+        elif k == "REDIS_PREFIX":
+            lines.append("REDIS_PREFIX=laravel_database_")
+        elif k == "CACHE_PREFIX":
+            lines.append("CACHE_PREFIX=laravel_cache_")
+        elif k == "SESSION_DRIVER":
+            lines.append("SESSION_DRIVER=redis")
+        elif k == "SESSION_COOKIE":
+            lines.append("SESSION_COOKIE=laravel_session")
         elif k == "CORS_ALLOWED_ORIGINS":
             lines.append(f"CORS_ALLOWED_ORIGINS={','.join(str(o) for o in (cors_origins or []))}")
         elif k == "DB_CONNECTION":
@@ -553,23 +577,31 @@ def _render_gateway_nginx_conf(
     go_upstream: str = "go:8080",
     rust_upstream: str = "rust:8080",
 ) -> str:
-    """Render an Nginx coexistence gateway supporting atomic PHP <-> Go <-> Rust switching."""
+    """Render an Nginx coexistence gateway supporting atomic PHP <-> Go <-> Rust switching & strangler-fig canary."""
     return (
         f"# Atomic 3-Way Cutover Gateway for {app_name} (PHP <-> Go <-> Rust)\n"
-        "map $http_x_backend_target $override_backend {\n"
-        "    default \"\";\n"
-        "    php     php_backend;\n"
-        "    go      go_backend;\n"
-        "    rust    rust_backend;\n"
+        "geo $lm_trusted_override {\n"
+        "    default         0;\n"
+        "    127.0.0.1/32    1;\n"
+        "    10.0.0.0/8      1;\n"
+        "    172.16.0.0/12   1;\n"
+        "    192.168.0.0/16  1;\n"
         "}\n\n"
-        "upstream php_backend  { server " + php_upstream + "; }\n"
-        "upstream go_backend   { server " + go_upstream + "; }\n"
-        "upstream rust_backend { server " + rust_upstream + "; }\n\n"
+        "map \"$lm_trusted_override:$http_x_backend_target\" $override_backend {\n"
+        "    default     \"\";\n"
+        "    \"1:php\"     php_backend;\n"
+        "    \"1:go\"      go_backend;\n"
+        "    \"1:rust\"    rust_backend;\n"
+        "}\n\n"
+        "upstream php_backend  { server " + php_upstream + " max_fails=3 fail_timeout=10s; }\n"
+        "upstream go_backend   { server " + go_upstream + " max_fails=3 fail_timeout=10s; }\n"
+        "upstream rust_backend { server " + rust_upstream + " max_fails=3 fail_timeout=10s; }\n\n"
         "server {\n"
         "    listen 8080;\n"
         "    server_name _;\n"
         "    client_max_body_size 50m;\n\n"
-        "    include /etc/nginx/conf.d/active-backend.conf;\n"
+        "    include /etc/nginx/conf.d/gateway/active-backend.conf;\n"
+        "    include /etc/nginx/conf.d/gateway/strangler-routes.conf;\n"
         "    set $resolved_backend $active_backend;\n"
         "    if ($override_backend != \"\") {\n"
         "        set $resolved_backend $override_backend;\n"
@@ -581,17 +613,27 @@ def _render_gateway_nginx_conf(
         "    location / {\n"
         "        proxy_pass http://$resolved_backend;\n"
         "        proxy_http_version 1.1;\n"
+        "        proxy_connect_timeout 5s;\n"
+        "        proxy_read_timeout 60s;\n"
+        "        proxy_next_upstream error timeout http_502 http_503;\n"
         "        proxy_set_header Host $http_host;\n"
         "        proxy_set_header X-Real-IP $remote_addr;\n"
         "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
         "        proxy_set_header X-Forwarded-Proto $scheme;\n"
         "        proxy_set_header X-Forwarded-Host $http_host;\n"
-        "        proxy_set_header X-Forwarded-Prefix $http_x_forwarded_prefix;\n"
+        "        proxy_set_header X-Forwarded-Prefix \"\";\n"
         "        proxy_set_header Upgrade $http_upgrade;\n"
         "        proxy_set_header Connection $http_connection;\n"
         "        proxy_buffering off;\n"
         "    }\n"
         "}\n"
+    )
+
+
+def _render_strangler_routes_conf() -> str:
+    return (
+        "# Optional per-prefix strangler-fig overrides included inside gateway server block.\n"
+        "# Example: location ^~ /api/v2/ { proxy_pass http://go_backend; }\n"
     )
 
 
@@ -612,6 +654,7 @@ CONF_FILE="${{ACTIVE_BACKEND_CONF:-$SCRIPT_DIR/active-backend.conf}}"
 TARGET="${{1:-}}"
 HEALTH_URL=""
 DRY_RUN=0
+AUTO_ROLLBACK=0
 
 shift || true
 while [[ $# -gt 0 ]]; do
@@ -619,6 +662,10 @@ while [[ $# -gt 0 ]]; do
     --health-url)
       HEALTH_URL="${{2:-}}"
       shift 2
+      ;;
+    --auto-rollback)
+      AUTO_ROLLBACK=1
+      shift
       ;;
     --dry-run)
       DRY_RUN=1
@@ -636,13 +683,18 @@ case "$TARGET" in
   go)   UPSTREAM="go_backend" ;;
   rust) UPSTREAM="rust_backend" ;;
   *)
-    echo "Usage: $0 <php|go|rust> [--health-url URL] [--dry-run]" >&2
+    echo "Usage: $0 <php|go|rust> [--health-url URL] [--auto-rollback] [--dry-run]" >&2
     exit 2
     ;;
 esac
 
 if [[ -n "$HEALTH_URL" && "$DRY_RUN" -eq 0 ]]; then
   curl -fsS --max-time 5 "$HEALTH_URL" >/dev/null
+fi
+
+PREV_CONTENT=""
+if [[ -f "$CONF_FILE" ]]; then
+  PREV_CONTENT="$(cat "$CONF_FILE")"
 fi
 
 TMP_FILE="${{CONF_FILE}}.tmp.$$"
@@ -653,9 +705,22 @@ EOF
 mv -f "$TMP_FILE" "$CONF_FILE"
 
 RELOADED="skipped"
-if [[ "$DRY_RUN" -eq 0 ]] && command -v nginx >/dev/null 2>&1; then
-  if nginx -t >/dev/null 2>&1; then
-    nginx -s reload >/dev/null 2>&1 && RELOADED="nginx" || true
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  if command -v docker >/dev/null 2>&1 && docker compose -f "$SCRIPT_DIR/../docker-compose.coexistence.yml" ps --services --filter "status=running" 2>/dev/null | grep -qx gateway; then
+    docker compose -f "$SCRIPT_DIR/../docker-compose.coexistence.yml" exec -T gateway nginx -s reload >/dev/null 2>&1 && RELOADED="docker-gateway" || true
+  elif command -v nginx >/dev/null 2>&1; then
+    if nginx -t >/dev/null 2>&1; then
+      nginx -s reload >/dev/null 2>&1 && RELOADED="nginx" || true
+    fi
+  fi
+  if [[ "$AUTO_ROLLBACK" -eq 1 && -n "$HEALTH_URL" ]]; then
+    if ! curl -fsS --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; then
+      if [[ -n "$PREV_CONTENT" ]]; then
+        printf '%s\n' "$PREV_CONTENT" > "${{TMP_FILE}}" && mv -f "${{TMP_FILE}}" "$CONF_FILE"
+      fi
+      echo "Health check failed after switch; rolled back $CONF_FILE" >&2
+      exit 1
+    fi
   fi
 fi
 
@@ -672,8 +737,13 @@ def _render_coexistence_compose(app_name: str, db_driver: str) -> str:
             "    environment:\n"
             "      MYSQL_DATABASE: ${DB_DATABASE:-app}\n"
             "      MYSQL_USER: ${DB_USERNAME:-app}\n"
-            "      MYSQL_PASSWORD: ${DB_PASSWORD:-secret}\n"
-            "      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-root}\n"
+            "      MYSQL_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}\n"
+            "      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?set DB_ROOT_PASSWORD}\n"
+            "    healthcheck:\n"
+            '      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]\n'
+            "      interval: 5s\n"
+            "      timeout: 3s\n"
+            "      retries: 10\n"
             "    ports:\n"
             "      - \"3306:3306\"\n"
         )
@@ -684,7 +754,12 @@ def _render_coexistence_compose(app_name: str, db_driver: str) -> str:
             "    environment:\n"
             "      POSTGRES_DB: ${DB_DATABASE:-app}\n"
             "      POSTGRES_USER: ${DB_USERNAME:-app}\n"
-            "      POSTGRES_PASSWORD: ${DB_PASSWORD:-secret}\n"
+            "      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}\n"
+            "    healthcheck:\n"
+            '      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME:-app} -d ${DB_DATABASE:-app}"]\n'
+            "      interval: 5s\n"
+            "      timeout: 3s\n"
+            "      retries: 10\n"
             "    ports:\n"
             "      - \"5432:5432\"\n"
         )
@@ -694,17 +769,26 @@ def _render_coexistence_compose(app_name: str, db_driver: str) -> str:
         + db_service
         + "  redis:\n"
         "    image: redis:7-alpine\n"
+        "    healthcheck:\n"
+        '      test: ["CMD", "redis-cli", "ping"]\n'
+        "      interval: 5s\n"
+        "      timeout: 3s\n"
+        "      retries: 10\n"
         "    ports:\n"
         "      - \"6379:6379\"\n"
         "  php:\n"
         "    image: php:8.3-cli-alpine\n"
         "    working_dir: /var/www/php\n"
+        '    command: ["php", "-S", "0.0.0.0:8000", "-t", "public"]\n'
         "    env_file: .env\n"
         "    volumes:\n"
+        "      - ${PHP_APP_DIR:-../legacy-php}:/var/www/php\n"
         "      - shared-storage:/var/www/storage\n"
         "    depends_on:\n"
-        "      - db\n"
-        "      - redis\n"
+        "      db:\n"
+        "        condition: service_healthy\n"
+        "      redis:\n"
+        "        condition: service_healthy\n"
         "  go:\n"
         "    build:\n"
         "      context: ..\n"
@@ -713,23 +797,27 @@ def _render_coexistence_compose(app_name: str, db_driver: str) -> str:
         "    volumes:\n"
         "      - shared-storage:/var/www/storage\n"
         "    depends_on:\n"
-        "      - db\n"
-        "      - redis\n"
+        "      db:\n"
+        "        condition: service_healthy\n"
+        "      redis:\n"
+        "        condition: service_healthy\n"
         "  rust:\n"
         f"    image: {app_name}-rust:latest\n"
         "    env_file: .env\n"
         "    volumes:\n"
         "      - shared-storage:/var/www/storage\n"
         "    depends_on:\n"
-        "      - db\n"
-        "      - redis\n"
+        "      db:\n"
+        "        condition: service_healthy\n"
+        "      redis:\n"
+        "        condition: service_healthy\n"
         "  gateway:\n"
         "    image: nginx:1.27-alpine\n"
         "    ports:\n"
         "      - \"8080:8080\"\n"
         "    volumes:\n"
         "      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro\n"
-        "      - ./gateway/active-backend.conf:/etc/nginx/conf.d/active-backend.conf\n"
+        "      - ./gateway:/etc/nginx/conf.d/gateway:ro\n"
         "    depends_on:\n"
         "      - php\n"
         "      - go\n"
@@ -831,6 +919,11 @@ def generate_deployment_artifacts(
             "After=network.target\n\n"
             "[Service]\n"
             "Type=simple\n"
+            "User=appuser\n"
+            "Group=appuser\n"
+            f"WorkingDirectory=/opt/{app_name}\n"
+            f"EnvironmentFile=-/opt/{app_name}/.env\n"
+            "NoNewPrivileges=true\n"
             f"ExecStart=/usr/local/bin/{app_name}\n"
             "Restart=on-failure\n"
             "TimeoutStopSec=30\n"
@@ -864,6 +957,7 @@ def generate_deployment_artifacts(
         ),
         "gateway/nginx.conf": _render_gateway_nginx_conf(app_name),
         "gateway/active-backend.conf": _render_active_backend_conf("php_backend"),
+        "gateway/strangler-routes.conf": _render_strangler_routes_conf(),
         "gateway/switch-backend.sh": _render_switch_backend_script(app_name),
         "docker-compose.coexistence.yml": _render_coexistence_compose(app_name, db_driver),
         "rollback.md": (
@@ -913,7 +1007,7 @@ def _scan_observability(root: Path, dep_dir: Path) -> dict[str, Any]:
     health_script_ok = False
     if health_sh.is_file():
         h_text = health_sh.read_text(encoding="utf-8", errors="replace")
-        health_script_ok = "/up" in h_text or "/health" in h_text
+        health_script_ok = any(p in h_text for p in ("/up", "/health", "/livez", "/readyz"))
 
     has_health_route = False
     has_structured_logging = False
@@ -925,7 +1019,7 @@ def _scan_observability(root: Path, dep_dir: Path) -> dict[str, Any]:
         if any(part in ("vendor", "target", ".git", "node_modules") for part in path.parts):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
-        if re.search(r'["\']/(?:up|health|healthz)["\']', text):
+        if re.search(r'["\']/(?:up|health|healthz|livez|readyz)["\']', text):
             has_health_route = True
         if any(tok in text for tok in ("log/slog", "slog.", "tracing::", "env_logger", "prometheus", "/metrics")):
             has_structured_logging = True
@@ -956,6 +1050,7 @@ def verify_deployment(
     leaked_secrets: list[str] = []
     present_env_keys: set[str] = set()
     env_ex = dep_dir / "production.env.example"
+    insecure_trusted_proxies = False
     if env_ex.is_file():
         for line in env_ex.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.strip().startswith("#"):
@@ -964,6 +1059,8 @@ def verify_deployment(
                 present_env_keys.add(key_name)
                 if SECRET_KEY_RE.search(key_name) and v.strip():
                     leaked_secrets.append(key_name)
+                if key_name == "TRUSTED_PROXIES" and v.strip() == "*":
+                    insecure_trusted_proxies = True
 
     compose_uses_example_env = False
     compose_file = dep_dir / "docker-compose.yml"
@@ -1078,6 +1175,7 @@ def verify_deployment(
         "php_runtime_independent": php_check["independent"],
         "php_findings": php_check["findings"],
         "secret_values_in_env_example": leaked_secrets,
+        "insecure_trusted_proxies": insecure_trusted_proxies,
         "missing_required_env_keys": missing_required_env_keys,
         "compose_uses_example_env": compose_uses_example_env,
         "expected_subcommands": expected_subcommands,
