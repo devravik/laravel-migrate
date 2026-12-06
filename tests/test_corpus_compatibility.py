@@ -39,7 +39,7 @@ deploy_mod = _load("corpus_deploy", "engine/deployment-generator/generator.py")
 
 
 class TestCompatibilityCorpusAndDeepParity(unittest.TestCase):
-    def test_m30_six_archetype_laravel_compatibility_corpus(self) -> None:
+    def test_six_archetype_laravel_compatibility_corpus(self) -> None:
         corpus = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
         fixtures = corpus["fixtures"]
         self.assertEqual(len(fixtures), 6)
@@ -124,7 +124,7 @@ class TestCompatibilityCorpusAndDeepParity(unittest.TestCase):
                     rep = report_mod.build_parity_report(ws)
                     self.assertEqual(len(rep["state_compatibility"]), len(state_bounds))
 
-    def test_m26_crypt_key_rotation_gcm_signed_url_and_php_serialize(self) -> None:
+    def test_crypt_key_rotation_gcm_signed_url_and_php_serialize(self) -> None:
         old_raw = b"oldkey01234567890123456789012345"
         new_raw = b"newkey01234567890123456789012345"
         old_key = "base64:" + base64.b64encode(old_raw).decode("ascii")
@@ -164,7 +164,7 @@ class TestCompatibilityCorpusAndDeepParity(unittest.TestCase):
         arr_info = runner_mod.inspect_php_serialized_payload('a:1:{s:4:"role";s:5:"admin";}')
         self.assertTrue(arr_info["json_convertible"])
 
-    def test_m27_m28_m29_db_sequences_tenant_negative_probe_soak_and_cutover_rehearsal(self) -> None:
+    def test_db_sequences_tenant_negative_probe_soak_and_cutover_rehearsal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             s_db = t / "src.sqlite"

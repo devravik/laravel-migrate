@@ -160,7 +160,7 @@ def _init_sqlite_db(path: Path, extra_col: bool = False) -> None:
         conn.close()
 
 
-class TestM3ContractsDbAndReplay(unittest.TestCase):
+class TestContractsDbAndReplay(unittest.TestCase):
     def test_live_http_capture_and_differential_replay(self) -> None:
         class SourceHandler(_MockServerHandler):
             mode = "source"
@@ -1220,7 +1220,7 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
         self.assertEqual(pass_policy["status"], "verified")
         self.assertEqual(pass_policy["evidence_tier"], "target_replay")
 
-    def test_m12_extra_tables_applied_batches_fk_actions_and_runner_strictness(self) -> None:
+    def test_extra_tables_applied_batches_fk_actions_and_runner_strictness(self) -> None:
         # 1. Extra tables must fail compare_schemas unless explicitly allowlisted
         base_schema = {
             "users": {
@@ -1402,7 +1402,7 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
         self.assertIn("middleware order mismatch", joined_sem)
         self.assertIn("sort order mismatch", joined_sem)
 
-    def test_m19_composite_fk_partial_expr_index_blob_sequences_multiset_and_catalog_fallback(self) -> None:
+    def test_composite_fk_partial_expr_index_blob_sequences_multiset_and_catalog_fallback(self) -> None:
         from unittest.mock import patch
 
         # 1. Composite FK grouping mismatch

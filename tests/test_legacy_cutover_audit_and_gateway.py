@@ -577,8 +577,8 @@ Schedule::command('orders:prune')->daily()->withoutOverlapping()->onOneServer();
     )
 
 
-class TestM68M71OfflineLegacyCutoverParity(unittest.TestCase):
-    def test_m68_deep_legacy_audit_arrays_inline_rules_sql_dump_and_actions(self) -> None:
+class TestOfflineLegacyCutoverParity(unittest.TestCase):
+    def test_deep_legacy_audit_arrays_inline_rules_sql_dump_and_actions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             php_dir = Path(tmp) / "legacy-php"
             _write_legacy_erp_fixture(php_dir)
@@ -625,7 +625,7 @@ class TestM68M71OfflineLegacyCutoverParity(unittest.TestCase):
             self.assertTrue(any(j["queue"] == "emails" and j["tries"] == 3 for j in inv["job_details"]))
             self.assertTrue(any("orders:prune" in str(s.get("target")) for s in inv["schedules"]))
 
-    def test_m69_codegen_crud_hidden_softdeletes_pagination_sanctum_async_and_routes(self) -> None:
+    def test_codegen_crud_hidden_softdeletes_pagination_sanctum_async_and_routes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             php_dir = ws / "legacy-php"
@@ -709,7 +709,7 @@ class TestM68M71OfflineLegacyCutoverParity(unittest.TestCase):
             self.assertIn("on_one_runner()", rs_console)
             self.assertIn("implemented", [r["status"] for r in rs_res["route_mappings"]])
 
-    def test_m70_gateway_switcher_and_three_way_runtime_parity(self) -> None:
+    def test_gateway_switcher_and_three_way_runtime_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target_dir = root / "app-go"
@@ -783,7 +783,7 @@ class TestM68M71OfflineLegacyCutoverParity(unittest.TestCase):
                 self.assertEqual(bad["overall_status"], "failed")
                 self.assertTrue(any("forbidden hidden field" in m for m in bad["mismatches"]))
 
-    def test_m71_switch_readiness_report_and_ledger(self) -> None:
+    def test_switch_readiness_report_and_ledger(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             mig = ws / ".laravel-migrate"

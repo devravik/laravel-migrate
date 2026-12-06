@@ -82,8 +82,8 @@ def _wait_ready(url: str, timeout: float = 20.0) -> None:
     raise TimeoutError(f"Server at {url} did not become ready within {timeout}s")
 
 
-class TestM59OfflineStreamingAndM60Corpus(unittest.TestCase):
-    def test_m59_streaming_sqlite_bounded_memory_parity_and_mismatch_detection(self) -> None:
+class TestOfflineStreamingAndLegacyCorpus(unittest.TestCase):
+    def test_streaming_sqlite_bounded_memory_parity_and_mismatch_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             src_db = ws / "src.sqlite"
@@ -114,7 +114,7 @@ class TestM59OfflineStreamingAndM60Corpus(unittest.TestCase):
             self.assertFalse(res_bad["parity"])
             self.assertEqual(res_bad["mismatches"][0]["pk"], 640)
 
-    def test_m60_complex_legacy_laravel_corpus_safe_generation_and_compile(self) -> None:
+    def test_complex_legacy_laravel_corpus_safe_generation_and_compile(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             php = ws / "legacy-erp"
@@ -188,7 +188,7 @@ class TestM59OfflineStreamingAndM60Corpus(unittest.TestCase):
             ledger = report_mod.build_compatibility_ledger(ws)
             self.assertGreater(len(ledger["entries"]), 0)
 
-    def test_m66_cross_engine_composite_pk_and_empty_table_rejection(self) -> None:
+    def test_cross_engine_composite_pk_and_empty_table_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             src_db = ws / "src.sqlite"

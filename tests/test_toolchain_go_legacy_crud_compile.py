@@ -28,8 +28,8 @@ legacy_fx = _load("tc_legacy_fx", "tests/helpers/legacy_erp_fixture.py")
 _write_legacy_erp_fixture = legacy_fx._write_legacy_erp_fixture
 
 
-class TestM69GoToolchainCrudCompile(unittest.TestCase):
-    def test_m69_m70_legacy_go_crud_async_compiles_cleanly(self) -> None:
+class TestGoToolchainCrudCompile(unittest.TestCase):
+    def test_legacy_go_crud_async_compiles_cleanly(self) -> None:
         self.assertIsNotNone(shutil.which("laravel"), "Requires official `laravel` CLI on PATH.")
         self.assertIsNotNone(shutil.which("go"), "Requires `go` toolchain on PATH.")
         net_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
@@ -49,7 +49,7 @@ class TestM69GoToolchainCrudCompile(unittest.TestCase):
             vet = subprocess.run(["go", "vet", "./..."], cwd=str(go_dir), env=net_env, capture_output=True, text=True, check=False)
             self.assertEqual(vet.returncode, 0, f"go vet failed:\n{vet.stderr}\n{vet.stdout}")
 
-    def test_m76_rich_legacy_go_with_prefix_routekey_crypto_policies_webhooks_compiles(self) -> None:
+    def test_rich_legacy_go_with_prefix_routekey_crypto_policies_webhooks_compiles(self) -> None:
         self.assertIsNotNone(shutil.which("laravel"), "Requires official `laravel` CLI on PATH.")
         self.assertIsNotNone(shutil.which("go"), "Requires `go` toolchain on PATH.")
         rich_fx = _load("rich_fx_go", "tests/test_practical_legacy_parity.py")

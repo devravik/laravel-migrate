@@ -30,8 +30,8 @@ state_mod = _load("m5035_state", "engine/checkpoint-manager/state_manager.py")
 deploy_mod = _load("m5035_deploy", "engine/deployment-generator/generator.py")
 
 
-class TestM50AndM35OrchestrationAndSemantics(unittest.TestCase):
-    def test_m35_laravel_semantic_regressions_live_composer_and_redis_locks(self) -> None:
+class TestLiveOrchestrationAndLaravelSemantics(unittest.TestCase):
+    def test_laravel_semantic_regressions_live_composer_and_redis_locks(self) -> None:
         # Always verify Redis atomic lock/TTL semantics when TEST_REDIS_URL is configured
         redis_url = os.environ.get("TEST_REDIS_URL", "").strip()
         if redis_url:

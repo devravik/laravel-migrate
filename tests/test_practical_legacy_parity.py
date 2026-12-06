@@ -327,8 +327,8 @@ class _HtmlMockServer:
             self.thread.join(timeout=2)
 
 
-class TestM74ToM78PracticalLegacyParity(unittest.TestCase):
-    def test_m74_m75_legacy_audit_advisor_and_sql_dump_fixes(self) -> None:
+class TestPracticalLegacyParity(unittest.TestCase):
+    def test_legacy_audit_advisor_and_sql_dump_fixes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             php_dir = ws / "legacy-php"
@@ -388,7 +388,7 @@ class TestM74ToM78PracticalLegacyParity(unittest.TestCase):
             )
             self.assertEqual(parsed_my["items"]["indexes"][0]["columns"], ["code"])
 
-    def test_m75_m76_codegen_ordering_tenant_sanctum_prefix_routekey_and_helpers(self) -> None:
+    def test_codegen_ordering_tenant_sanctum_prefix_routekey_and_helpers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             php_dir = ws / "legacy-php"
@@ -463,7 +463,7 @@ class TestM74ToM78PracticalLegacyParity(unittest.TestCase):
             self.assertIn("webhooks.Handle", [m["target_handler"] for m in go_res["route_mappings"]])
             self.assertIn("webhooks.Handle", [m["target_handler"] for m in rs_res["route_mappings"]])
 
-    def test_m77_m78_html_inertia_redirect_synth_three_way_and_dual_target_report(self) -> None:
+    def test_html_inertia_redirect_synth_three_way_and_dual_target_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             php_dir = ws / "legacy-php"

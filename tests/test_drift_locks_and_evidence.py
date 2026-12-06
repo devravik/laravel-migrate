@@ -26,7 +26,7 @@ def _load(name: str, rel: str):
 state_mod = _load("m51_state", "engine/checkpoint-manager/state_manager.py")
 
 
-class TestM51AndM52(unittest.TestCase):
+class TestDriftLocksAndEvidence(unittest.TestCase):
     def _init_project(self, ws: Path) -> tuple[Path, Path]:
         php = ws / "php-app"
         go_tgt = ws / "php-app-go"
@@ -42,7 +42,7 @@ class TestM51AndM52(unittest.TestCase):
         state_mod.init_workspace(ws, source_path=php, go_target=go_tgt, active_target="go")
         return php, go_tgt
 
-    def test_m51_fail_closed_drift_scenarios_and_target_drift(self) -> None:
+    def test_fail_closed_drift_scenarios_and_target_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             php, go_tgt = self._init_project(ws)
@@ -112,7 +112,7 @@ class TestM51AndM52(unittest.TestCase):
             self.assertTrue(rec_missing["source_drift"]["has_drift"])
             self.assertFalse(rec_missing["resumable"])
 
-    def test_m51_public_state_mutators_are_locked_under_concurrency(self) -> None:
+    def test_public_state_mutators_are_locked_under_concurrency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             self._init_project(ws)
@@ -151,7 +151,7 @@ class TestM51AndM52(unittest.TestCase):
             self.assertEqual(approved["plan_approval"]["status"], "approved")
             self.assertEqual(int(approved["state_revision"]), base_rev + 19)
 
-    def test_m52_no_caller_checks_param_and_fake_stdout_fails(self) -> None:
+    def test_no_caller_checks_param_and_fake_stdout_fails(self) -> None:
         sig = inspect.signature(state_mod.execute_state_probe)
         self.assertNotIn("checks_verified", sig.parameters)
 
@@ -181,7 +181,7 @@ class TestM51AndM52(unittest.TestCase):
                         expected_boundary_id="state.files_and_object_storage",
                     )
 
-    def test_m67_configurable_inventory_fingerprints_and_nonsecret_config(self) -> None:
+    def test_configurable_inventory_fingerprints_and_nonsecret_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             php, go_tgt = self._init_project(ws)

@@ -27,7 +27,7 @@ def _load(name: str, rel: str):
 state_mod = _load("m44_state", "engine/checkpoint-manager/state_manager.py")
 
 
-class TestM44CrashRecoveryAndLocking(unittest.TestCase):
+class TestCrashRecoveryAndLocking(unittest.TestCase):
     def test_cross_process_flock_blocks_concurrent_writer_and_detects_active_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)

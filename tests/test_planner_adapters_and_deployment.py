@@ -33,7 +33,7 @@ db_mod = _load_module("db_m6", "engine/database-comparator/compare_database.py")
 report_mod = _load_module("report_m6", "engine/reporting/parity_report.py")
 
 
-class TestM4ToM6Pipeline(unittest.TestCase):
+class TestPlannerAdaptersAndDeploymentPipeline(unittest.TestCase):
     def test_end_to_end_drift_plan_adapter_deploy_and_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
@@ -380,7 +380,7 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertEqual(rep["cutover_checks"]["applied_migrations"], "failed")
             self.assertEqual(rep["overall_status"], "failed")
 
-    def test_m15_m16_lockfile_toolchain_entrypoint_gates_and_compatibility_ledger(self) -> None:
+    def test_lockfile_toolchain_entrypoint_gates_and_compatibility_ledger(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             go_app = ws / "ledger-go"
@@ -480,7 +480,7 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertIn("Compatibility Ledger", (mig / "reports" / "parity-report.md").read_text(encoding="utf-8"))
             self.assertEqual(rep["compatibility_ledger_summary"]["total_entries"], 5)
 
-    def test_m18_ledger_and_parity_report_truthfulness(self) -> None:
+    def test_ledger_and_parity_report_truthfulness(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             php_src = ws / "app-php"
@@ -1015,7 +1015,7 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             self.assertTrue(dep_ver["static_ready"])
             self.assertFalse(dep_ver["runtime_verified"])
 
-    def test_m21_m23_runtime_deployment_verification_cycles_and_crypto_interop(self) -> None:
+    def test_runtime_deployment_verification_cycles_and_crypto_interop(self) -> None:
         import base64
         import hashlib
         import hmac

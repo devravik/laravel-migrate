@@ -30,8 +30,8 @@ state_mod = _load("m5035_state", "engine/checkpoint-manager/state_manager.py")
 deploy_mod = _load("m5035_deploy", "engine/deployment-generator/generator.py")
 
 
-class TestM50AndM35OrchestrationAndSemantics(unittest.TestCase):
-    def test_m50_dependency_aware_orchestration_waves_and_upstream_block_propagation(self) -> None:
+class TestOrchestrationWaves(unittest.TestCase):
+    def test_dependency_aware_orchestration_waves_and_upstream_block_propagation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             php = ws / "php-app"

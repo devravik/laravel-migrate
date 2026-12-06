@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,12 +24,28 @@ def _load(name: str, rel: str):
 
 
 pg_h = _load("live_pg_helpers", "tests/helpers/live_postgres.py")
-for _k in dir(pg_h):
-    if not _k.startswith('__') and _k not in globals():
-        globals()[_k] = getattr(pg_h, _k)
+_configure_php_orders_app = pg_h._configure_php_orders_app
+_exercise_orders_contract = pg_h._exercise_orders_contract
+_free_port = pg_h._free_port
+_http_json = pg_h._http_json
+_replace_db_in_dsn = pg_h._replace_db_in_dsn
+_wait_ready = pg_h._wait_ready
+adapter_mod = pg_h.adapter_mod
+audit_mod = pg_h.audit_mod
+capture_mod = pg_h.capture_mod
+db_mod = pg_h.db_mod
+deploy_mod = pg_h.deploy_mod
+discover_mod = pg_h.discover_mod
+fi_mod = pg_h.fi_mod
+planner_mod = pg_h.planner_mod
+report_mod = pg_h.report_mod
+runner_mod = pg_h.runner_mod
+scaffold_mod = pg_h.scaffold_mod
+sec_mod = pg_h.sec_mod
+state_mod = pg_h.state_mod
 
 class TestLivePostgresFullMigration(unittest.TestCase):
-    def test_live_m38_end_to_end_real_laravel_php_to_go_and_rust_postgres_parity(self) -> None:
+    def test_live_end_to_end_real_laravel_php_to_go_and_rust_postgres_parity(self) -> None:
         base_dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
         if not base_dsn:
             self.skipTest("Set TEST_POSTGRES_DSN to run live M38 Composer->Go/Rust Postgres E2E test.")
@@ -41,6 +58,7 @@ class TestLivePostgresFullMigration(unittest.TestCase):
         pg_dump_bin = shutil.which("pg_dump")
         if not all([php_bin, composer_bin, laravel_bin, go_bin, cargo_bin, psql_bin, pg_dump_bin]):
             self.skipTest("Requires php, composer, laravel, go, cargo, psql, and pg_dump on PATH.")
+        assert php_bin and composer_bin and laravel_bin and go_bin and cargo_bin and psql_bin and pg_dump_bin
 
         has_pdo_pgsql = (
             subprocess.run([php_bin, "-r", "echo extension_loaded('pdo_pgsql') ? '1' : '0';"], capture_output=True, text=True, check=True).stdout.strip()

@@ -191,7 +191,7 @@ class TestFrameworkIntelligenceStateAndHooks(unittest.TestCase):
             self.assertFalse(ok_sym)
             self.assertIn("read-only", sym_reason)
 
-    def test_m14_fail_closed_guard_additional_mutators_and_expanded_fingerprint(self) -> None:
+    def test_fail_closed_guard_additional_mutators_and_expanded_fingerprint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             php_src = ws / "app-php"

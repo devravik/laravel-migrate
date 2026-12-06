@@ -25,8 +25,8 @@ def _load(name: str, rel: str):
 deploy_mod = _load("m40_deploy", "engine/deployment-generator/generator.py")
 
 
-class TestM40ComposeStackAndNonRoot(unittest.TestCase):
-    def test_live_m40_full_compose_stack_app_db_redis_worker_scheduler_non_root(self) -> None:
+class TestLiveComposeStackAndNonRoot(unittest.TestCase):
+    def test_live_full_compose_stack_app_db_redis_worker_scheduler_non_root(self) -> None:
         if os.environ.get("TEST_DOCKER_RUNTIME", "").strip() != "1":
             self.skipTest("Set TEST_DOCKER_RUNTIME=1 to run full M40 5-service Docker Compose stack test.")
         if not shutil.which("docker"):

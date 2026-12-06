@@ -34,8 +34,8 @@ def _replace_mysql_db(dsn: str, db_name: str) -> str:
     return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, f"/{db_name}", parsed.params, parsed.query, parsed.fragment))
 
 
-class TestM43MySqlDdlFreezeAndRwSplit(unittest.TestCase):
-    def test_live_m43_mysql8_ddl_freeze_and_multi_connection_rw_split_parity(self) -> None:
+class TestLiveMySqlDdlFreezeAndStreaming(unittest.TestCase):
+    def test_live_mysql8_ddl_freeze_and_multi_connection_rw_split_parity(self) -> None:
         base_dsn = os.environ.get("TEST_MYSQL_DSN", "").strip()
         if not base_dsn:
             self.skipTest("Set TEST_MYSQL_DSN (e.g. mysql://root:pw@127.0.0.1:3306/mysql) to run live MySQL 8 tests.")
@@ -94,7 +94,7 @@ class TestM43MySqlDdlFreezeAndRwSplit(unittest.TestCase):
         finally:
             subprocess.run(["mysql", *base_flags, "-e", f"DROP DATABASE IF EXISTS {w_db}; DROP DATABASE IF EXISTS {r_db};"], env=base_env, check=False, capture_output=True, text=True)
 
-    def test_live_m66_mysql8_composite_pk_and_cross_engine_sqlite_streaming(self) -> None:
+    def test_live_mysql8_composite_pk_and_cross_engine_sqlite_streaming(self) -> None:
         base_dsn = os.environ.get("TEST_MYSQL_DSN", "").strip()
         if not base_dsn:
             self.skipTest("Set TEST_MYSQL_DSN to run live MySQL 8 streaming comparison tests.")
@@ -194,7 +194,7 @@ class TestM43MySqlDdlFreezeAndRwSplit(unittest.TestCase):
         finally:
             subprocess.run(["mysql", *base_flags, "-e", f"DROP DATABASE IF EXISTS {src_db}; DROP DATABASE IF EXISTS {dst_db};"], env=base_env, check=False, capture_output=True, text=True)
 
-    def test_live_m65_mysql8_generated_schema_execution_constraints_and_rollback(self) -> None:
+    def test_live_mysql8_generated_schema_execution_constraints_and_rollback(self) -> None:
         base_dsn = os.environ.get("TEST_MYSQL_DSN", "").strip()
         if not base_dsn:
             self.skipTest("Set TEST_MYSQL_DSN to run live MySQL 8 M65 schema execution test.")

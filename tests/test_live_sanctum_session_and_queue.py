@@ -69,8 +69,8 @@ def _wait_ready(url: str, timeout: float = 20.0, proc: subprocess.Popen | None =
 
 
 
-class TestM39SanctumSessionAndQueueE2E(unittest.TestCase):
-    def test_live_m39_sanctum_db_session_and_serialized_queue_drain_postgres(self) -> None:
+class TestLiveSanctumSessionAndQueueE2E(unittest.TestCase):
+    def test_live_sanctum_db_session_and_serialized_queue_drain_postgres(self) -> None:
         base_dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
         if not base_dsn:
             self.skipTest("Set TEST_POSTGRES_DSN to run live M39 Sanctum/session/queue E2E test.")
@@ -82,6 +82,7 @@ class TestM39SanctumSessionAndQueueE2E(unittest.TestCase):
         psql_bin = shutil.which("psql")
         if not all([php_bin, composer_bin, laravel_bin, go_bin, cargo_bin, psql_bin]):
             self.skipTest("Requires php, composer, laravel, go, cargo, and psql on PATH.")
+        assert php_bin and composer_bin and laravel_bin and go_bin and cargo_bin and psql_bin
 
         has_pdo_pgsql = (
             subprocess.run([php_bin, "-r", "echo extension_loaded('pdo_pgsql') ? '1' : '0';"], capture_output=True, text=True, check=True).stdout.strip()
@@ -350,7 +351,7 @@ echo json_encode([
 
 
 
-    def test_m56_m57_live_sanctum_abilities_session_queue_and_full_rollback(self) -> None:
+    def test_live_sanctum_abilities_session_queue_and_full_rollback(self) -> None:
         pg_dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
         redis_url = os.environ.get("TEST_REDIS_URL", "").strip()
         if not pg_dsn or not redis_url:
@@ -358,6 +359,8 @@ echo json_encode([
         for tool in ("php", "composer", "go", "psql"):
             if not shutil.which(tool):
                 self.skipTest(f"Missing required toolchain: {tool}")
+        psql_bin = shutil.which("psql")
+        assert psql_bin is not None
 
         net_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
         with tempfile.TemporaryDirectory() as tmp:
@@ -378,8 +381,8 @@ echo json_encode([
             db_user = parsed.username or "laravel"
             db_pass = parsed.password or "secret"
             schema_name = "m56_m57_db"
-            subprocess.run([shutil.which("psql"), pg_dsn, "-v", "ON_ERROR_STOP=1", "-c", f'DROP DATABASE IF EXISTS "{schema_name}";'], check=True, capture_output=True)
-            subprocess.run([shutil.which("psql"), pg_dsn, "-v", "ON_ERROR_STOP=1", "-c", f'CREATE DATABASE "{schema_name}";'], check=True, capture_output=True)
+            subprocess.run([psql_bin, pg_dsn, "-v", "ON_ERROR_STOP=1", "-c", f'DROP DATABASE IF EXISTS "{schema_name}";'], check=True, capture_output=True)
+            subprocess.run([psql_bin, pg_dsn, "-v", "ON_ERROR_STOP=1", "-c", f'CREATE DATABASE "{schema_name}";'], check=True, capture_output=True)
             app_dsn = f"postgresql://{db_user}:{db_pass}@{db_host}:{db_port}/{schema_name}"
 
             env_txt = (
@@ -508,7 +511,7 @@ echo json_encode([
 
             # Drain the failing job once (`--tries=1`) -> must record into `failed_jobs`
             subprocess.run(["php", "artisan", "queue:work", "--once", "--tries=1"], cwd=str(php_app), env=net_env, check=False, capture_output=True)
-            failed_cnt = int(subprocess.run([shutil.which("psql"), app_dsn, "-At", "-c", "SELECT COUNT(*) FROM failed_jobs;"], check=True, capture_output=True, text=True).stdout.strip())
+            failed_cnt = int(subprocess.run([psql_bin, app_dsn, "-At", "-c", "SELECT COUNT(*) FROM failed_jobs;"], check=True, capture_output=True, text=True).stdout.strip())
             self.assertEqual(failed_cnt, 1)
 
             # Cross-runtime session handoff: Go/Python writes PHP-serialized session -> PHP unserialize() reads user_id & CSRF
@@ -516,7 +519,7 @@ echo json_encode([
             sess_b64 = runner_mod.build_laravel_session_payload({"_token": "csrf_m56", "login_web_test": int(toks["uid"])})
             subprocess.run(
                 [
-                    shutil.which("psql"),
+                    psql_bin,
                     app_dsn,
                     "-v",
                     "ON_ERROR_STOP=1",
@@ -614,7 +617,7 @@ echo json_encode([
                 self.assertEqual(client.execute(go_url, {"method": "POST", "uri": "/api/sanctum/write", "headers": {"Authorization": f"Bearer {toks['t2']}"}})["status"], 200)
                 self.assertEqual(client.execute(go_url, {"method": "GET", "uri": "/api/sanctum/read", "headers": {"Authorization": f"Bearer {toks['t3']}"}})["status"], 401)
                 # User deletion must invalidate all user tokens immediately
-                subprocess.run([shutil.which("psql"), app_dsn, "-c", f"DELETE FROM users WHERE id = {int(toks['uid'])};"], check=True, capture_output=True)
+                subprocess.run([psql_bin, app_dsn, "-c", f"DELETE FROM users WHERE id = {int(toks['uid'])};"], check=True, capture_output=True)
                 self.assertEqual(client.execute(go_url, {"method": "GET", "uri": "/api/sanctum/read", "headers": {"Authorization": f"Bearer {toks['t2']}"}})["status"], 401)
 
                 # M57: Full production rollback rehearsal (routing cutover -> target write + outbox -> stop Go -> restore PHP routing -> drain outbox -> PHP mutate Go row -> post-rollback PHP write)
@@ -631,7 +634,7 @@ echo json_encode([
 
                 def _reprocess_outbox() -> bool:
                     cnt = subprocess.run(
-                        [shutil.which("psql"), app_dsn, "-At", "-c", "UPDATE outbox_events SET processed = true WHERE processed = false RETURNING id;"],
+                        [psql_bin, app_dsn, "-At", "-c", "UPDATE outbox_events SET processed = true WHERE processed = false RETURNING id;"],
                         check=True,
                         capture_output=True,
                         text=True,
@@ -672,7 +675,7 @@ echo json_encode([
                     )
                     cols = subprocess.run(
                         [
-                            shutil.which("psql"),
+                            psql_bin,
                             app_dsn,
                             "-At",
                             "-c",

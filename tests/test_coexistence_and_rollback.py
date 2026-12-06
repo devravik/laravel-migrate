@@ -98,7 +98,7 @@ def _start_mock_runtime(store: _SharedStoreState, role: str) -> tuple[socketserv
     return srv, t, f"http://127.0.0.1:{port}"
 
 
-class TestM41DualTrafficCoexistenceAndRollback(unittest.TestCase):
+class TestDualTrafficCoexistenceAndRollback(unittest.TestCase):
     def test_coexistence_and_rollback_passes_on_healthy_shared_store_and_binds_state(self) -> None:
         store = _SharedStoreState()
         php_srv, php_t, php_url = _start_mock_runtime(store, "php")
@@ -231,7 +231,7 @@ class TestM41DualTrafficCoexistenceAndRollback(unittest.TestCase):
             self.assertFalse(cut_fail["cutover_ready"])
             self.assertFalse(cut_fail["rollback_tested"])
 
-    def test_m62_rehearse_rollback_fails_closed_when_callbacks_missing(self) -> None:
+    def test_rehearse_rollback_fails_closed_when_callbacks_missing(self) -> None:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         import threading
 
