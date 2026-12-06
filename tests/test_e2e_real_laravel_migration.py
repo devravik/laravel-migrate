@@ -524,7 +524,7 @@ class TestScaffoldedLaravelFrameworkE2E(unittest.TestCase):
                 cwd=str(ws),
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=240,
                 check=False,
             )
             go_app = ws / "real-go"
@@ -665,7 +665,7 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
             )
 
             # 2. Scaffold genuine `laravel new --go` sibling target
-            proc = subprocess.run([laravel_bin, "new", "--go", "orders-php-go"], cwd=str(ws), capture_output=True, text=True, timeout=120, check=False)
+            proc = subprocess.run([laravel_bin, "new", "--go", "orders-php-go"], cwd=str(ws), capture_output=True, text=True, timeout=240, check=False)
             go_app = ws / "orders-php-go"
             if proc.returncode != 0 or not (go_app / "go.mod").is_file():
                 self.skipTest(f"Unable to scaffold `laravel new --go`: {proc.stderr.strip()}")
