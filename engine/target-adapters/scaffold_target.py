@@ -943,6 +943,7 @@ def _collect_model_traits(
 
     pagination_mode: str | None = None
     uses_api_resource = False
+    ctrl_api_resources: list[str] = []
     controller_filters: list[str] = []
     controller_sorts: list[str] = []
     has_restore_action = False
@@ -954,13 +955,31 @@ def _collect_model_traits(
             modes = c_meta.get("pagination_modes") or []
             if modes:
                 pagination_mode = str(modes[0])
-            if c_meta.get("api_resources"):
+            c_res = [str(x) for x in (c_meta.get("api_resources") or []) if str(x).strip()]
+            if c_res:
                 uses_api_resource = True
+                ctrl_api_resources.extend(c_res)
             controller_filters.extend(str(x) for x in (c_meta.get("query_filters") or []))
             controller_sorts.extend(str(x) for x in (c_meta.get("allowed_sorts") or []))
             if c_meta.get("has_restore_action") or c_meta.get("uses_soft_deletes_queries"):
                 has_restore_action = True
             break
+
+    resource_wire_keys: list[str] = []
+    ctrl_res_lowers = {x.lower() for x in ctrl_api_resources}
+    res_candidates = {f"{sing}resource", f"{tbl.lower()}resource", f"{sing}collection", f"{tbl.lower()}collection"}
+    for res_entry in (inventory.get("resource_details") or []):
+        if not isinstance(res_entry, dict):
+            continue
+        r_stem = Path(str(res_entry.get("file") or "")).stem.lower()
+        if r_stem in res_candidates or r_stem in ctrl_res_lowers:
+            for wk in (res_entry.get("wire_keys") or []):
+                wks = str(wk).strip()
+                if wks and wks not in resource_wire_keys:
+                    resource_wire_keys.append(wks)
+    if resource_wire_keys:
+        uses_api_resource = True
+    json_without_wrapping = bool((inventory.get("config_policies") or {}).get("json_without_wrapping"))
 
     inbound_wh_uris = {
         str(w.get("uri") or "").strip("/")
@@ -968,6 +987,7 @@ def _collect_model_traits(
         if isinstance(w, dict) and w.get("uri")
     }
     requires_sanctum = False
+    route_authz_rules: list[str] = []
     route_mount_path = tbl
     saw_exact_tbl = False
     for rt in inventory.get("routes") or []:
@@ -984,9 +1004,15 @@ def _collect_model_traits(
         if is_webhook_route:
             continue
         if u == tbl or re.search(rf"(?:^|/){re.escape(tbl)}(?:/\{{|$)", u):
-            mws = [str(m).lower() for m in (rt.get("middleware") or [])]
+            raw_mws = [str(m).strip() for m in (rt.get("middleware") or [])]
+            mws = [m.lower() for m in raw_mws]
             if any("sanctum" in m or m == "auth" or m.startswith("auth:") for m in mws):
                 requires_sanctum = True
+            for rmw, rmw_low in zip(raw_mws, mws):
+                if rmw_low.startswith(("can:", "role:", "permission:", "role_or_permission:")):
+                    requires_sanctum = True
+                    if rmw not in route_authz_rules:
+                        route_authz_rules.append(rmw)
             # Preserve API sub-prefixes (e.g. api/v1/orders -> v1/orders) without letting sub-paths clobber exact matches
             base_u = re.sub(r"/\{[^}]+\}.*$", "", clean_u).strip("/")
             if base_u == tbl:
@@ -1006,8 +1032,11 @@ def _collect_model_traits(
         "soft_deletes": soft_deletes,
         "pagination_mode": pagination_mode,
         "uses_api_resource": uses_api_resource,
+        "resource_wire_keys": resource_wire_keys,
+        "json_without_wrapping": json_without_wrapping,
         "per_page": per_page,
         "requires_sanctum": requires_sanctum,
+        "route_authz_rules": route_authz_rules,
         "has_tenant_id": has_tenant_id,
         "route_key": route_key,
         "route_mount_path": route_mount_path,
@@ -1736,6 +1765,7 @@ def generate_from_audit(
         route_imports: list[str] = []
         route_regs: list[str] = []
         sanctum_route_regs: list[str] = []
+        go_rbac_route_groups: dict[tuple[str, ...], list[str]] = {}
         for tbl in res_tables:
             meta = ordered_app_tables[tbl]
             sing = _singular(tbl)
@@ -1754,8 +1784,12 @@ def generate_from_audit(
             soft_deletes: bool = traits["soft_deletes"]
             pagination_mode: str | None = traits["pagination_mode"]
             uses_api_resource: bool = traits["uses_api_resource"]
+            resource_wire_keys: list[str] = list(traits.get("resource_wire_keys") or [])
+            json_without_wrapping: bool = bool(traits.get("json_without_wrapping"))
+            has_wire_proj: bool = bool(resource_wire_keys)
             default_per_page: int = int(traits.get("per_page") or 15)
             requires_sanctum: bool = traits["requires_sanctum"]
+            route_authz_rules: list[str] = list(traits.get("route_authz_rules") or [])
             has_tenant_id: bool = traits["has_tenant_id"]
             route_key: str | None = traits.get("route_key")
             route_mount_path: str = str(traits.get("route_mount_path") or tbl)
@@ -1857,6 +1891,8 @@ def generate_from_audit(
             stdlib_set: set[str] = {"context", "strconv", "strings"}
             if soft_deletes:
                 stdlib_set.add("time")
+            if has_wire_proj:
+                stdlib_set.add("encoding/json")
             for ti in handler_type_imps:
                 if "." not in ti:
                     stdlib_set.add(ti)
@@ -1894,6 +1930,50 @@ def generate_from_audit(
                         "",
                     ]
                 )
+            if has_wire_proj:
+                wk_lit = ", ".join(_go_escape(wk) for wk in resource_wire_keys)
+                h_lines.extend(
+                    [
+                        f"var resourceWireKeys = []string{{{wk_lit}}}",
+                        "",
+                        "func toResourceMap(v any) map[string]any {",
+                        "\traw, err := json.Marshal(v)",
+                        "\tif err != nil {",
+                        "\t\treturn map[string]any{}",
+                        "\t}",
+                        "\tvar src map[string]any",
+                        "\tif err := json.Unmarshal(raw, &src); err != nil || src == nil {",
+                        "\t\treturn map[string]any{}",
+                        "\t}",
+                        "\tout := make(map[string]any, len(resourceWireKeys))",
+                        "\tfor _, k := range resourceWireKeys {",
+                        "\t\tif val, ok := src[k]; ok {",
+                        "\t\t\tout[k] = val",
+                        "\t\t} else {",
+                        "\t\t\tout[k] = nil",
+                        "\t\t}",
+                        "\t}",
+                        "\treturn out",
+                        "}",
+                        "",
+                        f"func toResourceList(items []models.{m_name}) []map[string]any {{",
+                        "\tout := make([]map[string]any, 0, len(items))",
+                        "\tfor _, it := range items {",
+                        "\t\tout = append(out, toResourceMap(it))",
+                        "\t}",
+                        "\treturn out",
+                        "}",
+                        "",
+                    ]
+                )
+
+            def _go_single_res(var_expr: str) -> str:
+                if not has_wire_proj:
+                    return var_expr
+                mapped = f"toResourceMap({var_expr})"
+                if uses_api_resource and not json_without_wrapping:
+                    return f'map[string]any{{"data": {mapped}}}'
+                return mapped
 
             def _go_base_query_lines(var_name: str = "q", *, skip_soft_delete: bool = False) -> list[str]:
                 ql = [f"\t{var_name} := model.Query[models.{m_name}]()"]
@@ -1984,7 +2064,11 @@ def generate_from_audit(
                     "\tif items == nil {",
                     f"\t\titems = make([]models.{m_name}, 0)",
                     "\t}",
-                    f'\treturn web.JSON(map[string]any{{{go_index_wrap}: items}})',
+                    (
+                        f'\treturn web.JSON({"toResourceList(items)" if has_wire_proj else "items"})'
+                        if json_without_wrapping
+                        else f'\treturn web.JSON(map[string]any{{{go_index_wrap}: {"toResourceList(items)" if has_wire_proj else "items"}}})'
+                    ),
                     "}",
                     "",
                 ]
@@ -1998,7 +2082,7 @@ def generate_from_audit(
                         "\tif err != nil {",
                         "\t\treturn web.Fail(err)",
                         "\t}",
-                        "\treturn web.JSON(item)",
+                        f"\treturn web.JSON({_go_single_res('item')})",
                         "}",
                         "",
                     ]
@@ -2027,7 +2111,11 @@ def generate_from_audit(
                     "\tif err != nil {",
                     "\t\treturn web.Fail(err)",
                     "\t}",
-                    "\treturn web.Created(created)",
+                    (
+                        f"\treturn web.JSON({_go_single_res('created')}).WithStatus(201)"
+                        if has_wire_proj
+                        else "\treturn web.Created(created)"
+                    ),
                     "}",
                 ]
             )
@@ -2052,7 +2140,7 @@ def generate_from_audit(
                         "\t\t\treturn web.Fail(err)",
                         "\t\t}",
                         "\t}",
-                        "\treturn web.JSON(item)",
+                        f"\treturn web.JSON({_go_single_res('item')})",
                         "}",
                         "",
                         "func Destroy(r *web.Request) *web.Response {",
@@ -2096,13 +2184,17 @@ def generate_from_audit(
                             "\tif err != nil {",
                             "\t\treturn web.Fail(err)",
                             "\t}",
-                            "\treturn web.JSON(item)",
+                            f"\treturn web.JSON({_go_single_res('item')})",
                             "}",
                         ]
                     )
             _write(f"handlers/{pkg}/{pkg}.go", "\n".join(h_lines) + "\n")
             route_imports.append(f'\t"{mod_name}/handlers/{pkg}"')
-            target_reg_list = sanctum_route_regs if requires_sanctum else route_regs
+            target_reg_list = (
+                go_rbac_route_groups.setdefault(tuple(route_authz_rules), [])
+                if route_authz_rules
+                else (sanctum_route_regs if requires_sanctum else route_regs)
+            )
             target_reg_list.append(f'\t__GRP__.Get("/{route_mount_path}", {pkg}.Index)')
             target_reg_list.append(f'\t__GRP__.Post("/{route_mount_path}", {pkg}.Store)')
             if has_single_pk:
@@ -2138,11 +2230,18 @@ def generate_from_audit(
             t_lines.append("}")
             _write(f"tests/feature/{pkg}_test.go", "\n".join(t_lines) + "\n")
 
+        runtime_caps = _extract_runtime_capabilities(inventory)
         sanctum_detected_flag = bool(((inventory.get("data_compatibility") or {}).get("auth_tokens") or {}).get("sanctum_detected"))
         route_groups_meta = _collect_custom_and_redirect_routes(inventory, res_tables, sanctum_detected=sanctum_detected_flag)
         cors_creds, cors_origins = _extract_cors_settings(inventory)
         has_api_custom = bool(route_groups_meta["api_custom"])
-        has_web_routes = bool(route_groups_meta["web_custom"] or route_groups_meta["redirects"] or route_groups_meta["fallbacks"])
+        has_web_routes = bool(
+            route_groups_meta["web_custom"]
+            or route_groups_meta["redirects"]
+            or route_groups_meta["fallbacks"]
+            or runtime_caps["has_csrf_cookie"]
+            or runtime_caps["has_storage_compat"]
+        )
 
         _emit_go_compat_artifacts(
             inventory,
@@ -2154,7 +2253,7 @@ def generate_from_audit(
             mod_name=mod_name,
         )
 
-        if sanctum_detected_flag or sanctum_route_regs:
+        if sanctum_detected_flag or sanctum_route_regs or go_rbac_route_groups or runtime_caps["has_rbac"]:
             _emit_sanctum_go(_write)
             _emit_go_auth_handler(eff_tables, _write)
             auth_imp = f'\t"{mod_name}/handlers/auth"'
@@ -2167,10 +2266,20 @@ def generate_from_audit(
             if not any('"/user"' in r for r in sanctum_route_regs):
                 sanctum_route_regs.append('\t__GRP__.Get("/user", auth.User)')
 
+        if runtime_caps["has_rbac"]:
+            _write("middleware/rbac.go", _rbac_go_source(eff_tables))
+        if runtime_caps["has_throttle"]:
+            _write(
+                "middleware/throttle.go",
+                _throttle_go_source(runtime_caps["default_limit"], runtime_caps["default_window_secs"]),
+            )
+        if runtime_caps["has_storage_compat"]:
+            _emit_go_storage_handler(_write)
+
         if has_api_custom or any(not (wc.get("view") or wc.get("inertia")) for wc in route_groups_meta["web_custom"]):
             _emit_go_custom_handlers(route_groups_meta, _write)
 
-        if route_regs or sanctum_route_regs or has_api_custom:
+        if route_regs or sanctum_route_regs or go_rbac_route_groups or has_api_custom:
             if has_api_custom:
                 cust_imp = f'\t"{mod_name}/handlers/custom"'
                 if cust_imp not in route_imports:
@@ -2184,7 +2293,14 @@ def generate_from_audit(
 
             pub_regs = [r.replace("__GRP__", "api") for r in route_regs]
             prot_regs = [r.replace("__GRP__", "authAPI") for r in sanctum_route_regs]
-            imp_extra = [f'\t"{mod_name}/middleware"'] if (sanctum_detected_flag or sanctum_route_regs) else []
+            rbac_blocks: list[str] = []
+            for r_idx, (rules_t, grp_lines) in enumerate(sorted(go_rbac_route_groups.items())):
+                args_lit = ", ".join(_go_escape(rule) for rule in rules_t)
+                grp_var = f"rbacAPI{r_idx}"
+                rbac_blocks.append(f"\t{grp_var} := authAPI.Middleware(middleware.RequireRoleOrPermission({args_lit}))")
+                rbac_blocks.extend(ln.replace("__GRP__", grp_var) for ln in grp_lines)
+            need_mw_pkg = bool(prot_regs or rbac_blocks or runtime_caps["has_throttle"])
+            imp_extra = [f'\t"{mod_name}/middleware"'] if need_mw_pkg else []
             need_cors_helpers = cors_creds or (bool(cors_origins) and cors_origins != ["*"])
             std_route_imps: list[str] = ['\t"net/http"', '\t"os"', '\t"strings"', ""] if need_cors_helpers else []
             if need_cors_helpers:
@@ -2267,10 +2383,15 @@ def generate_from_audit(
                 "func RegisterGeneratedAPI(route *routing.Router) {",
                 '\troute.Get("/health", func(*web.Request) *web.Response { return web.JSON(map[string]any{"status": "ok"}) })',
                 *cors_mw_fn,
+                *(
+                    [f'\tapi = api.Middleware(middleware.Throttle({runtime_caps["default_limit"]}, {runtime_caps["default_window_secs"]}))']
+                    if runtime_caps["has_throttle"]
+                    else []
+                ),
                 *pub_regs,
                 *(
-                    ["\tauthAPI := api.Middleware(middleware.RequireSanctumBearer())", *prot_regs]
-                    if prot_regs
+                    ["\tauthAPI := api.Middleware(middleware.RequireSanctumBearer())", *prot_regs, *rbac_blocks]
+                    if (prot_regs or rbac_blocks)
                     else []
                 ),
                 "}",
@@ -2299,7 +2420,13 @@ def generate_from_audit(
             _write("routes/api.go", "\n".join(api_lines) + "\n")
 
         if has_web_routes:
-            _emit_go_web_routes(route_groups_meta, mod_name, _write)
+            _emit_go_web_routes(
+                route_groups_meta,
+                mod_name,
+                _write,
+                has_csrf_cookie=runtime_caps["has_csrf_cookie"],
+                has_storage_compat=runtime_caps["has_storage_compat"],
+            )
 
         _emit_go_async_artifacts(inventory, _write, existing_root=t_root)
 
@@ -2550,6 +2677,7 @@ def generate_from_audit(
         r_route_imports: list[str] = []
         r_route_regs: list[str] = []
         r_sanctum_route_regs: list[str] = []
+        r_rbac_route_groups: dict[tuple[str, ...], list[str]] = {}
         for tbl in res_tables:
             meta = ordered_app_tables[tbl]
             sing = _singular(tbl)
@@ -2568,8 +2696,12 @@ def generate_from_audit(
             soft_deletes_rs: bool = traits_rs["soft_deletes"]
             pagination_mode_rs: str | None = traits_rs["pagination_mode"]
             uses_api_resource_rs: bool = traits_rs["uses_api_resource"]
+            resource_wire_keys_rs: list[str] = list(traits_rs.get("resource_wire_keys") or [])
+            json_without_wrapping_rs: bool = bool(traits_rs.get("json_without_wrapping"))
+            has_wire_proj_rs: bool = bool(resource_wire_keys_rs)
             default_per_page_rs: int = int(traits_rs.get("per_page") or 15)
             requires_sanctum_rs: bool = traits_rs["requires_sanctum"]
+            route_authz_rules_rs: list[str] = list(traits_rs.get("route_authz_rules") or [])
             has_tenant_rs: bool = traits_rs["has_tenant_id"]
             route_key_rs: str | None = traits_rs.get("route_key")
             route_mount_path_rs: str = str(traits_rs.get("route_mount_path") or tbl)
@@ -2647,7 +2779,7 @@ def generate_from_audit(
 
             rh_lines = [
                 "use laravel::db::{self, col};",
-                "use laravel::http::Created;",
+                *([] if has_wire_proj_rs else ["use laravel::http::Created;"]),
                 "use laravel::model::create;",
             ]
             if has_dec:
@@ -2676,6 +2808,32 @@ def generate_from_audit(
                     "}",
                     "",
                 ])
+            if has_wire_proj_rs:
+                rs_wk_lit = ", ".join(_go_escape(wk) for wk in resource_wire_keys_rs)
+                rh_lines.extend([
+                    f"const RESOURCE_WIRE_KEYS: &[&str] = &[{rs_wk_lit}];",
+                    "",
+                    f"fn to_resource_value(item: &{m_name}) -> serde_json::Value {{",
+                    "    let src = serde_json::to_value(item).unwrap_or_else(|_| json!({}));",
+                    "    let Some(obj) = src.as_object() else {",
+                    "        return json!({});",
+                    "    };",
+                    "    let mut out = serde_json::Map::new();",
+                    "    for k in RESOURCE_WIRE_KEYS {",
+                    "        out.insert((*k).to_string(), obj.get(*k).cloned().unwrap_or(serde_json::Value::Null));",
+                    "    }",
+                    "    serde_json::Value::Object(out)",
+                    "}",
+                    "",
+                ])
+
+            def _rs_wrap_expr(val_expr: str) -> str:
+                if not has_wire_proj_rs:
+                    return val_expr
+                proj = f"to_resource_value(&{val_expr})"
+                if uses_api_resource_rs and not json_without_wrapping_rs:
+                    return f'json!({{ "data": {proj} }})'
+                return proj
 
             def _rs_base_query(var_name: str = "q", include_request_tenant: bool = True, *, skip_soft_delete: bool = False) -> list[str]:
                 rl = [f"    let mut {var_name} = {m_name}::query();"]
@@ -2785,7 +2943,24 @@ def generate_from_audit(
                 "        return Ok(Json(page).into_response());",
                 "    }",
                 f"    let items: Vec<{m_name}> = q.get().await?;",
-                f'    Ok(Json(json!({{ "{rs_index_key}": items }})).into_response())',
+                *(
+                    [
+                        "    let projected: Vec<serde_json::Value> = items.iter().map(to_resource_value).collect();",
+                        (
+                            "    Ok(Json(projected).into_response())"
+                            if json_without_wrapping_rs
+                            else f'    Ok(Json(json!({{ "{rs_index_key}": projected }})).into_response())'
+                        ),
+                    ]
+                    if has_wire_proj_rs
+                    else [
+                        (
+                            "    Ok(Json(items).into_response())"
+                            if json_without_wrapping_rs
+                            else f'    Ok(Json(json!({{ "{rs_index_key}": items }})).into_response())'
+                        )
+                    ]
+                ),
                 "}",
                 "",
             ])
@@ -2794,24 +2969,40 @@ def generate_from_audit(
                     f"pub async fn show(Params(id): Params<{lookup_rust_t}>, request: Request) -> laravel::Result<Response> {{",
                     *_rs_base_query("q", include_request_tenant=True),
                     f'    let item: {m_name} = q.filter(col("{lookup_col_rs}").eq(id)).first().await?.or_abort(404)?;',
-                    "    Ok(Json(item).into_response())",
+                    f"    Ok(Json({_rs_wrap_expr('item')}).into_response())",
                     "}",
                     "",
                 ])
-            rh_lines.extend([
-                (
-                    f"pub async fn store(Valid(form): Valid<Store{m_name}>) -> laravel::Result<Created<{m_name}>> {{"
-                    if input_fields
-                    else f"pub async fn store() -> laravel::Result<Created<{m_name}>> {{"
-                ),
-                (
-                    f"    let item = db::transaction(async |_| create!({m_name} {{ ..form }}).await).await?;"
-                    if input_fields
-                    else f"    let item = db::transaction(async |_| create!({m_name} {{ .. }}).await).await?;"
-                ),
-                "    Ok(Created(item))",
-                "}",
-            ])
+            if has_wire_proj_rs:
+                rh_lines.extend([
+                    (
+                        f"pub async fn store(Valid(form): Valid<Store{m_name}>) -> laravel::Result<Response> {{"
+                        if input_fields
+                        else f"pub async fn store() -> laravel::Result<Response> {{"
+                    ),
+                    (
+                        f"    let item = db::transaction(async |_| create!({m_name} {{ ..form }}).await).await?;"
+                        if input_fields
+                        else f"    let item = db::transaction(async |_| create!({m_name} {{ .. }}).await).await?;"
+                    ),
+                    f"    Ok((StatusCode::CREATED, Json({_rs_wrap_expr('item')})).into_response())",
+                    "}",
+                ])
+            else:
+                rh_lines.extend([
+                    (
+                        f"pub async fn store(Valid(form): Valid<Store{m_name}>) -> laravel::Result<Created<{m_name}>> {{"
+                        if input_fields
+                        else f"pub async fn store() -> laravel::Result<Created<{m_name}>> {{"
+                    ),
+                    (
+                        f"    let item = db::transaction(async |_| create!({m_name} {{ ..form }}).await).await?;"
+                        if input_fields
+                        else f"    let item = db::transaction(async |_| create!({m_name} {{ .. }}).await).await?;"
+                    ),
+                    "    Ok(Created(item))",
+                    "}",
+                ])
             if has_single_pk_rs:
                 if input_fields:
                     rh_lines.extend([
@@ -2823,7 +3014,7 @@ def generate_from_audit(
                         "    item.update().fill(&*form).await?;",
                         *_rs_base_query("q_ref", include_request_tenant=True),
                         f'    let refreshed: {m_name} = q_ref.filter(col("{lookup_col_rs}").eq(id)).first().await?.or_abort(404)?;',
-                        "    Ok(Json(refreshed).into_response())",
+                        f"    Ok(Json({_rs_wrap_expr('refreshed')}).into_response())",
                         "}",
                     ])
                 else:
@@ -2832,7 +3023,7 @@ def generate_from_audit(
                         f"pub async fn update(Params(id): Params<{lookup_rust_t}>, request: Request) -> laravel::Result<Response> {{",
                         *_rs_base_query("q", include_request_tenant=True),
                         f'    let item: {m_name} = q.filter(col("{lookup_col_rs}").eq(id)).first().await?.or_abort(404)?;',
-                        "    Ok(Json(item).into_response())",
+                        f"    Ok(Json({_rs_wrap_expr('item')}).into_response())",
                         "}",
                     ])
                 rh_lines.extend([
@@ -2865,7 +3056,7 @@ def generate_from_audit(
                         "    }).await?;",
                         *_rs_base_query("q_after", include_request_tenant=True),
                         f'    let restored: {m_name} = q_after.filter(col("{pk_col}").eq(item.{pk_col})).first().await?.or_abort(404)?;',
-                        "    Ok(Json(restored).into_response())",
+                        f"    Ok(Json({_rs_wrap_expr('restored')}).into_response())",
                         "}",
                     ])
 
@@ -2874,7 +3065,11 @@ def generate_from_audit(
                 h_mod_txt += f"\npub mod {mod_slug};\n"
 
             r_route_imports.append(f"use crate::http::handlers::{mod_slug};")
-            target_r_regs = r_sanctum_route_regs if requires_sanctum_rs else r_route_regs
+            target_r_regs = (
+                r_rbac_route_groups.setdefault(tuple(route_authz_rules_rs), [])
+                if route_authz_rules_rs
+                else (r_sanctum_route_regs if requires_sanctum_rs else r_route_regs)
+            )
             target_r_regs.append(f'        route.get("/{route_mount_path_rs}", {mod_slug}::index);')
             target_r_regs.append(f'        route.post("/{route_mount_path_rs}", {mod_slug}::store);')
             if has_single_pk_rs:
@@ -2903,11 +3098,18 @@ def generate_from_audit(
             rt_lines.append("}")
             _write(f"tests/{mod_slug}.rs", "\n".join(rt_lines) + "\n")
 
+        runtime_caps_rs = _extract_runtime_capabilities(inventory)
         sanctum_detected_rs = bool(((inventory.get("data_compatibility") or {}).get("auth_tokens") or {}).get("sanctum_detected"))
         route_groups_rs = _collect_custom_and_redirect_routes(inventory, res_tables, sanctum_detected=sanctum_detected_rs)
         cors_creds_rs, cors_origins_rs = _extract_cors_settings(inventory)
         has_api_custom_rs = bool(route_groups_rs["api_custom"])
-        has_web_routes_rs = bool(route_groups_rs["web_custom"] or route_groups_rs["redirects"] or route_groups_rs["fallbacks"])
+        has_web_routes_rs = bool(
+            route_groups_rs["web_custom"]
+            or route_groups_rs["redirects"]
+            or route_groups_rs["fallbacks"]
+            or runtime_caps_rs["has_csrf_cookie"]
+            or runtime_caps_rs["has_storage_compat"]
+        )
 
         h_mod_txt = _emit_rust_compat_artifacts(
             inventory,
@@ -2918,8 +3120,15 @@ def generate_from_audit(
             r_route_regs=r_route_regs,
         )
 
-        if sanctum_detected_rs or r_sanctum_route_regs:
-            _emit_sanctum_rust(_write, existing_root=t_root)
+        mw_mod_path_rs = t_root / "src" / "http" / "middleware" / "mod.rs"
+        mw_mod_txt_rs = mw_mod_path_rs.read_text(encoding="utf-8") if mw_mod_path_rs.is_file() else ""
+        mw_added_any = False
+
+        if sanctum_detected_rs or r_sanctum_route_regs or r_rbac_route_groups or runtime_caps_rs["has_rbac"]:
+            _write("src/http/middleware/sanctum.rs", _sanctum_rust_source())
+            if not re.search(r"\b(?:pub\s+)?mod\s+sanctum\s*;", mw_mod_txt_rs):
+                mw_mod_txt_rs += "\npub mod sanctum;\n"
+            mw_added_any = True
             _emit_rust_auth_handler(eff_tables, _write)
             if "pub mod auth;" not in h_mod_txt:
                 h_mod_txt += "\npub mod auth;\n"
@@ -2932,6 +3141,34 @@ def generate_from_audit(
             if not any('"/user"' in r for r in r_sanctum_route_regs):
                 r_sanctum_route_regs.append('        route.get("/user", auth::user);')
 
+        if runtime_caps_rs["has_rbac"]:
+            _write(
+                "src/http/middleware/rbac.rs",
+                _rbac_rust_source(eff_tables, list(r_rbac_route_groups.keys())),
+            )
+            if not re.search(r"\b(?:pub\s+)?mod\s+rbac\s*;", mw_mod_txt_rs):
+                mw_mod_txt_rs += "\npub mod rbac;\n"
+            mw_added_any = True
+
+        if runtime_caps_rs["has_throttle"]:
+            _write(
+                "src/http/middleware/throttle.rs",
+                _throttle_rust_source(runtime_caps_rs["default_limit"], runtime_caps_rs["default_window_secs"]),
+            )
+            if not re.search(r"\b(?:pub\s+)?mod\s+throttle\s*;", mw_mod_txt_rs):
+                mw_mod_txt_rs += "\npub mod throttle;\n"
+            mw_added_any = True
+
+        if mw_added_any:
+            _write("src/http/middleware/mod.rs", mw_mod_txt_rs.lstrip("\n"))
+            if (t_root / "src" / "http" / "mod.rs").is_file():
+                _ensure_rust_pub_mod(_write, t_root, "src/http/mod.rs", "middleware")
+
+        if runtime_caps_rs["has_storage_compat"]:
+            _emit_rust_storage_handler(_write)
+            if "pub mod storage_compat;" not in h_mod_txt:
+                h_mod_txt += "\npub mod storage_compat;\n"
+
         if has_api_custom_rs or any(not (wc.get("view") or wc.get("inertia")) for wc in route_groups_rs["web_custom"]):
             _emit_rust_custom_handlers(route_groups_rs, _write)
             if "pub mod custom;" not in h_mod_txt:
@@ -2939,7 +3176,7 @@ def generate_from_audit(
 
         _write("src/http/handlers/mod.rs", h_mod_txt.lstrip("\n"))
 
-        if r_route_regs or r_sanctum_route_regs or has_api_custom_rs:
+        if r_route_regs or r_sanctum_route_regs or r_rbac_route_groups or has_api_custom_rs:
             if has_api_custom_rs:
                 if "use crate::http::handlers::custom;" not in r_route_imports:
                     r_route_imports.append("use crate::http::handlers::custom;")
@@ -2950,7 +3187,25 @@ def generate_from_audit(
                     tgt_list = r_sanctum_route_regs if cr["auth"] else r_route_regs
                     tgt_list.append(f'        route.{m_rs}("/{c_uri}", custom::{fn_c});')
 
-            r_mw_import = ["use crate::http::middleware::sanctum::require_sanctum_bearer;"] if (sanctum_detected_rs or r_sanctum_route_regs) else []
+            r_mw_import: list[str] = []
+            if r_sanctum_route_regs or r_rbac_route_groups:
+                r_mw_import.append("use crate::http::middleware::sanctum::require_sanctum_bearer;")
+            if runtime_caps_rs["has_throttle"]:
+                r_mw_import.append("use crate::http::middleware::throttle::throttle_api;")
+            rbac_fn_names_rs: list[str] = []
+            for rules_t in sorted(r_rbac_route_groups.keys()):
+                fn_rb = _rust_authz_fn_name(rules_t)
+                if fn_rb not in rbac_fn_names_rs:
+                    rbac_fn_names_rs.append(fn_rb)
+            if rbac_fn_names_rs:
+                r_mw_import.append(f"use crate::http::middleware::rbac::{{{', '.join(rbac_fn_names_rs)}}};")
+
+            r_rbac_blocks: list[str] = []
+            for rules_t, grp_lines in sorted(r_rbac_route_groups.items()):
+                fn_rb = _rust_authz_fn_name(rules_t)
+                r_rbac_blocks.append(f"        route.middleware({fn_rb}).group(|route| {{")
+                r_rbac_blocks.extend("    " + ln for ln in grp_lines)
+                r_rbac_blocks.append("        });")
             need_cors_rs = cors_creds_rs or (bool(cors_origins_rs) and cors_origins_rs != ["*"])
             if need_cors_rs:
                 explicit_rs = [o for o in cors_origins_rs if o != "*"]
@@ -3009,6 +3264,19 @@ def generate_from_audit(
                     "}",
                 ]
 
+            inner_api_regs = [
+                *r_route_regs,
+                *(
+                    [
+                        "        route.middleware(require_sanctum_bearer).group(|route| {",
+                        *r_sanctum_route_regs,
+                        *r_rbac_blocks,
+                        "        });",
+                    ]
+                    if (r_sanctum_route_regs or r_rbac_blocks)
+                    else []
+                ),
+            ]
             api_lines = [
                 "use laravel::http::{Next, Request, Response, middleware};",
                 "use laravel::prelude::*;",
@@ -3023,15 +3291,14 @@ def generate_from_audit(
                 '    route.get("/version", async || Json(json!({ "laravel": laravel::VERSION })));',
                 '    route.get("/health", async || Json(json!({ "status": "ok" })));',
                 "    route.middleware(laravel_api_headers).group(|route| {",
-                *r_route_regs,
                 *(
                     [
-                        "        route.middleware(require_sanctum_bearer).group(|route| {",
-                        *r_sanctum_route_regs,
+                        "        route.middleware(throttle_api).group(|route| {",
+                        *inner_api_regs,
                         "        });",
                     ]
-                    if r_sanctum_route_regs
-                    else []
+                    if runtime_caps_rs["has_throttle"]
+                    else inner_api_regs
                 ),
                 "    });",
                 "    route.fallback(async || laravel::abort(404));",
@@ -3040,7 +3307,12 @@ def generate_from_audit(
             _write("src/routes/api.rs", "\n".join(api_lines) + "\n")
 
         if has_web_routes_rs:
-            _emit_rust_web_routes(route_groups_rs, _write)
+            _emit_rust_web_routes(
+                route_groups_rs,
+                _write,
+                has_csrf_cookie=runtime_caps_rs["has_csrf_cookie"],
+                has_storage_compat=runtime_caps_rs["has_storage_compat"],
+            )
 
         _emit_rust_async_artifacts(inventory, _write, existing_root=t_root)
 
@@ -3716,24 +3988,66 @@ def _emit_go_custom_handlers(route_groups_meta: dict[str, list[dict[str, Any]]],
     _write("handlers/custom/custom.go", "\n".join(lines) + "\n")
 
 
-def _emit_go_web_routes(route_groups_meta: dict[str, list[dict[str, Any]]], mod_name: str, _write) -> None:
-    """M83: Emit Go web/redirect/fallback routes safely."""
+def _emit_go_web_routes(
+    route_groups_meta: dict[str, list[dict[str, Any]]],
+    mod_name: str,
+    _write,
+    *,
+    has_csrf_cookie: bool = False,
+    has_storage_compat: bool = False,
+) -> None:
+    """M83/M88/M89: Emit Go web/redirect/fallback/csrf-cookie/storage routes safely."""
     web_custom = route_groups_meta.get("web_custom", [])
     redirects = route_groups_meta.get("redirects", [])
     fallbacks = route_groups_meta.get("fallbacks", [])
     has_stub_refs = any(not (wc.get("view") or wc.get("inertia")) for wc in web_custom)
-    has_web_pkg = bool(redirects or fallbacks or any(wc.get("view") or wc.get("inertia") for wc in web_custom))
+    has_web_pkg = bool(
+        redirects
+        or fallbacks
+        or has_csrf_cookie
+        or any(wc.get("view") or wc.get("inertia") for wc in web_custom)
+    )
+    std_imps = (
+        ['\t"crypto/rand"', '\t"encoding/hex"', '\t"net/http"', ""]
+        if has_csrf_cookie
+        else []
+    )
     lines = [
         "package routes",
         "",
         "import (",
+        *std_imps,
         '\t"go.laravel.com/routing"',
         *(['\t"go.laravel.com/web"'] if has_web_pkg else []),
-        *([f'\n\t"{mod_name}/handlers/custom"'] if has_stub_refs else []),
+        *(
+            [
+                "",
+                *([f'\t"{mod_name}/handlers/custom"'] if has_stub_refs else []),
+                *([f'\t"{mod_name}/handlers/storage_compat"'] if has_storage_compat else []),
+            ]
+            if (has_stub_refs or has_storage_compat)
+            else []
+        ),
         ")",
         "",
         "func RegisterGeneratedWeb(route *routing.Router) {",
     ]
+    if has_csrf_cookie:
+        lines.extend([
+            '\troute.Get("/sanctum/csrf-cookie", func(*web.Request) *web.Response {',
+            "\t\tvar buf [20]byte",
+            "\t\t_, _ = rand.Read(buf[:])",
+            "\t\treturn web.NoContent().WithCookie(&http.Cookie{",
+            '\t\t\tName:     "XSRF-TOKEN",',
+            "\t\t\tValue:    hex.EncodeToString(buf[:]),",
+            '\t\t\tPath:     "/",',
+            "\t\t\tHttpOnly: false,",
+            "\t\t\tSameSite: http.SameSiteLaxMode,",
+            "\t\t})",
+            "\t})",
+        ])
+    if has_storage_compat:
+        lines.append('\troute.Get("/storage/{path...}", storage_compat.ServePublic)')
     for rd in redirects:
         lines.append(
             f'\troute.Get({_go_escape(rd["from"])}, func(*web.Request) *web.Response {{ return web.Redirect({_go_escape(rd["to"])}).WithStatus({int(rd["status"])}) }})'
@@ -3933,8 +4247,14 @@ def _emit_rust_custom_handlers(route_groups_rs: dict[str, list[dict[str, Any]]],
     _write("src/http/handlers/custom.rs", "\n".join(lines) + "\n")
 
 
-def _emit_rust_web_routes(route_groups_rs: dict[str, list[dict[str, Any]]], _write) -> None:
-    """M83: Emit Rust web/redirect/fallback routes safely."""
+def _emit_rust_web_routes(
+    route_groups_rs: dict[str, list[dict[str, Any]]],
+    _write,
+    *,
+    has_csrf_cookie: bool = False,
+    has_storage_compat: bool = False,
+) -> None:
+    """M83/M88/M89: Emit Rust web/redirect/fallback/csrf-cookie/storage routes safely."""
     web_custom = route_groups_rs.get("web_custom", [])
     redirects = route_groups_rs.get("redirects", [])
     fallbacks = route_groups_rs.get("fallbacks", [])
@@ -3944,9 +4264,19 @@ def _emit_rust_web_routes(route_groups_rs: dict[str, list[dict[str, Any]]], _wri
         "use laravel::prelude::*;",
         *(["use serde_json::json;"] if has_view_json else []),
         *(["use crate::http::handlers::custom;"] if has_stub_refs else []),
+        *(["use crate::http::handlers::storage_compat;"] if has_storage_compat else []),
         "",
         "pub fn routes(route: &mut Router) {",
     ]
+    if has_csrf_cookie:
+        lines.extend([
+            '    route.get("/sanctum/csrf-cookie", async || {',
+            "        let tok = laravel::str::random(40);",
+            '        StatusCode::NO_CONTENT.into_response().with_header("set-cookie", format!("XSRF-TOKEN={tok}; Path=/; SameSite=Lax"))',
+            "    });",
+        ])
+    if has_storage_compat:
+        lines.append('    route.get("/storage/{*path}", storage_compat::serve_public);')
     for rd in redirects:
         if int(rd["status"]) == 301:
             lines.append(f'    route.permanent_redirect({_go_escape(rd["from"])}, {_go_escape(rd["to"])});')
@@ -3973,6 +4303,524 @@ def _ensure_rust_pub_mod(_write, existing_root: Path, rel_mod_rs: str, child_mod
     if not re.search(rf"\b(?:pub\s+)?mod\s+{re.escape(child_mod)}\s*;", cur):
         updated = (cur.rstrip() + f"\npub mod {child_mod};\n").lstrip("\n")
         _write(rel_mod_rs, updated)
+
+
+def _extract_runtime_capabilities(inventory: dict[str, Any]) -> dict[str, Any]:
+    """Extract M88/M89 RBAC, throttle, Sanctum CSRF cookie, and public/download storage needs."""
+    roles_perm = inventory.get("roles_permissions") or {}
+    route_mws = [
+        str(mw).strip()
+        for rt in (inventory.get("routes") or [])
+        if isinstance(rt, dict)
+        for mw in (rt.get("middleware") or [])
+    ]
+    route_authz = [
+        mw for mw in route_mws if mw.lower().startswith(("can:", "role:", "permission:", "role_or_permission:"))
+    ]
+    has_rbac = bool(
+        route_authz
+        or roles_perm.get("route_authorization_middleware")
+        or roles_perm.get("gates")
+        or roles_perm.get("role_permission_files")
+    )
+    throttles = [mw for mw in route_mws if mw.lower().startswith("throttle:")]
+    default_limit = 60
+    default_window_secs = 60
+    for th in throttles:
+        m = re.match(r"throttle:\s*(\d+)\s*(?:,\s*(\d+))?", th, re.IGNORECASE)
+        if m:
+            default_limit = max(1, int(m.group(1)))
+            if m.group(2):
+                default_window_secs = max(1, int(m.group(2)) * 60)
+            break
+    has_throttle = bool((inventory.get("rate_limiters") or []) or throttles)
+    cfg_pol = inventory.get("config_policies") or {}
+    has_csrf_cookie = bool(cfg_pol.get("sanctum_stateful_configured") or cfg_pol.get("cors_supports_credentials"))
+    has_downloads = any(
+        isinstance(c, dict) and c.get("has_downloads")
+        for c in (inventory.get("controller_actions") or {}).values()
+    )
+    signed_urls = ((inventory.get("data_compatibility") or {}).get("auth_tokens") or {}).get("signed_url_files") or []
+    storage_disks = [str(d) for d in (inventory.get("storage_disks") or [])]
+    has_storage_compat = bool("public" in storage_disks or has_downloads or signed_urls)
+    return {
+        "has_rbac": has_rbac,
+        "has_throttle": has_throttle,
+        "default_limit": default_limit,
+        "default_window_secs": default_window_secs,
+        "has_csrf_cookie": has_csrf_cookie,
+        "has_storage_compat": has_storage_compat,
+    }
+
+
+def _rbac_go_source(eff_tables: dict[str, Any]) -> str:
+    """M88: Generate Go RBAC middleware supporting Spatie tables, users.role, and Sanctum abilities."""
+    has_spatie = "roles" in eff_tables and "model_has_roles" in eff_tables
+    has_spatie_perms = has_spatie and "permissions" in eff_tables and "role_has_permissions" in eff_tables
+    has_user_role = "role" in ((eff_tables.get("users") or {}).get("columns") or {})
+    role_check_block: list[str] = []
+    if has_spatie:
+        perm_union = (
+            '\n\t\t\t" UNION SELECT p.name FROM permissions p '
+            'INNER JOIN role_has_permissions rhp ON rhp.permission_id = p.id '
+            'INNER JOIN model_has_roles mhr ON mhr.role_id = rhp.role_id WHERE mhr.model_id = ?"'
+            if has_spatie_perms
+            else ""
+        )
+        args_str = "row.TokenableID, row.TokenableID" if has_spatie_perms else "row.TokenableID"
+        role_check_block = [
+            "\t\t\trows, qerr := db.Select[rbacNameRow](",
+            "\t\t\t\tr,",
+            f'\t\t\t\t"SELECT r.name FROM roles r INNER JOIN model_has_roles mhr ON mhr.role_id = r.id WHERE mhr.model_id = ?"{perm_union},',
+            f"\t\t\t\t{args_str},",
+            "\t\t\t)",
+            "\t\t\tif qerr == nil {",
+            "\t\t\t\tfor _, rr := range rows {",
+            "\t\t\t\t\tgranted = append(granted, rr.Name)",
+            "\t\t\t\t}",
+            "\t\t\t}",
+        ]
+    elif has_user_role:
+        role_check_block = [
+            '\t\t\tif ur, uerr := db.SelectOne[rbacNameRow](r, "SELECT role AS name FROM users WHERE id = ?", row.TokenableID); uerr == nil && strings.TrimSpace(ur.Name) != "" {',
+            "\t\t\t\tgranted = append(granted, strings.TrimSpace(ur.Name))",
+            "\t\t\t}",
+        ]
+
+    lines = [
+        "package middleware",
+        "",
+        "import (",
+        '\t"crypto/sha256"',
+        '\t"crypto/subtle"',
+        '\t"encoding/hex"',
+        '\t"encoding/json"',
+        '\t"slices"',
+        '\t"strconv"',
+        '\t"strings"',
+        "",
+        '\t"go.laravel.com/db"',
+        '\t"go.laravel.com/web"',
+        ")",
+        "",
+        "type rbacNameRow struct {",
+        '\tName string `db:"name"`',
+        "}",
+        "",
+        "func normalizeRbacAlternatives(expr string) []string {",
+        "\tclean := expr",
+        '\tfor _, pref := range []string{"role_or_permission:", "permission:", "role:", "can:"} {',
+        "\t\tif strings.HasPrefix(clean, pref) {",
+        "\t\t\tclean = strings.TrimPrefix(clean, pref)",
+        "\t\t\tbreak",
+        "\t\t}",
+        "\t}",
+        '\tparts := strings.Split(clean, "|")',
+        "\tout := make([]string, 0, len(parts))",
+        "\tfor _, p := range parts {",
+        "\t\tp = strings.TrimSpace(p)",
+        '\t\tif p != "" {',
+        "\t\t\tout = append(out, p)",
+        "\t\t}",
+        "\t}",
+        "\treturn out",
+        "}",
+        "",
+        "// RequireRoleOrPermission enforces Laravel gate/role/permission middleware parity (401 unauthenticated, 403 unauthorized).",
+        "func RequireRoleOrPermission(required ...string) web.Middleware {",
+        "\treturn web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {",
+        '\t\tauthHdr := r.Header.Get("Authorization")',
+        '\t\tif !strings.HasPrefix(authHdr, "Bearer ") {',
+        '\t\t\treturn web.JSON(map[string]string{"message": "Unauthenticated."}).WithStatus(401)',
+        "\t\t}",
+        '\t\tidPart, secret, ok := strings.Cut(strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer ")), "|")',
+        "\t\ttokenID, err := strconv.ParseInt(idPart, 10, 64)",
+        '\t\tif !ok || secret == "" || err != nil || tokenID <= 0 {',
+        '\t\t\treturn web.JSON(map[string]string{"message": "Unauthenticated."}).WithStatus(401)',
+        "\t\t}",
+        "\t\trow, err := db.SelectOne[sanctumTokenRow](",
+        "\t\t\tr,",
+        '\t\t\t"SELECT tokenable_type, tokenable_id, token, abilities FROM personal_access_tokens WHERE id = ? AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)",',
+        "\t\t\ttokenID,",
+        "\t\t)",
+        "\t\tif err != nil {",
+        '\t\t\treturn web.JSON(map[string]string{"message": "Unauthenticated."}).WithStatus(401)',
+        "\t\t}",
+        "\t\tsum := sha256.Sum256([]byte(secret))",
+        "\t\tif subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(strings.ToLower(row.Token))) != 1 {",
+        '\t\t\treturn web.JSON(map[string]string{"message": "Unauthenticated."}).WithStatus(401)',
+        "\t\t}",
+        "\t\tif len(required) > 0 {",
+        "\t\t\tvar abilities []string",
+        '\t\t\tif row.Abilities != nil && strings.TrimSpace(*row.Abilities) != "" {',
+        "\t\t\t\t_ = json.Unmarshal([]byte(*row.Abilities), &abilities)",
+        "\t\t\t}",
+        "\t\t\tvar granted []string",
+        *role_check_block,
+        *(
+            ["\t\t\tgranted = append(granted, abilities...)"]
+            if not (has_spatie or has_user_role)
+            else []
+        ),
+        '\t\t\tif !slices.Contains(granted, "*") {',
+        "\t\t\t\tfor _, reqExpr := range required {",
+        "\t\t\t\t\talts := normalizeRbacAlternatives(reqExpr)",
+        "\t\t\t\t\tmatched := false",
+        "\t\t\t\t\tfor _, a := range alts {",
+        "\t\t\t\t\t\tif slices.Contains(granted, a) || slices.Contains(abilities, a) {",
+        "\t\t\t\t\t\t\tmatched = true",
+        "\t\t\t\t\t\t\tbreak",
+        "\t\t\t\t\t\t}",
+        "\t\t\t\t\t}",
+        "\t\t\t\t\tif !matched {",
+        '\t\t\t\t\t\treturn web.JSON(map[string]string{"message": "This action is unauthorized."}).WithStatus(403)',
+        "\t\t\t\t\t}",
+        "\t\t\t\t}",
+        "\t\t\t}",
+        "\t\t}",
+        "\t\treturn next(r)",
+        "\t})",
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _throttle_go_source(default_limit: int, default_window_secs: int) -> str:
+    """M88: Generate Go rate-limiting middleware matching Laravel 429 JSON and X-RateLimit-* headers."""
+    lines = [
+        "package middleware",
+        "",
+        "import (",
+        '\t"os"',
+        '\t"strconv"',
+        '\t"strings"',
+        '\t"sync"',
+        '\t"time"',
+        "",
+        '\t"go.laravel.com/web"',
+        ")",
+        "",
+        "type throttleBucket struct {",
+        "\tcount   int64",
+        "\tresetAt time.Time",
+        "}",
+        "",
+        "func Throttle(maxAttempts int64, decaySeconds int64) web.Middleware {",
+        "\tvar mu sync.Mutex",
+        "\tbuckets := map[string]*throttleBucket{}",
+        f"\tif maxAttempts <= 0 {{ maxAttempts = {max(1, int(default_limit))} }}",
+        f"\tif decaySeconds <= 0 {{ decaySeconds = {max(1, int(default_window_secs))} }}",
+        "\treturn web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {",
+        "\t\tlimit := maxAttempts",
+        '\t\tif rawMax := strings.TrimSpace(os.Getenv("RATE_LIMIT_MAX")); rawMax != "" {',
+        "\t\t\tif parsed, err := strconv.ParseInt(rawMax, 10, 64); err == nil && parsed > 0 {",
+        "\t\t\t\tlimit = parsed",
+        "\t\t\t}",
+        "\t\t}",
+        '\t\tkey := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))',
+        '\t\tif key == "" {',
+        "\t\t\tkey = strings.TrimSpace(r.RemoteAddr)",
+        "\t\t}",
+        '\t\tif key == "" {',
+        '\t\t\tkey = "global"',
+        "\t\t}",
+        '\t\tkey = key + "|" + r.Header.Get("Authorization")',
+        "\t\tnow := time.Now()",
+        "\t\tmu.Lock()",
+        "\t\tb, ok := buckets[key]",
+        "\t\tif !ok || now.After(b.resetAt) {",
+        "\t\t\tb = &throttleBucket{count: 0, resetAt: now.Add(time.Duration(decaySeconds) * time.Second)}",
+        "\t\t\tbuckets[key] = b",
+        "\t\t}",
+        "\t\tb.count++",
+        "\t\tcnt := b.count",
+        "\t\tresetAt := b.resetAt",
+        "\t\tmu.Unlock()",
+        "\t\tif cnt > limit {",
+        "\t\t\tretryAfter := int64(time.Until(resetAt).Seconds()) + 1",
+        "\t\t\tif retryAfter < 1 { retryAfter = 1 }",
+        '\t\t\treturn web.JSON(map[string]string{"message": "Too Many Attempts."}).WithStatus(429).WithHeader("Retry-After", strconv.FormatInt(retryAfter, 10)).WithHeader("X-RateLimit-Limit", strconv.FormatInt(limit, 10)).WithHeader("X-RateLimit-Remaining", "0")',
+        "\t\t}",
+        "\t\tremaining := limit - cnt",
+        "\t\tif remaining < 0 { remaining = 0 }",
+        '\t\treturn next(r).WithHeader("X-RateLimit-Limit", strconv.FormatInt(limit, 10)).WithHeader("X-RateLimit-Remaining", strconv.FormatInt(remaining, 10))',
+        "\t})",
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _emit_go_storage_handler(_write) -> None:
+    """M89: Emit path-traversal-guarded public storage & file download Go handler."""
+    lines = [
+        "package storage_compat",
+        "",
+        "import (",
+        '\t"os"',
+        '\t"path/filepath"',
+        '\t"strings"',
+        "",
+        '\t"go.laravel.com/web"',
+        ")",
+        "",
+        "func publicStorageRoot() string {",
+        '\tif root := strings.TrimSpace(os.Getenv("STORAGE_PUBLIC_ROOT")); root != "" {',
+        "\t\treturn root",
+        "\t}",
+        '\treturn filepath.Join("storage", "app", "public")',
+        "}",
+        "",
+        "func resolveSafePath(rel string) (string, bool) {",
+        '\tcleaned := filepath.Clean("/" + strings.TrimSpace(rel))',
+        '\ttrimmed := strings.TrimPrefix(cleaned, "/")',
+        '\tif trimmed == "" || trimmed == "." || strings.Contains(trimmed, "..") {',
+        '\t\treturn "", false',
+        "\t}",
+        "\troot, err := filepath.Abs(publicStorageRoot())",
+        "\tif err != nil {",
+        '\t\treturn "", false',
+        "\t}",
+        "\tfull := filepath.Join(root, trimmed)",
+        "\trelCheck, err := filepath.Rel(root, full)",
+        '\tif err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {',
+        '\t\treturn "", false',
+        "\t}",
+        "\tinfo, err := os.Stat(full)",
+        "\tif err != nil || info.IsDir() {",
+        '\t\treturn "", false',
+        "\t}",
+        "\treturn full, true",
+        "}",
+        "",
+        "func ServePublic(r *web.Request) *web.Response {",
+        '\tfull, ok := resolveSafePath(r.PathValue("path"))',
+        "\tif !ok {",
+        '\t\treturn web.JSON(map[string]string{"message": "Not Found."}).WithStatus(404)',
+        "\t}",
+        "\treturn web.File(full)",
+        "}",
+        "",
+        "func DownloadPublic(r *web.Request) *web.Response {",
+        '\tfull, ok := resolveSafePath(r.PathValue("path"))',
+        "\tif !ok {",
+        '\t\treturn web.JSON(map[string]string{"message": "Not Found."}).WithStatus(404)',
+        "\t}",
+        "\treturn web.Download(full, filepath.Base(full))",
+        "}",
+    ]
+    _write("handlers/storage_compat/storage_compat.go", "\n".join(lines) + "\n")
+
+
+def _rust_authz_fn_name(rules_t: tuple[str, ...]) -> str:
+    joined = "_".join(rules_t)
+    slug = re.sub(r"[^a-z0-9]+", "_", joined.lower()).strip("_") or "default"
+    return f"require_rbac_{slug[:48]}"
+
+
+def _rbac_rust_source(eff_tables: dict[str, Any], rule_groups: list[tuple[str, ...]]) -> str:
+    """M88: Generate Rust RBAC middleware supporting Spatie tables, users.role, and Sanctum abilities."""
+    has_spatie = "roles" in eff_tables and "model_has_roles" in eff_tables
+    has_spatie_perms = has_spatie and "permissions" in eff_tables and "role_has_permissions" in eff_tables
+    has_user_role = "role" in ((eff_tables.get("users") or {}).get("columns") or {})
+    role_fetch: list[str] = ["        let uid = tok_row.tokenable_id;"]
+    if has_spatie:
+        role_fetch.extend([
+            '        let role_rows: Vec<(String,)> = db::query!("SELECT r.name FROM roles r INNER JOIN model_has_roles mhr ON mhr.role_id = r.id WHERE mhr.model_id = {uid}").select_all_as().await.unwrap_or_default();',
+            "        for (r_name,) in role_rows { granted.push(r_name); }",
+        ])
+        if has_spatie_perms:
+            role_fetch.extend([
+                '        let perm_rows: Vec<(String,)> = db::query!("SELECT p.name FROM permissions p INNER JOIN role_has_permissions rhp ON rhp.permission_id = p.id INNER JOIN model_has_roles mhr ON mhr.role_id = rhp.role_id WHERE mhr.model_id = {uid}").select_all_as().await.unwrap_or_default();',
+                "        for (p_name,) in perm_rows { granted.push(p_name); }",
+            ])
+    elif has_user_role:
+        role_fetch.extend([
+            '        let u_role: Option<String> = db::query!("SELECT role FROM users WHERE id = {uid} LIMIT 1").scalar().await.unwrap_or(None);',
+            "        if let Some(rn) = u_role.filter(|s| !s.trim().is_empty()) { granted.push(rn.trim().to_string()); }",
+        ])
+    else:
+        role_fetch.extend([
+            "        let _ = uid;",
+            "        granted.extend(ab_list.iter().cloned());",
+        ])
+
+    wrapper_blocks: list[str] = []
+    seen_fns: set[str] = set()
+    for grp in rule_groups:
+        fn_name = _rust_authz_fn_name(grp)
+        if fn_name in seen_fns:
+            continue
+        seen_fns.add(fn_name)
+        req_lit = ", ".join(_go_escape(r) for r in grp)
+        wrapper_blocks.extend([
+            "#[middleware]",
+            f"pub async fn {fn_name}(request: Request, next: Next) -> laravel::Result<Response> {{",
+            f"    if let Some(err_resp) = check_rbac(&request, &[{req_lit}]).await? {{",
+            "        return Ok(err_resp);",
+            "    }",
+            "    Ok(next.run(request).await)",
+            "}",
+            "",
+        ])
+    if not wrapper_blocks:
+        wrapper_blocks = [
+            "#[middleware]",
+            "pub async fn require_rbac_default(request: Request, next: Next) -> laravel::Result<Response> {",
+            "    if let Some(err_resp) = check_rbac(&request, &[]).await? {",
+            "        return Ok(err_resp);",
+            "    }",
+            "    Ok(next.run(request).await)",
+            "}",
+            "",
+        ]
+
+    lines = [
+        "use laravel::db;",
+        "use laravel::http::{Next, Request, Response, middleware};",
+        "use laravel::prelude::*;",
+        "",
+        "use crate::http::middleware::sanctum::check_sanctum_token;",
+        "",
+        "#[derive(db::FromRow)]",
+        "struct RbacTokenRow {",
+        "    tokenable_id: i64,",
+        "    abilities: Option<String>,",
+        "}",
+        "",
+        "fn normalize_alts(expr: &str) -> Vec<&str> {",
+        "    let mut clean = expr;",
+        '    for pref in ["role_or_permission:", "permission:", "role:", "can:"] {',
+        "        if let Some(rest) = clean.strip_prefix(pref) { clean = rest; break; }",
+        "    }",
+        "    clean.split('|').map(str::trim).filter(|s| !s.is_empty()).collect()",
+        "}",
+        "",
+        "fn forbidden_rbac() -> Response {",
+        '    (StatusCode::FORBIDDEN, Json(serde_json::json!({ "message": "This action is unauthorized." }))).into_response()',
+        "}",
+        "",
+        "pub async fn check_rbac(request: &Request, required: &[&str]) -> laravel::Result<Option<Response>> {",
+        "    if let Some(err_resp) = check_sanctum_token(request, &[]).await? {",
+        "        return Ok(Some(err_resp));",
+        "    }",
+        "    if required.is_empty() {",
+        "        return Ok(None);",
+        "    }",
+        '    let raw = request.header("authorization").unwrap_or("").trim();',
+        '    let token = raw.strip_prefix("Bearer ").map(str::trim).unwrap_or("");',
+        "    let Some((id_str, _)) = token.split_once('|') else { return Ok(Some(forbidden_rbac())); };",
+        "    let Ok(token_id) = id_str.parse::<i64>() else { return Ok(Some(forbidden_rbac())); };",
+        '    let row: Option<RbacTokenRow> = db::query!("SELECT tokenable_id, abilities FROM personal_access_tokens WHERE id = {token_id} LIMIT 1").select_one_as().await?;',
+        "    let Some(tok_row) = row else { return Ok(Some(forbidden_rbac())); };",
+        '    let ab_list: Vec<String> = tok_row.abilities.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();',
+        "    let mut granted: Vec<String> = Vec::new();",
+        *role_fetch,
+        '    if !granted.iter().any(|g| g == "*") {',
+        "        for req_expr in required {",
+        "            let alts = normalize_alts(req_expr);",
+        "            if !alts.iter().any(|a| granted.iter().any(|g| g == a) || ab_list.iter().any(|ab| ab == a)) {",
+        "                return Ok(Some(forbidden_rbac()));",
+        "            }",
+        "        }",
+        "    }",
+        "    Ok(None)",
+        "}",
+        "",
+        *wrapper_blocks,
+    ]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _throttle_rust_source(default_limit: int, default_window_secs: int) -> str:
+    """M88: Generate Rust rate-limiting middleware matching Laravel 429 JSON and X-RateLimit-* headers."""
+    lim = max(1, int(default_limit))
+    win = max(1, int(default_window_secs))
+    lines = [
+        "use std::collections::HashMap;",
+        "use std::sync::{Mutex, OnceLock};",
+        "use std::time::{Duration, Instant};",
+        "",
+        "use laravel::http::{Next, Request, Response, middleware};",
+        "use laravel::prelude::*;",
+        "use serde_json::json;",
+        "",
+        "static BUCKETS: OnceLock<Mutex<HashMap<String, (u64, Instant)>>> = OnceLock::new();",
+        "",
+        "#[middleware]",
+        "pub async fn throttle_api(request: Request, next: Next) -> Response {",
+        f'    let limit: u64 = std::env::var("RATE_LIMIT_MAX").ok().and_then(|s| s.trim().parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or({lim});',
+        f"    let decay = Duration::from_secs({win});",
+        '    let key = format!("{}|{}", request.header("x-forwarded-for").unwrap_or("global"), request.header("authorization").unwrap_or(""));',
+        "    let now = Instant::now();",
+        "    let map = BUCKETS.get_or_init(|| Mutex::new(HashMap::new()));",
+        "    let (cnt, reset_at) = {",
+        "        let mut guard = map.lock().expect(\"throttle lock poisoned\");",
+        "        let entry = guard.entry(key).or_insert((0, now + decay));",
+        "        if now >= entry.1 {",
+        "            *entry = (0, now + decay);",
+        "        }",
+        "        entry.0 = entry.0.saturating_add(1);",
+        "        (entry.0, entry.1)",
+        "    };",
+        "    if cnt > limit {",
+        "        let retry = reset_at.saturating_duration_since(now).as_secs().saturating_add(1);",
+        '        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "message": "Too Many Attempts." })))',
+        "            .into_response()",
+        '            .with_header("retry-after", retry.to_string())',
+        '            .with_header("x-ratelimit-limit", limit.to_string())',
+        '            .with_header("x-ratelimit-remaining", "0");',
+        "    }",
+        "    let remaining = limit.saturating_sub(cnt);",
+        "    next.run(request)",
+        "        .await",
+        '        .with_header("x-ratelimit-limit", limit.to_string())',
+        '        .with_header("x-ratelimit-remaining", remaining.to_string())',
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _emit_rust_storage_handler(_write) -> None:
+    """M89: Emit path-traversal-guarded Rust public storage & download handler."""
+    lines = [
+        "use std::path::{Component, Path, PathBuf};",
+        "",
+        "use laravel::http::File;",
+        "use laravel::prelude::*;",
+        "use serde_json::json;",
+        "",
+        "fn resolve_safe_path(rel: &str) -> Option<PathBuf> {",
+        "    let trimmed = rel.trim();",
+        "    if trimmed.is_empty() { return None; }",
+        "    let mut clean_parts = PathBuf::new();",
+        "    for comp in Path::new(trimmed).components() {",
+        "        match comp {",
+        "            Component::Normal(seg) => clean_parts.push(seg),",
+        "            Component::CurDir => {},",
+        "            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,",
+        "        }",
+        "    }",
+        "    if clean_parts.as_os_str().is_empty() { return None; }",
+        '    let root = std::env::var("STORAGE_PUBLIC_ROOT").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("storage/app/public"));',
+        "    let full = root.join(&clean_parts);",
+        "    full.is_file().then_some(full)",
+        "}",
+        "",
+        "pub async fn serve_public(Params(path): Params<String>) -> Response {",
+        "    let Some(full) = resolve_safe_path(&path) else {",
+        '        return (StatusCode::NOT_FOUND, Json(json!({ "message": "Not Found." }))).into_response();',
+        "    };",
+        "    File::new(full).into_response()",
+        "}",
+        "",
+        "pub async fn download_public(Params(path): Params<String>) -> Response {",
+        "    let Some(full) = resolve_safe_path(&path) else {",
+        '        return (StatusCode::NOT_FOUND, Json(json!({ "message": "Not Found." }))).into_response();',
+        "    };",
+        "    File::download(full).into_response()",
+        "}",
+    ]
+    _write("src/http/handlers/storage_compat.rs", "\n".join(lines) + "\n")
 
 
 def _emit_sanctum_rust(_write, *, existing_root: Path) -> None:

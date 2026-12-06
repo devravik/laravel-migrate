@@ -362,11 +362,14 @@ def _render_env_example(
     storage_disks: list[str] | None = None,
     has_broadcast: bool = False,
     has_webhooks: bool = False,
+    app_timezone: str = "UTC",
+    cors_origins: list[str] | None = None,
 ) -> str:
     extra_keys: set[str] = {
         "APP_ENV",
         "APP_KEY",
         "APP_PORT",
+        "APP_TIMEZONE",
         "DB_CONNECTION",
         "DB_HOST",
         "DB_PORT",
@@ -376,6 +379,7 @@ def _render_env_example(
         "LOG_CHANNEL",
         "LOG_LEVEL",
         "REDIS_URL",
+        "TRUSTED_PROXIES",
     }
     if storage_disks and any(d != "local" for d in storage_disks):
         extra_keys.update({"FILESYSTEM_DISK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_DEFAULT_REGION", "AWS_BUCKET"})
@@ -383,6 +387,8 @@ def _render_env_example(
         extra_keys.update({"BROADCAST_CONNECTION", "REVERB_APP_KEY", "REVERB_APP_SECRET"})
     if has_webhooks:
         extra_keys.add("WEBHOOK_SIGNING_SECRET")
+    if cors_origins:
+        extra_keys.add("CORS_ALLOWED_ORIGINS")
     keys = sorted(set(env_keys) | extra_keys)
     lines: list[str] = ["# Production environment contract (populate via secret manager; never commit real secrets)"]
     default_db_port = "3306" if db_driver in ("mysql", "mariadb") else ("5432" if db_driver in ("pgsql", "postgres", "postgresql") else "")
@@ -391,6 +397,12 @@ def _render_env_example(
             lines.append("APP_ENV=production")
         elif k == "APP_PORT":
             lines.append("APP_PORT=8080")
+        elif k == "APP_TIMEZONE":
+            lines.append(f"APP_TIMEZONE={app_timezone or 'UTC'}")
+        elif k == "TRUSTED_PROXIES":
+            lines.append("TRUSTED_PROXIES=*")
+        elif k == "CORS_ALLOWED_ORIGINS":
+            lines.append(f"CORS_ALLOWED_ORIGINS={','.join(str(o) for o in (cors_origins or []))}")
         elif k == "DB_CONNECTION":
             lines.append(f"DB_CONNECTION={db_driver}")
         elif k == "DB_HOST":
@@ -545,7 +557,8 @@ def _render_gateway_nginx_conf(
         "upstream rust_backend { server " + rust_upstream + "; }\n\n"
         "server {\n"
         "    listen 8080;\n"
-        "    server_name _;\n\n"
+        "    server_name _;\n"
+        "    client_max_body_size 50m;\n\n"
         "    include /etc/nginx/conf.d/active-backend.conf;\n"
         "    set $resolved_backend $active_backend;\n"
         "    if ($override_backend != \"\") {\n"
@@ -563,6 +576,7 @@ def _render_gateway_nginx_conf(
         "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
         "        proxy_set_header X-Forwarded-Proto $scheme;\n"
         "        proxy_set_header X-Forwarded-Host $http_host;\n"
+        "        proxy_set_header X-Forwarded-Prefix $http_x_forwarded_prefix;\n"
         "        proxy_set_header Upgrade $http_upgrade;\n"
         "        proxy_set_header Connection $http_connection;\n"
         "        proxy_buffering off;\n"
@@ -776,6 +790,11 @@ def generate_deployment_artifacts(
         or "redis" in " ".join(env_keys).lower()
     )
 
+    cfg_pol = (inv or {}).get("config_policies") or {}
+    cors_pol = cfg_pol.get("cors_policy") or {}
+    app_timezone = str(cfg_pol.get("app_timezone") or "UTC")
+    cors_origins = [str(o) for o in (cors_pol.get("allowed_origins") or []) if str(o).strip()]
+
     root_dir = target_dir.resolve()
     dep_dir = root_dir / "deployment"
     files_to_write: dict[str, str] = {
@@ -793,6 +812,8 @@ def generate_deployment_artifacts(
             storage_disks=storage_disks,
             has_broadcast=has_broadcast,
             has_webhooks=has_webhooks,
+            app_timezone=app_timezone,
+            cors_origins=cors_origins,
         ),
         f"service/{app_name}.service": (
             "[Unit]\n"

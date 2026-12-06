@@ -1001,3 +1001,65 @@ Senior Laravel production review of remaining practical gaps when migrating mult
   - `tests/test_toolchain_go_legacy_crud_compile.py`
   - `tests/test_toolchain_rust_legacy_crud_compile.py`
 - **Acceptance Criteria**: Dedicated offline unit tests plus live `go build ./...`, `go vet ./...`, and `cargo check --tests` checks verify every M82–M85 capability end-to-end with zero skipped or failed tests.
+
+---
+
+## Phase 14 — Deep Legacy Monolith, Authorization/Throttling, Storage, Serializer & Cutover Fidelity (`M87–M91`)
+
+Second-pass battle-tested Laravel architect audit addressing real-world Laravel 5–11 monolith/SPA/API edge cases that still cause silent production regressions after switching customers from PHP to Go & Rust:
+
+### 97. M87 — P0: Legacy `app/` Model Discovery, Resource `only/except`, `withoutWrapping`, Policies & `app.timezone` (`audit_laravel.py`)
+- **Status**: `[x]` Implemented (`engine/source-analysis/audit_laravel.py`)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+- **Practical Gaps Identified**:
+  - `inspect_requests_and_policies()` scans only `app/Models/*.php`, missing all models in older Laravel 5/6/7 projects where `User.php` / `Order.php` / `Invoice.php` live directly under `app/`. Also omits legacy `$dates` array properties alongside `$casts`.
+  - `inspect_routes_static()` expands all 5/7 actions for `Route::resource` / `Route::apiResource` even when `->only([...])` or `->except([...])` explicitly restricts them, and ignores nested `customers.orders` dotted resource names.
+  - `app/Providers/*ServiceProvider.php` is not scanned for `JsonResource::withoutWrapping()`, `Gate::policy(Model::class, Policy::class)`, or `Schema::defaultStringLength(...)`.
+  - `config/app.php` `timezone` and `locale` / `fallback_locale` are omitted, risking silent UTC vs local timezone shifts.
+- **Acceptance Criteria**: Accurately discovers top-level `app/*.php` Eloquent models + `$dates`, enforces `->only()`/`->except()` on resource routes, extracts `withoutWrapping`/`Gate::policy` bindings, and records `app_timezone`/`app_locale` from `config/app.php`.
+
+### 98. M88 — P0: Real RBAC/Rate-Limit Middleware, `/sanctum/csrf-cookie` & `JsonResource` Wire Projections (`scaffold_target.py`)
+- **Status**: `[x]` Implemented (`engine/target-adapters/scaffold_target.py`)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/target-adapters/scaffold_target.py`
+- **Practical Gaps Identified**:
+  - Generated policy files return hardcoded `true`, and `role:` / `permission:` / `can:` / `throttle:` middleware on audited routes receive zero middleware enforcement in Go or Rust (exposing admin routes as `200` instead of `403` and omitting `429 Retry-After` + `X-RateLimit-*`).
+  - SPAs using stateful Sanctum (`sanctum_stateful_configured` / `cors_supports_credentials`) lack `/sanctum/csrf-cookie` (`204` setting `XSRF-TOKEN` `SameSite=Lax`).
+  - Models with explicit `JsonResource` `wire_keys` or `JsonResource::withoutWrapping()` don't emit wire-projection helpers or honor unwrapped payloads.
+- **Acceptance Criteria**: Generates compilable Go & Rust `rbac` (`403` `{message}`) and `throttle` (`429` `Retry-After` + `X-RateLimit-*`) middleware wired onto matching routes, `/sanctum/csrf-cookie` when stateful SPA cookies are configured, and `JsonResource` `wire_keys` projection helpers + `withoutWrapping` handling.
+
+### 99. M89 — P1: Safe Storage/Signed-Download Handlers & Reverse-Proxy Trusted Config (`scaffold_target.py`, `generator.py`)
+- **Status**: `[x]` Implemented (`engine/target-adapters/scaffold_target.py`, `engine/deployment-generator/generator.py`)
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `engine/target-adapters/scaffold_target.py`
+  - `engine/deployment-generator/generator.py`
+- **Practical Gaps Identified**:
+  - Apps using `public` storage disks, file downloads, or `URL::temporarySignedRoute` emit no path-traversal-guarded storage download/serving handlers in Go or Rust.
+  - `generator.py` `nginx.conf` omits `client_max_body_size` and `X-Forwarded-Prefix`, and `production.env.example` omits `APP_TIMEZONE` and `TRUSTED_PROXIES` parity variables.
+- **Acceptance Criteria**: Generates path-traversal-safe Go & Rust storage download helpers + `/storage/{path}` routes when storage/downloads are audited; adds `client_max_body_size`, `X-Forwarded-Prefix`, `APP_TIMEZONE`, and `TRUSTED_PROXIES` to deployment artifacts cleanly.
+
+### 100. M90 — P1: Query Arrays (`doseq`), `204` Empty Body, `set_unordered` Normalization & PG Sequence Resync (`contracts.py`, `runner.py`, `compare_database.py`)
+- **Status**: `[x]` Implemented (`engine/contract-store/contracts.py`, `engine/differential-runner/runner.py`, `engine/database-comparator/compare_database.py`)
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `engine/contract-store/contracts.py`
+  - `engine/differential-runner/runner.py`
+  - `engine/database-comparator/compare_database.py`
+- **Practical Gaps Identified**:
+  - `HttpSessionClient` encodes list query parameters via flat `urlencode` instead of `doseq=True`, breaking PHP `status[]=a&status[]=b` filters.
+  - `runner.py` does not verify empty bodies on `204 No Content` responses and lacks a `set_unordered` field policy for unordered JSON arrays (tags, roles).
+  - `compare_database.py` detects PostgreSQL sequence skew but provides no deterministic `setval(pg_get_serial_sequence(...))` resync SQL generator for cutover runbooks.
+- **Acceptance Criteria**: List query encoding (`doseq=True`), `204` zero-body assertions, `set_unordered` diffing, and PostgreSQL sequence resync SQL generation all pass unit tests.
+
+### 101. M91 — P1: Deep Monolith & Cutover Toolchain Verification (`tests/`)
+- **Status**: `[x]` Implemented (`tests/test_practical_legacy_parity.py`, `tests/test_toolchain_go_legacy_crud_compile.py`, `tests/test_toolchain_rust_legacy_crud_compile.py`)
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `tests/test_practical_legacy_parity.py`
+  - `tests/test_toolchain_go_legacy_crud_compile.py`
+  - `tests/test_toolchain_rust_legacy_crud_compile.py`
+- **Acceptance Criteria**: Offline tests and live Go (`go build ./...`, `go vet ./...`) + Rust (`cargo check --tests`) compilation verify every M87–M90 capability cleanly with zero failures or skips.

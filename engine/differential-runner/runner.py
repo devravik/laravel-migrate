@@ -176,6 +176,15 @@ def _diff_laravel_values(
             elif int(dt_exp.timestamp()) != int(dt_act.timestamp()):
                 diffs.append(f"{path}: ISO-8601 instant mismatch: expected {expected!r}, got {actual!r}")
             return diffs
+        if mode == "set_unordered":
+            if not isinstance(expected, list) or not isinstance(actual, list):
+                diffs.append(f"{path}: 'set_unordered' policy requires JSON arrays (got {type(expected).__name__} vs {type(actual).__name__})")
+                return diffs
+            exp_sorted = sorted(json.dumps(x, sort_keys=True) for x in expected)
+            act_sorted = sorted(json.dumps(x, sort_keys=True) for x in actual)
+            if exp_sorted != act_sorted:
+                diffs.append(f"{path}: unordered set mismatch: expected {expected!r}, got {actual!r}")
+            return diffs
 
     if type(expected) is bool or type(actual) is bool:
         if expected is not actual:
@@ -233,6 +242,10 @@ def evaluate_response(
             mismatches.append(f"status mismatch: expected one of {allowed_statuses}, got {actual_status}")
     elif actual_status != expected_status:
         mismatches.append(f"status mismatch: expected {expected_status}, got {actual_status}")
+
+    body_bytes_len = actual_byte_length if actual_byte_length is not None else len(actual_body.encode("utf-8"))
+    if actual_status == 204 and body_bytes_len > 0:
+        mismatches.append(f"204 No Content response must have an empty body (got {body_bytes_len} bytes)")
 
     expected_redirect = expected_resp.get("redirect_location")
     if expected_redirect is not None:

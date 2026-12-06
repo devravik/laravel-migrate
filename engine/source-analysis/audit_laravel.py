@@ -626,8 +626,26 @@ def inspect_routes_static(
 
             if method_l in ("resource", "apiresource"):
                 actions = API_RESOURCE_ACTIONS if method_l == "apiresource" else RESOURCE_ACTIONS
-                base_uri = _join_uri(full_prefix, raw_uri)
+                only_m = re.search(r"->only\s*\(\s*(\[[^\]]+\]|['\"][^'\"]+['\"])\s*\)", stmt_tail, re.DOTALL)
+                exc_m = re.search(r"->except\s*\(\s*(\[[^\]]+\]|['\"][^'\"]+['\"])\s*\)", stmt_tail, re.DOTALL)
+                only_actions = set(re.findall(r"['\"]([^'\"]+)['\"]", only_m.group(1))) if only_m else set()
+                except_actions = set(re.findall(r"['\"]([^'\"]+)['\"]", exc_m.group(1))) if exc_m else set()
+                raw_segs = [s.strip() for s in raw_uri.split(".") if s.strip()]
+                if len(raw_segs) > 1:
+                    nested_parts: list[str] = []
+                    for seg_i, seg in enumerate(raw_segs):
+                        nested_parts.append(seg)
+                        if seg_i < len(raw_segs) - 1:
+                            param_n = seg[:-1] if seg.endswith("s") and len(seg) > 1 else seg
+                            nested_parts.append(f"{{{param_n}}}")
+                    base_uri = _join_uri(full_prefix, "/".join(nested_parts))
+                else:
+                    base_uri = _join_uri(full_prefix, raw_uri)
                 for http_m, suffix, action_name in actions:
+                    if only_actions and action_name not in only_actions:
+                        continue
+                    if action_name in except_actions:
+                        continue
                     c_hint = f"{controller_hint.split('@')[0]}@{action_name}" if controller_hint else None
                     merged_mw = _merge_controller_middleware_for_route(active_mw, c_hint, controller_actions)
                     entry: dict[str, Any] = {
@@ -822,13 +840,32 @@ def inspect_requests_and_policies(
         if methods:
             policy_abilities[rel] = methods
 
+    model_candidates = list(_list_php_files(source_dir, "app/Models"))
+    app_root = source_dir / "app"
+    if app_root.is_dir():
+        for p in sorted(app_root.glob("*.php")):
+            if not p.is_file():
+                continue
+            rel_m = p.relative_to(source_dir).as_posix()
+            if rel_m in model_candidates:
+                continue
+            txt_m = _read_text(p)
+            if re.search(
+                r"\bextends\s+(?:[A-Za-z0-9_\\]+\\)?(?:Model|Authenticatable|Pivot)\b|\buse\s+(?:SoftDeletes|HasFactory|HasApiTokens)\b|\$fillable\s*=|\$table\s*=",
+                txt_m,
+            ):
+                model_candidates.append(rel_m)
+
     model_details: dict[str, Any] = {}
-    for rel in _list_php_files(source_dir, "app/Models"):
+    for rel in sorted(set(model_candidates)):
         text = _read_text(source_dir / rel)
         tbl_m = MODEL_TABLE_RE.search(text)
         casts_m = MODEL_CASTS_RE.search(text)
         fillable = _extract_php_string_list(text, "fillable")
+        dates_prop = _extract_php_string_list(text, "dates")
         casts = {k: v.strip().strip("'\"") for k, v in RULE_ENTRY_RE.findall(casts_m.group(1))} if casts_m else {}
+        for d_col in dates_prop:
+            casts.setdefault(d_col, "datetime")
         if "HasUuids" in text:
             key_strategy = "uuid"
         elif "HasUlids" in text:
@@ -860,6 +897,7 @@ def inspect_requests_and_policies(
             "fillable": fillable,
             "guarded": _extract_php_string_list(text, "guarded"),
             "casts": casts,
+            "dates": dates_prop,
             "hidden": _extract_php_string_list(text, "hidden"),
             "visible": _extract_php_string_list(text, "visible"),
             "appends": _extract_php_string_list(text, "appends"),
@@ -1289,6 +1327,7 @@ def inspect_config_frontend_and_queries(
     npm_deps = (packages.get("npm") or {}).get("dependencies") or {}
 
     # 1. Config files
+    app_cfg_text = _read_text(source_dir / "config" / "app.php") if (source_dir / "config" / "app.php").is_file() else ""
     auth_text = _read_text(source_dir / "config" / "auth.php") if (source_dir / "config" / "auth.php").is_file() else ""
     queue_text = _read_text(source_dir / "config" / "queue.php") if (source_dir / "config" / "queue.php").is_file() else ""
     cors_text = _read_text(source_dir / "config" / "cors.php") if (source_dir / "config" / "cors.php").is_file() else ""
@@ -1332,6 +1371,23 @@ def inspect_config_frontend_and_queries(
         "exposed_headers": _extract_cors_list("exposed_headers"),
     }
 
+    tz_m = re.search(r"['\"]timezone['\"]\s*=>\s*(?:env\([^,]+,\s*)?['\"]([^'\"]+)['\"]", app_cfg_text)
+    loc_m = re.search(r"['\"]locale['\"]\s*=>\s*(?:env\([^,]+,\s*)?['\"]([^'\"]+)['\"]", app_cfg_text)
+    fb_loc_m = re.search(r"['\"]fallback_locale['\"]\s*=>\s*(?:env\([^,]+,\s*)?['\"]([^'\"]+)['\"]", app_cfg_text)
+
+    json_without_wrapping = False
+    policy_mappings: dict[str, str] = {}
+    default_string_len: int | None = None
+    for p_rel in _list_php_files(source_dir, "app/Providers"):
+        p_txt = _read_text(source_dir / p_rel)
+        if "withoutWrapping" in p_txt:
+            json_without_wrapping = True
+        for gp_m in re.finditer(r"Gate::policy\s*\(\s*([A-Za-z0-9_\\]+)::class\s*,\s*([A-Za-z0-9_\\]+)::class\s*\)", p_txt):
+            policy_mappings[gp_m.group(1).split("\\")[-1]] = gp_m.group(2).split("\\")[-1]
+        sl_m = re.search(r"Schema::defaultStringLength\s*\(\s*(\d+)\s*\)", p_txt)
+        if sl_m:
+            default_string_len = int(sl_m.group(1))
+
     config_policies = {
         "auth_guards": _extract_array_keys(auth_text, "guards"),
         "queue_connections": _extract_array_keys(queue_text, "connections"),
@@ -1343,6 +1399,12 @@ def inspect_config_frontend_and_queries(
         "external_services": services_configured,
         "http_kernel_present": bool(kernel_text),
         "middleware_aliases": kernel_aliases,
+        "app_timezone": tz_m.group(1) if tz_m else "UTC",
+        "app_locale": loc_m.group(1) if loc_m else "en",
+        "app_fallback_locale": fb_loc_m.group(1) if fb_loc_m else "en",
+        "json_without_wrapping": json_without_wrapping,
+        "policy_mappings": policy_mappings,
+        "default_string_length": default_string_len,
     }
 
     # 2. Bootstrap & Rate Limiters
@@ -2787,7 +2849,7 @@ def audit_laravel_app(
         "resources": [r["file"] for r in resource_details],
         "resource_details": resource_details,
         "middleware": _list_php_files(src, "app/Http/Middleware"),
-        "models": _list_php_files(src, "app/Models"),
+        "models": sorted(set(_list_php_files(src, "app/Models") + list(model_details.keys()))),
         "model_details": model_details,
         "policies": _list_php_files(src, "app/Policies"),
         "policy_abilities": policy_abilities,

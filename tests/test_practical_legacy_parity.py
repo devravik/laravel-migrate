@@ -30,6 +30,7 @@ pkg_mod = _load("m74_pkg", "engine/source-analysis/package_advisor.py")
 db_mod = _load("m75_db", "engine/database-comparator/compare_database.py")
 scaffold_mod = _load("m76_scaffold", "engine/target-adapters/scaffold_target.py")
 sec_mod = _load("m85_sec", "engine/target-adapters/security_scan.py")
+deploy_mod = _load("m89_deploy", "engine/deployment-generator/generator.py")
 capture_mod = _load("m77_capture", "engine/behaviour-capture/capture.py")
 runner_mod = _load("m77_runner", "engine/differential-runner/runner.py")
 state_mod = _load("m78_state", "engine/checkpoint-manager/state_manager.py")
@@ -766,6 +767,193 @@ return new class extends Migration {
             sec_bad = sec_mod.scan_target(go_dir, "go", audit_inventory_json=audit_dir / "inventory.json")
             self.assertFalse(sec_bad["passed"])
             self.assertTrue(any(f["rule"] == "wildcard_cors_with_credentials" for f in sec_bad["blocking_findings"]))
+
+    def test_m87_to_m90_legacy_models_rbac_throttle_csrf_storage_resources_and_db_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_dir = ws / "legacy-php"
+            _write_rich_legacy_app(php_dir)
+            for d in ("app/Providers", "app/Http/Resources", "config"):
+                (php_dir / d).mkdir(parents=True, exist_ok=True)
+
+            # M87: Legacy Laravel 5/6/7 top-level app/Account.php with $dates & SoftDeletes
+            (php_dir / "app" / "Account.php").write_text(
+                "<?php\nnamespace App;\nuse Illuminate\\Database\\Eloquent\\Model;\nuse Illuminate\\Database\\Eloquent\\SoftDeletes;\n"
+                "class Account extends Model {\n  use SoftDeletes;\n  protected $table = 'accounts';\n  protected $dates = ['verified_at'];\n}\n",
+                encoding="utf-8",
+            )
+            (php_dir / "app" / "Providers" / "AppServiceProvider.php").write_text(
+                "<?php\nnamespace App\\Providers;\nuse Illuminate\\Http\\Resources\\Json\\JsonResource;\nuse Illuminate\\Support\\Facades\\Gate;\nuse Illuminate\\Support\\Facades\\Schema;\nuse Illuminate\\Support\\ServiceProvider;\n"
+                "class AppServiceProvider extends ServiceProvider {\n  public function boot(): void {\n    JsonResource::withoutWrapping();\n    Gate::policy(Account::class, AccountPolicy::class);\n    Schema::defaultStringLength(191);\n  }\n}\n",
+                encoding="utf-8",
+            )
+            (php_dir / "config" / "app.php").write_text(
+                "<?php\nreturn ['timezone' => 'Asia/Kolkata', 'locale' => 'fr', 'fallback_locale' => 'en'];\n",
+                encoding="utf-8",
+            )
+            (php_dir / "config" / "cors.php").write_text(
+                "<?php\nreturn ['allowed_origins' => ['https://spa.example.com'], 'supports_credentials' => true];\n",
+                encoding="utf-8",
+            )
+            (php_dir / "config" / "sanctum.php").write_text(
+                "<?php\nreturn ['stateful' => ['localhost', 'spa.example.com']];\n",
+                encoding="utf-8",
+            )
+            (php_dir / "config" / "filesystems.php").write_text(
+                "<?php\nreturn ['default' => 'public', 'disks' => ['local' => [], 'public' => ['driver' => 'local']]];\n",
+                encoding="utf-8",
+            )
+            (php_dir / "app" / "Http" / "Resources" / "InvoiceResource.php").write_text(
+                "<?php\nnamespace App\\Http\\Resources;\nuse Illuminate\\Http\\Resources\\Json\\JsonResource;\n"
+                "class InvoiceResource extends JsonResource {\n  public function toArray($request): array {\n    return ['id' => $this->id, 'slug' => $this->slug, 'amount' => $this->amount];\n  }\n}\n",
+                encoding="utf-8",
+            )
+            (php_dir / "app" / "Http" / "Controllers" / "InvoiceController.php").write_text(
+                "<?php\nnamespace App\\Http\\Controllers;\nuse Illuminate\\Http\\Request;\nuse Illuminate\\Support\\Facades\\Storage;\n"
+                "class InvoiceController extends Controller {\n"
+                "  public function index(Request $request) { return InvoiceResource::collection(Invoice::query()->orderBy('id')->get()); }\n"
+                "  public function download($id) { return Storage::disk('public')->download('invoices/' . $id . '.pdf'); }\n"
+                "  public function restore($id) { return Invoice::withTrashed()->findOrFail($id); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (php_dir / "routes" / "api.php").write_text(
+                "<?php\nuse App\\Http\\Controllers\\InvoiceController;\nuse Illuminate\\Support\\Facades\\Route;\n"
+                "Route::middleware(['throttle:30,1'])->group(function () {\n"
+                "  Route::apiResource('invoices', InvoiceController::class)->except(['destroy'])->middleware(['auth:sanctum', 'role:admin|manager']);\n"
+                "  Route::apiResource('customers.orders', OrderController::class)->only(['index', 'show']);\n"
+                "});\n",
+                encoding="utf-8",
+            )
+
+            audit_dir = ws / ".laravel-migrate" / "audit"
+            inv = audit_mod.audit_laravel_app(php_dir, audit_dir)["inventory"]
+
+            # M87 checks
+            self.assertIn("app/Account.php", inv["models"])
+            acc_meta = inv["model_details"]["app/Account.php"]
+            self.assertEqual(acc_meta["casts"].get("verified_at"), "datetime")
+            self.assertTrue(acc_meta["soft_deletes"])
+            cfg_pol = inv["config_policies"]
+            self.assertTrue(cfg_pol["json_without_wrapping"])
+            self.assertEqual(cfg_pol["app_timezone"], "Asia/Kolkata")
+            self.assertEqual(cfg_pol["app_locale"], "fr")
+            self.assertEqual(cfg_pol["default_string_length"], 191)
+            self.assertEqual(cfg_pol["policy_mappings"].get("Account"), "AccountPolicy")
+            route_pairs = [(r["method"], r["uri"]) for r in inv["routes"]]
+            self.assertIn(("get", "/api/customers/{customer}/orders"), route_pairs)
+            self.assertIn(("get", "/api/customers/{customer}/orders/{id}"), route_pairs)
+            self.assertNotIn(("post", "/api/customers/{customer}/orders"), route_pairs)
+            self.assertNotIn(("delete", "/api/invoices/{invoice}"), route_pairs)
+
+            # M88 + M89 Go & Rust scaffold generation checks
+            go_dir = ws / "legacy-go"
+            rust_dir = ws / "legacy-rust"
+            (go_dir / "bootstrap").mkdir(parents=True)
+            (rust_dir / "src").mkdir(parents=True)
+            (go_dir / "go.mod").write_text("module legacygo\n\ngo 1.24\n", encoding="utf-8")
+            (rust_dir / "Cargo.toml").write_text('[package]\nname = "legacy_rust"\nversion = "0.1.0"\nedition = "2024"\n', encoding="utf-8")
+
+            scaffold_mod.generate_from_audit(audit_dir, go_dir, "go", allow_overwrite=True)
+            scaffold_mod.generate_from_audit(audit_dir, rust_dir, "rust", allow_overwrite=True)
+
+            # M88 Go checks
+            self.assertTrue((go_dir / "middleware" / "rbac.go").is_file())
+            self.assertTrue((go_dir / "middleware" / "throttle.go").is_file())
+            go_api = (go_dir / "routes" / "laravel_migrate_generated.go").read_text(encoding="utf-8")
+            go_web = (go_dir / "routes" / "laravel_migrate_web_generated.go").read_text(encoding="utf-8")
+            go_inv = (go_dir / "handlers" / "invoices" / "invoices.go").read_text(encoding="utf-8")
+            self.assertIn("middleware.Throttle(30, 60)", go_api)
+            self.assertIn('middleware.RequireRoleOrPermission("role:admin|manager")', go_api)
+            self.assertIn("/sanctum/csrf-cookie", go_web)
+            self.assertIn("/storage/{path...}", go_web)
+            self.assertIn("func toResourceMap(", go_inv)
+            self.assertIn("web.JSON(toResourceList(items))", go_inv)
+            self.assertTrue((go_dir / "handlers" / "storage_compat" / "storage_compat.go").is_file())
+
+            # M88 + M89 Rust checks
+            self.assertTrue((rust_dir / "src" / "http" / "middleware" / "rbac.rs").is_file())
+            self.assertTrue((rust_dir / "src" / "http" / "middleware" / "throttle.rs").is_file())
+            self.assertTrue((rust_dir / "src" / "http" / "handlers" / "storage_compat.rs").is_file())
+            rs_api = (rust_dir / "src" / "routes" / "api.rs").read_text(encoding="utf-8")
+            rs_web = (rust_dir / "src" / "routes" / "web.rs").read_text(encoding="utf-8")
+            rs_inv = (rust_dir / "src" / "http" / "handlers" / "invoices.rs").read_text(encoding="utf-8")
+            self.assertIn("throttle_api", rs_api)
+            self.assertIn("require_rbac_role_admin_manager", rs_api)
+            self.assertIn("/sanctum/csrf-cookie", rs_web)
+            self.assertIn("/storage/{*path}", rs_web)
+            self.assertIn("fn to_resource_value(", rs_inv)
+
+            # M89 Deployment env & nginx checks
+            deploy_mod.generate_deployment_artifacts(
+                go_dir,
+                "go",
+                "legacygo",
+                audit_database_json=audit_dir / "database.json",
+                audit_inventory_json=audit_dir / "inventory.json",
+                force=True,
+            )
+            env_txt = (go_dir / "deployment" / "production.env.example").read_text(encoding="utf-8")
+            nginx_txt = (go_dir / "deployment" / "gateway" / "nginx.conf").read_text(encoding="utf-8")
+            self.assertIn("APP_TIMEZONE=Asia/Kolkata", env_txt)
+            self.assertIn("TRUSTED_PROXIES=*", env_txt)
+            self.assertIn("CORS_ALLOWED_ORIGINS=https://spa.example.com", env_txt)
+            self.assertIn("client_max_body_size 50m;", nginx_txt)
+            self.assertIn("X-Forwarded-Prefix", nginx_txt)
+
+            # M90: HttpSessionClient doseq query encoding, 204 zero-body assertion, set_unordered policy, Postgres setval SQL
+            class _EchoHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self) -> None:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"path": self.path}).encode("utf-8"))
+
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+            with socketserver.ThreadingTCPServer(("127.0.0.1", 0), _EchoHandler) as srv:
+                port = srv.server_address[1]
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                try:
+                    hc = runner_mod.HttpSessionClient()
+                    res = hc.execute(f"http://127.0.0.1:{port}", {"method": "GET", "uri": "/search", "query": {"tag[]": ["a", "b"]}})
+                    self.assertIn("tag%5B%5D=a&tag%5B%5D=b", json.loads(res["body"])["path"])
+                finally:
+                    srv.shutdown()
+
+            ev_204_ok = runner_mod.evaluate_response({"expected_response": {"status": 204}, "capture_mode": "live_http"}, 204, {}, "")
+            self.assertEqual(ev_204_ok["status"], "verified", ev_204_ok)
+            ev_204_bad = runner_mod.evaluate_response({"expected_response": {"status": 204}, "capture_mode": "live_http"}, 204, {}, "{}")
+            self.assertEqual(ev_204_bad["status"], "failed", ev_204_bad)
+            self.assertTrue(any("204 No Content response must have an empty body" in m for m in ev_204_bad["mismatches"]))
+
+            ev_set_ok = runner_mod.evaluate_response(
+                {
+                    "expected_response": {
+                        "status": 200,
+                        "json_body": {"tags": ["beta", "alpha"]},
+                        "field_policies": {"tags": {"policy": "set_unordered"}},
+                    },
+                    "capture_mode": "live_http",
+                },
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"tags": ["alpha", "beta"]}),
+            )
+            self.assertEqual(ev_set_ok["status"], "verified", ev_set_ok)
+
+            sync_sql = db_mod.generate_postgres_sequence_sync_sql(
+                {
+                    "tables": {
+                        "orders": {"primary_key": ["id"], "columns": {"id": {"type": "BIGINT", "auto_increment": True}}},
+                        "uuids": {"primary_key": ["id"], "columns": {"id": {"type": "UUID", "auto_increment": False}}},
+                    }
+                }
+            )
+            self.assertIn("pg_get_serial_sequence('\"orders\"', 'id')", sync_sql)
+            self.assertNotIn("uuids", sync_sql)
 
 
 if __name__ == "__main__":
