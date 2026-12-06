@@ -1,0 +1,54 @@
+"""Toolchain Compile Verification for Generated Legacy Laravel Go / Rust CRUD, Auth, and Async Scaffolds."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load(name: str, rel: str):
+    spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+audit_mod = _load("tc_audit", "engine/source-analysis/audit_laravel.py")
+scaffold_mod = _load("tc_scaffold", "engine/target-adapters/scaffold_target.py")
+legacy_fx = _load("tc_legacy_fx", "tests/helpers/legacy_erp_fixture.py")
+_write_legacy_erp_fixture = legacy_fx._write_legacy_erp_fixture
+
+
+class TestM69GoToolchainCrudCompile(unittest.TestCase):
+    def test_m69_m70_legacy_go_crud_async_compiles_cleanly(self) -> None:
+        self.assertIsNotNone(shutil.which("laravel"), "Requires official `laravel` CLI on PATH.")
+        self.assertIsNotNone(shutil.which("go"), "Requires `go` toolchain on PATH.")
+        net_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_dir = ws / "legacy-php"
+            _write_legacy_erp_fixture(php_dir)
+            audit_dir = ws / ".laravel-migrate" / "audit"
+            audit_mod.audit_laravel_app(php_dir, audit_dir)
+
+            go_dir = ws / "legacy-go"
+            subprocess.run(["laravel", "new", "legacy-go", "--go"], cwd=str(ws), env=net_env, check=True, capture_output=True)
+            scaffold_mod.generate_from_audit(audit_dir, go_dir, "go", allow_overwrite=True)
+
+            bld = subprocess.run(["go", "build", "./..."], cwd=str(go_dir), env=net_env, capture_output=True, text=True, check=False)
+            self.assertEqual(bld.returncode, 0, f"Go build failed:\n{bld.stderr}\n{bld.stdout}")
+            vet = subprocess.run(["go", "vet", "./..."], cwd=str(go_dir), env=net_env, capture_output=True, text=True, check=False)
+            self.assertEqual(vet.returncode, 0, f"go vet failed:\n{vet.stderr}\n{vet.stdout}")
+
+
+if __name__ == "__main__":
+    unittest.main()

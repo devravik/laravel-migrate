@@ -1549,6 +1549,17 @@ class TestM3ContractsDbAndReplay(unittest.TestCase):
             self.assertEqual(my_fb["catalog_inspection"]["status"], "fallback")
             self.assertTrue(my_fb["catalog_inspection"]["inspection_errors"])
 
+    def test_mysql_cli_conn_masks_password_into_env(self) -> None:
+        m_args, d_args, label, env = db_mod._mysql_cli_conn("mysql://writer_u:s3cr3t%21@127.0.0.1:3307/orders_rw")
+        self.assertEqual(label, "orders_rw")
+        self.assertEqual(env["MYSQL_PWD"], "s3cr3t!")
+        joined = " ".join(m_args)
+        self.assertNotIn("s3cr3t", joined)
+        self.assertIn("--host=127.0.0.1", m_args)
+        self.assertIn("--port=3307", m_args)
+        self.assertIn("--user=writer_u", m_args)
+        self.assertEqual(d_args[-1], "orders_rw")
+
 
 if __name__ == "__main__":
     unittest.main()

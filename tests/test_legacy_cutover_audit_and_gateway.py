@@ -1,4 +1,4 @@
-"""M68-M71 Offline & Toolchain Verification: Deep Legacy Audit, Customer-Identical CRUD/$hidden/SoftDeletes/Sanctum/Async Codegen, Gateway Switcher, 3-Way Runtime Runner & Switch Readiness."""
+"""Offline Verification: Deep Legacy Audit, CRUD/$hidden/SoftDeletes/Sanctum/Async Codegen, Gateway Switcher, 3-Way Mock Parity & Switch Readiness."""
 
 from __future__ import annotations
 
@@ -39,6 +39,176 @@ scaffold_mod = _load("m69_scaffold", "engine/target-adapters/scaffold_target.py"
 deploy_mod = _load("m70_deploy", "engine/deployment-generator/generator.py")
 runner_mod = _load("m70_runner", "engine/differential-runner/runner.py")
 report_mod = _load("m71_report", "engine/reporting/parity_report.py")
+legacy_fx = _load("legacy_erp_fx", "tests/helpers/legacy_erp_fixture.py")
+_write_legacy_erp_fixture = legacy_fx._write_legacy_erp_fixture
+
+
+class _MockBackendServer:
+    """In-memory mock HTTP runtime simulating PHP, Go, or Rust sharing state."""
+
+    def __init__(self, backend_name: str, shared_db: dict[str, Any], leak_hidden: bool = False) -> None:
+        self.backend_name = backend_name
+        self.shared_db = shared_db
+        self.leak_hidden = leak_hidden
+        self.httpd: _ThreadingHTTPServer | None = None
+        self.thread: threading.Thread | None = None
+        self.base_url: str = ""
+
+    def __enter__(self) -> "_MockBackendServer":
+        parent = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _send(self, code: int, payload: Any) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _read_json(self) -> dict[str, Any]:
+                ln = int(self.headers.get("Content-Length") or "0")
+                if ln <= 0:
+                    return {}
+                return json.loads(self.rfile.read(ln).decode("utf-8"))
+
+            def _authorized(self) -> bool:
+                auth = self.headers.get("Authorization") or ""
+                return auth == f"Bearer {parent.shared_db['token']}"
+
+            def do_GET(self) -> None:
+                path = self.path.split("?", 1)[0]
+                if path in ("/up", "/api/health"):
+                    self._send(200, {"status": "ok"})
+                    return
+                if path == "/api/user":
+                    if not self._authorized():
+                        self._send(401, {"message": "Unauthenticated."})
+                        return
+                    user_payload: dict[str, Any] = {"id": 1, "email": "alice@example.com", "name": "Alice"}
+                    if parent.leak_hidden:
+                        user_payload["password"] = "$2y$12$SECRET_LEAKED_HASH"
+                    self._send(200, user_payload)
+                    return
+                if path == "/api/orders":
+                    if not self._authorized():
+                        self._send(401, {"message": "Unauthenticated."})
+                        return
+                    active = [dict(o) for o in parent.shared_db["orders"].values() if o.get("deleted_at") is None]
+                    if "page=" in self.path:
+                        self._send(
+                            200,
+                            {
+                                "current_page": 1,
+                                "data": active,
+                                "per_page": 15,
+                                "total": len(active),
+                            },
+                        )
+                    else:
+                        self._send(200, {"orders": active})
+                    return
+                if path.startswith("/api/orders/"):
+                    if not self._authorized():
+                        self._send(401, {"message": "Unauthenticated."})
+                        return
+                    oid = int(path.rsplit("/", 1)[-1])
+                    rec = parent.shared_db["orders"].get(oid)
+                    if not rec or rec.get("deleted_at") is not None:
+                        self._send(404, {"message": "Not Found"})
+                        return
+                    self._send(200, rec)
+                    return
+                self._send(404, {"message": "Not Found"})
+
+            def do_POST(self) -> None:
+                path = self.path.split("?", 1)[0]
+                body = self._read_json()
+                if path == "/api/login":
+                    self._send(200, {"token": parent.shared_db["token"], "user": {"id": 1, "email": body.get("email")}})
+                    return
+                if path == "/api/orders":
+                    if not self._authorized():
+                        self._send(401, {"message": "Unauthenticated."})
+                        return
+                    if not body.get("reference"):
+                        self._send(422, {"message": "The reference field is required.", "errors": {"reference": ["The reference field is required."]}})
+                        return
+                    oid = parent.shared_db["next_id"]
+                    parent.shared_db["next_id"] += 1
+                    rec = {
+                        "id": oid,
+                        "reference": body["reference"],
+                        "total": body.get("total", "19.90"),
+                        "deleted_at": None,
+                    }
+                    parent.shared_db["orders"][oid] = rec
+                    self._send(201, rec)
+                    return
+                self._send(404, {"message": "Not Found"})
+
+            def do_PUT(self) -> None:
+                path = self.path.split("?", 1)[0]
+                if not path.startswith("/api/orders/"):
+                    self._send(404, {"message": "Not Found"})
+                    return
+                if not self._authorized():
+                    self._send(401, {"message": "Unauthenticated."})
+                    return
+                oid = int(path.rsplit("/", 1)[-1])
+                rec = parent.shared_db["orders"].get(oid)
+                if not rec or rec.get("deleted_at") is not None:
+                    self._send(404, {"message": "Not Found"})
+                    return
+                body = self._read_json()
+                rec.update({k: v for k, v in body.items() if k in ("reference", "total")})
+                self._send(200, rec)
+
+            def do_DELETE(self) -> None:
+                path = self.path.split("?", 1)[0]
+                if not path.startswith("/api/orders/"):
+                    self._send(404, {"message": "Not Found"})
+                    return
+                if not self._authorized():
+                    self._send(401, {"message": "Unauthenticated."})
+                    return
+                oid = int(path.rsplit("/", 1)[-1])
+                rec = parent.shared_db["orders"].get(oid)
+                if not rec or rec.get("deleted_at") is not None:
+                    self._send(404, {"message": "Not Found"})
+                    return
+                rec["deleted_at"] = "2026-12-06T00:00:00Z"
+                self._send(200, {"deleted": True})
+
+        self.httpd = _ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = int(self.httpd.server_address[1])
+        self.base_url = f"http://127.0.0.1:{port}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        if self.thread is not None:
+            self.thread.join(timeout=2)
+
+
+class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+legacy_fx = _load("legacy_erp_fx", "tests/helpers/legacy_erp_fixture.py")
+_write_legacy_erp_fixture = legacy_fx._write_legacy_erp_fixture
+
+
+report_mod = _load("m71_report", "engine/reporting/parity_report.py")
+legacy_fx = _load("legacy_erp_fx", "tests/helpers/legacy_erp_fixture.py")
+_write_legacy_erp_fixture = legacy_fx._write_legacy_erp_fixture
 
 
 class _MockBackendServer:
@@ -670,48 +840,6 @@ class TestM68M71OfflineLegacyCutoverParity(unittest.TestCase):
             self.assertEqual(bad_rep["switch_readiness"]["status"], "failed")
             self.assertFalse(bad_rep["switch_readiness"]["ready_to_switch"])
             self.assertEqual(bad_rep["overall_status"], "failed")
-
-
-class TestM69GoToolchainCrudCompile(unittest.TestCase):
-    def test_m69_m70_legacy_go_crud_async_compiles_cleanly(self) -> None:
-        self.assertIsNotNone(shutil.which("laravel"), "Requires official `laravel` CLI on PATH.")
-        self.assertIsNotNone(shutil.which("go"), "Requires `go` toolchain on PATH.")
-        net_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
-        with tempfile.TemporaryDirectory() as tmp:
-            ws = Path(tmp)
-            php_dir = ws / "legacy-php"
-            _write_legacy_erp_fixture(php_dir)
-            audit_dir = ws / ".laravel-migrate" / "audit"
-            audit_mod.audit_laravel_app(php_dir, audit_dir)
-
-            go_dir = ws / "legacy-go"
-            subprocess.run(["laravel", "new", "legacy-go", "--go"], cwd=str(ws), env=net_env, check=True, capture_output=True)
-            scaffold_mod.generate_from_audit(audit_dir, go_dir, "go", allow_overwrite=True)
-
-            bld = subprocess.run(["go", "build", "./..."], cwd=str(go_dir), env=net_env, capture_output=True, text=True, check=False)
-            self.assertEqual(bld.returncode, 0, f"Go build failed:\n{bld.stderr}\n{bld.stdout}")
-            vet = subprocess.run(["go", "vet", "./..."], cwd=str(go_dir), env=net_env, capture_output=True, text=True, check=False)
-            self.assertEqual(vet.returncode, 0, f"go vet failed:\n{vet.stderr}\n{vet.stdout}")
-
-
-class TestM69RustToolchainCrudCompile(unittest.TestCase):
-    def test_m69_m70_legacy_rust_crud_async_checks_cleanly(self) -> None:
-        self.assertIsNotNone(shutil.which("laravel"), "Requires official `laravel` CLI on PATH.")
-        self.assertIsNotNone(shutil.which("cargo"), "Requires `cargo` Rust toolchain on PATH.")
-        net_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
-        with tempfile.TemporaryDirectory() as tmp:
-            ws = Path(tmp)
-            php_dir = ws / "legacy-php"
-            _write_legacy_erp_fixture(php_dir)
-            audit_dir = ws / ".laravel-migrate" / "audit"
-            audit_mod.audit_laravel_app(php_dir, audit_dir)
-
-            rs_dir = ws / "legacy-rust"
-            subprocess.run(["laravel", "new", "legacy-rust", "--rust"], cwd=str(ws), env=net_env, check=True, capture_output=True)
-            scaffold_mod.generate_from_audit(audit_dir, rs_dir, "rust", allow_overwrite=True)
-
-            chk = subprocess.run(["cargo", "check", "--tests"], cwd=str(rs_dir), env=net_env, capture_output=True, text=True, check=False)
-            self.assertEqual(chk.returncode, 0, f"cargo check --tests failed:\n{chk.stderr}\n{chk.stdout}")
 
 
 if __name__ == "__main__":

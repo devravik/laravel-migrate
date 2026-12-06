@@ -642,7 +642,8 @@ def build_parity_report(
             source_drift_status = "failed"
 
     detected_boundaries = list((audit_inv or {}).get("state_compatibility") or [])
-    rec_boundaries = (state_ver or {}).get("boundaries") if isinstance((state_ver or {}).get("boundaries"), dict) else {}
+    raw_boundaries = (state_ver or {}).get("boundaries")
+    rec_boundaries: dict[str, Any] = raw_boundaries if isinstance(raw_boundaries, dict) else {}
     merged_boundaries: list[dict[str, Any]] = []
     boundary_eval_statuses: list[str] = []
 

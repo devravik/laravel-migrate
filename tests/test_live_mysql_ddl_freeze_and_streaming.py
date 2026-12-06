@@ -35,17 +35,6 @@ def _replace_mysql_db(dsn: str, db_name: str) -> str:
 
 
 class TestM43MySqlDdlFreezeAndRwSplit(unittest.TestCase):
-    def test_mysql_cli_conn_masks_password_into_env(self) -> None:
-        m_args, d_args, label, env = db_mod._mysql_cli_conn("mysql://writer_u:s3cr3t%21@127.0.0.1:3307/orders_rw")
-        self.assertEqual(label, "orders_rw")
-        self.assertEqual(env["MYSQL_PWD"], "s3cr3t!")
-        joined = " ".join(m_args)
-        self.assertNotIn("s3cr3t", joined)
-        self.assertIn("--host=127.0.0.1", m_args)
-        self.assertIn("--port=3307", m_args)
-        self.assertIn("--user=writer_u", m_args)
-        self.assertEqual(d_args[-1], "orders_rw")
-
     def test_live_m43_mysql8_ddl_freeze_and_multi_connection_rw_split_parity(self) -> None:
         base_dsn = os.environ.get("TEST_MYSQL_DSN", "").strip()
         if not base_dsn:

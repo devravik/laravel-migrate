@@ -33,7 +33,7 @@ runner_mod = _load("m73_runner", "engine/differential-runner/runner.py")
 db_mod = _load("m73_db", "engine/database-comparator/compare_database.py")
 report_mod = _load("m73_report", "engine/reporting/parity_report.py")
 state_mod = _load("m73_state", "engine/checkpoint-manager/state_manager.py")
-m38_mod = _load("m73_m38", "tests/test_m38_real_laravel_postgres_migration.py")
+m38_mod = _load("live_pg_helpers", "tests/helpers/live_postgres.py")
 
 
 def _configure_m73_legacy_php_app(php_app: Path, dsn: str) -> None:
