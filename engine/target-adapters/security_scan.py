@@ -11,6 +11,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_ADAPTER_DIR = Path(__file__).resolve().parent
+if str(_ADAPTER_DIR) not in sys.path:
+    sys.path.insert(0, str(_ADAPTER_DIR))
+from target_registry import get_target_profile  # noqa: E402
+
 
 IGNORED_DIRS = {"vendor", "target", "node_modules", ".git", ".laravel-migrate"}
 
@@ -38,9 +43,13 @@ def scan_target(
     target_dir: Path,
     kind: str,
     audit_inventory_json: Path | None = None,
+    *,
+    extra_rules: list[tuple[str, re.Pattern[str]]] | None = None,
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
-    """Scan Go or Rust target source files for security anti-patterns and SOLID smells."""
-    if kind not in ("go", "rust"):
+    """Scan registered target source files for security anti-patterns and SOLID smells."""
+    profile = get_target_profile(kind, workspace=workspace)
+    if not profile:
         raise ValueError(f"Unsupported kind: {kind}")
 
     multi_tenant_tables: list[str] = []
@@ -51,7 +60,13 @@ def scan_target(
             multi_tenant_tables = [str(t) for t in (mt.get("tenant_scoped_tables") or [])]
 
     root = target_dir.resolve()
-    ext = ".go" if kind == "go" else ".rs"
+    exts = set(profile.get("source_extensions") or [f".{kind}"])
+    test_hints = tuple(profile.get("test_path_hints") or ["tests/"])
+    active_sql_rules = list(RAW_SQL_PATTERNS) + list(extra_rules or [])
+    for rule_spec in profile.get("security_rules") or []:
+        if isinstance(rule_spec, dict) and rule_spec.get("id") and rule_spec.get("pattern"):
+            active_sql_rules.append((str(rule_spec["id"]), re.compile(str(rule_spec["pattern"]))))
+
     blocking: list[dict[str, Any]] = []
     advisory: list[dict[str, Any]] = []
     scanned_files = 0
@@ -60,20 +75,16 @@ def scan_target(
         dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
         for fname in sorted(filenames):
             path = Path(dirpath) / fname
-            if path.suffix != ext:
+            if path.suffix not in exts:
                 continue
             rel = path.relative_to(root).as_posix()
-            is_test = (
-                rel.endswith("_test.go")
-                or rel.startswith("tests/")
-                or "/tests/" in rel
-            )
+            is_test = any(rel.endswith(h) or rel.startswith(h) or f"/{h}" in rel for h in test_hints)
             scanned_files += 1
             text = path.read_text(encoding="utf-8", errors="replace")
             lines = text.splitlines()
 
             for idx, line in enumerate(lines, start=1):
-                for rule_id, pat in RAW_SQL_PATTERNS:
+                for rule_id, pat in active_sql_rules:
                     if pat.search(line):
                         blocking.append(
                             {
@@ -150,7 +161,7 @@ def scan_target(
 
     passed = len(blocking) == 0
     return {
-        "framework": f"laravel-{kind}",
+        "framework": profile.get("framework", f"laravel-{kind}"),
         "target_path": str(root),
         "scanned_files": scanned_files,
         "passed": passed,
@@ -163,8 +174,9 @@ def scan_target(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Static security & Pragmatic SOLID scanner.")
     parser.add_argument("--target", required=True)
-    parser.add_argument("--kind", required=True, choices=["go", "rust"])
+    parser.add_argument("--kind", required=True)
     parser.add_argument("--audit-inventory")
+    parser.add_argument("--workspace")
     parser.add_argument("--output")
     args = parser.parse_args(argv)
 

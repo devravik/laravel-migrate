@@ -2629,6 +2629,7 @@ def audit_laravel_app(
     output_dir: Path | None = None,
     run_artisan: bool = False,
     check_versions: bool = False,
+    discover_packages: bool = False,
 ) -> dict[str, Any]:
     """Perform complete read-only audit of a Laravel PHP project."""
     src = source_dir.resolve()
@@ -2637,7 +2638,10 @@ def audit_laravel_app(
 
     packages = inspect_packages(src)
     package_recommendations = assess_packages(
-        packages, source_dir=src, check_versions=check_versions
+        packages,
+        source_dir=src,
+        check_versions=check_versions,
+        discover=discover_packages,
     )
     controller_info = inspect_controller_actions(src)
     static_routes = inspect_routes_static(src, controller_actions=controller_info.get("controllers") or {})
@@ -2800,8 +2804,8 @@ def audit_laravel_app(
             "",
             "## Third-Party Package Alternatives & Recommendations",
             "",
-            "| Package | Classification | Go Alternative | Rust Alternative | Decision Needed |",
-            "| :--- | :--- | :--- | :--- | :---: |",
+            "| Package | Classification | Verification | Go Candidate | Rust Candidate | Decision Needed |",
+            "| :--- | :--- | :--- | :--- | :--- | :---: |",
         ]
     )
     for item in package_recommendations["packages"]:
@@ -2809,15 +2813,16 @@ def audit_laravel_app(
             continue
         go_str = ", ".join(
             f"`{a['package']}`" + (f" ({a['latest_version']})" if a.get("latest_version") else "")
-            for a in item["go_alternatives"]
-        ) or "Custom / Native"
+            for a in item.get("go_alternatives", [])
+        ) or (item.get("recommended_approach") or {}).get("tier") or "Custom / Native"
         rust_str = ", ".join(
             f"`{a['package']}`" + (f" ({a['latest_version']})" if a.get("latest_version") else "")
-            for a in item["rust_alternatives"]
-        ) or "Custom / Native"
+            for a in item.get("rust_alternatives", [])
+        ) or (item.get("recommended_approach") or {}).get("tier") or "Custom / Native"
         dec_flag = "YES" if item["requires_developer_decision"] else "no"
+        v_stat = item.get("verification_status", "unverified")
         report_lines.append(
-            f"| `{item['package']}` | `{item['classification']}` | {go_str} | {rust_str} | {dec_flag} |"
+            f"| `{item['package']}` | `{item['classification']}` | `{v_stat}` | {go_str} | {rust_str} | {dec_flag} |"
         )
 
     report_lines.extend(["", "## Data-Format & Cryptographic Compatibility", ""])
@@ -2878,7 +2883,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check-versions",
         action="store_true",
-        help="Query proxy.golang.org and crates.io for latest stable alternative package versions.",
+        help="Verify candidate packages against proxy.golang.org, crates.io, GitHub, OSV.dev, and ClearlyDefined.",
+    )
+    parser.add_argument(
+        "--discover",
+        action="store_true",
+        help="Discover capability-matched Go/Rust candidates online via pkg.go.dev and crates.io.",
     )
     args = parser.parse_args(argv)
 
@@ -2887,6 +2897,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.output) if args.output else None,
         run_artisan=args.run_artisan,
         check_versions=args.check_versions,
+        discover_packages=args.discover,
     )
     print(json.dumps(result["summary"], indent=2))
     return 0

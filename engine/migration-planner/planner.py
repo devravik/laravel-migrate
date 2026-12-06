@@ -12,15 +12,37 @@ from typing import Any
 
 ENGINE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ENGINE_DIR / "source-analysis"))
-from package_advisor import assess_packages  # noqa: E402
+from package_advisor import (  # noqa: E402
+    _load_target_toolchains,
+    assess_packages,
+    compute_discovery_diff,
+    render_package_report_markdown,
+)
 
 
 def analyze_package_compatibility(
     packages_json: dict[str, Any],
     precomputed: dict[str, Any] | None = None,
+    *,
+    source_dir: Path | None = None,
+    check_versions: bool = False,
+    discover: bool = False,
+    candidate_specs: dict[str, Any] | None = None,
+    target_toolchains: dict[str, str | None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Classify PHP Composer packages via shared package_advisor without guessing."""
-    report = precomputed if precomputed is not None else assess_packages(packages_json)
+    """Classify PHP Composer packages via capability extraction and deterministic verification."""
+    report = (
+        precomputed
+        if precomputed is not None
+        else assess_packages(
+            packages_json,
+            source_dir=source_dir,
+            check_versions=check_versions,
+            discover=discover,
+            candidate_specs=candidate_specs,
+            target_toolchains=target_toolchains,
+        )
+    )
     assessments: list[dict[str, Any]] = []
     for item in report.get("packages", []):
         if item.get("section") == "require_dev" and not item.get("requires_developer_decision"):
@@ -32,9 +54,22 @@ def analyze_package_compatibility(
                 "classification": item["classification"],
                 "requires_developer_decision": bool(item.get("requires_developer_decision", False)),
                 "note": item.get("summary", ""),
+                "detected_functionality": item.get("detected_functionality", []),
+                "required_capabilities": item.get("required_capabilities", []),
+                "capability_search_queries": item.get("capability_search_queries", {}),
+                "recommended_approach": item.get("recommended_approach", {}),
+                "alternative_approaches": item.get("alternative_approaches", []),
+                "evaluation_hierarchy": item.get("evaluation_hierarchy", []),
                 "go_alternatives": item.get("go_alternatives", []),
                 "rust_alternatives": item.get("rust_alternatives", []),
                 "fallback_strategies": item.get("fallback_strategies", []),
+                "compatibility_checks": item.get("compatibility_checks", []),
+                "developer_decisions": item.get("developer_decisions", []),
+                "known_limitations": item.get("known_limitations", []),
+                "verification_status": item.get("verification_status", "unverified"),
+                "confidence": item.get("confidence", "low"),
+                "discovery_timestamp": item.get("discovery_timestamp"),
+                "unresolved_questions": item.get("unresolved_questions", []),
             }
         )
     return assessments
@@ -159,8 +194,16 @@ def generate_migration_plan(
     target_kind: str,
     output_dir: Path,
     target_path: Path | None = None,
+    *,
+    source_dir: Path | None = None,
+    check_versions: bool = False,
+    discover_packages: bool = False,
+    candidate_specs: dict[str, Any] | None = None,
+    version_fetcher: Any = None,
+    http_get: Any = None,
+    http_post: Any = None,
 ) -> dict[str, Any]:
-    """Generate dependency-ordered Go or Rust native migration plan."""
+    """Generate dependency-ordered Go or Rust native migration plan with planning-time package discovery."""
     if target_kind not in ("go", "rust"):
         raise ValueError(f"Unsupported target kind: {target_kind}")
 
@@ -460,7 +503,23 @@ def generate_migration_plan(
         if precomputed_pkg_path.is_file()
         else None
     )
-    pkg_assessments = analyze_package_compatibility(packages, precomputed=precomputed_pkg)
+    resolved_src = source_dir or (Path(inventory["source_path"]) if inventory.get("source_path") else None)
+    toolchains = _load_target_toolchains(framework_intel_dir)
+    if target_kind not in toolchains and version_info.get("toolchain_version"):
+        toolchains[target_kind] = str(version_info["toolchain_version"])
+    fresh_pkg_report = assess_packages(
+        packages,
+        source_dir=resolved_src if resolved_src and resolved_src.is_dir() else None,
+        check_versions=bool(check_versions or discover_packages),
+        version_fetcher=version_fetcher,
+        discover=bool(discover_packages),
+        candidate_specs=candidate_specs,
+        http_get=http_get,
+        http_post=http_post,
+        target_toolchains=toolchains,
+    )
+    discovery_diff = compute_discovery_diff(precomputed_pkg, fresh_pkg_report["packages"])
+    pkg_assessments = analyze_package_compatibility(packages, precomputed=fresh_pkg_report)
     decisions_required = [p["package"] for p in pkg_assessments if p.get("requires_developer_decision")]
 
     model_details = inventory.get("model_details") or {}
@@ -587,12 +646,29 @@ def generate_migration_plan(
         "tenancy_and_databases": tenancy_db,
         "source_test_cases_count": len(((inventory.get("tests") or {}).get("cases") or [])),
         "discovered_target_skills": discovered_skill_names,
+        "package_discovery_timestamp": fresh_pkg_report["discovery_timestamp"],
+        "package_discovery_evidence_path": "package-discovery-evidence.json",
+        "package_discovery_diff": discovery_diff,
         "package_compatibility": pkg_assessments,
         "feature_dependency_graph": dep_graph,
         "features": entries,
     }
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    evidence_snapshot = {
+        "schema_version": 2,
+        "target_kind": target_kind,
+        "framework_version": fw_version,
+        "target_toolchain": toolchains.get(target_kind),
+        "discovery_timestamp": fresh_pkg_report["discovery_timestamp"],
+        "versions_checked_online": fresh_pkg_report["versions_checked_online"],
+        "ecosystem_discovery_executed": fresh_pkg_report["ecosystem_discovery_executed"],
+        "diff_vs_audit": discovery_diff,
+        "packages": fresh_pkg_report["packages"],
+    }
+    (output_dir / "package-discovery-evidence.json").write_text(
+        json.dumps(evidence_snapshot, indent=2) + "\n", encoding="utf-8"
+    )
     (output_dir / "plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
 
     md_lines = [
@@ -620,24 +696,13 @@ def generate_migration_plan(
         )
 
     md_lines.extend(
-        [
-            "## Package Compatibility & Alternatives (Developer Sign-Off Required)",
-            "",
-            "| Package | Classification | Target Alternative (Version) | Decision Required | Fallback Strategy |",
-            "| :--- | :--- | :--- | :---: | :--- |",
-        ]
-    )
-    alt_key = "go_alternatives" if target_kind == "go" else "rust_alternatives"
-    for p in pkg_assessments:
-        alts = ", ".join(
-            f"`{a['package']}`" + (f" ({a['latest_version']})" if a.get("latest_version") else "")
-            for a in p.get(alt_key, [])
-        ) or "Custom native implementation"
-        strat = (p.get("fallback_strategies") or [""])[0]
-        dec_req = "YES" if p.get("requires_developer_decision") else "no"
-        md_lines.append(
-            f"| `{p['package']}` | `{p['classification']}` | {alts} | {dec_req} | {strat} |"
+        render_package_report_markdown(
+            pkg_assessments,
+            target_kind,
+            discovery_timestamp=fresh_pkg_report.get("discovery_timestamp"),
+            diff_vs_audit=discovery_diff,
         )
+    )
 
     md_lines.extend(
         [
@@ -811,9 +876,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--contracts-dir", required=True)
     parser.add_argument("--target", required=True, choices=["go", "rust"])
     parser.add_argument("--target-path")
+    parser.add_argument("--source", help="Optional PHP source root override for fresh planning-time package usage scan.")
+    parser.add_argument("--check-versions", action="store_true", help="Verify candidates online against registries, GitHub, OSV.dev, and ClearlyDefined.")
+    parser.add_argument("--discover", action="store_true", help="Run live capability-based Go/Rust package discovery at planning time.")
+    parser.add_argument("--candidates", help="Optional JSON file mapping PHP packages to LLM-evaluated Go/Rust candidates for verification.")
     parser.add_argument("--output", required=True)
     args = parser.parse_args(argv)
 
+    cand_specs = json.loads(Path(args.candidates).read_text(encoding="utf-8")) if args.candidates else None
     plan = generate_migration_plan(
         Path(args.audit_dir),
         Path(args.framework_intel),
@@ -821,6 +891,10 @@ def main(argv: list[str] | None = None) -> int:
         args.target,
         Path(args.output),
         Path(args.target_path) if args.target_path else None,
+        source_dir=Path(args.source) if args.source else None,
+        check_versions=bool(args.check_versions),
+        discover_packages=bool(args.discover),
+        candidate_specs=cand_specs,
     )
     print(json.dumps({"features": len(plan["features"]), "framework_version": plan["framework_version"]}, indent=2))
     return 0

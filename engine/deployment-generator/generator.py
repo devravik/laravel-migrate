@@ -45,27 +45,46 @@ SECRET_KEY_RE = re.compile(r"(KEY|SECRET|PASSWORD|PASS|TOKEN|CREDENTIAL|PRIVATE)
 
 
 def _detect_toolchain_and_assets(target_dir: Path, kind: str) -> dict[str, Any]:
-    """Inspect target go.mod / Cargo.toml / rust-toolchain.toml / runtime dirs instead of guessing versions."""
+    """Inspect target manifests & framework intelligence cleanly instead of silently assuming fallback defaults."""
     go_version = "1.25"
     rust_version = "1.85"
+    go_source = "fallback_default"
+    rust_source = "fallback_default"
+    fi_ver_file = target_dir.parent / ".laravel-migrate" / "framework-intelligence" / kind / "version.json"
+    fi_lang_ver = None
+    if fi_ver_file.is_file():
+        try:
+            fi_lang_ver = json.loads(fi_ver_file.read_text(encoding="utf-8")).get("language_version")
+        except (OSError, json.JSONDecodeError):
+            fi_lang_ver = None
+
     if kind == "go":
         go_mod = target_dir / "go.mod"
         if go_mod.is_file():
             m = re.search(r"^\s*go\s+(\d+\.\d+)(?:\.\d+)?", go_mod.read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
             if m:
                 go_version = m.group(1)
+                go_source = "go.mod"
+        if go_source == "fallback_default" and fi_lang_ver:
+            go_version = str(fi_lang_ver)
+            go_source = "framework_intelligence"
     else:
         for rt_file in (target_dir / "rust-toolchain.toml", target_dir / "rust-toolchain"):
             if rt_file.is_file():
                 m = re.search(r'channel\s*=\s*["\'](\d+\.\d+(?:\.\d+)?)["\']', rt_file.read_text(encoding="utf-8", errors="replace"))
                 if m:
                     rust_version = m.group(1)
+                    rust_source = rt_file.name
                     break
         cargo = target_dir / "Cargo.toml"
-        if rust_version == "1.85" and cargo.is_file():
+        if rust_source == "fallback_default" and cargo.is_file():
             m = re.search(r'rust-version\s*=\s*["\'](\d+\.\d+(?:\.\d+)?)["\']', cargo.read_text(encoding="utf-8", errors="replace"))
             if m:
                 rust_version = m.group(1)
+                rust_source = "Cargo.toml"
+        if rust_source == "fallback_default" and fi_lang_ver:
+            rust_version = str(fi_lang_ver)
+            rust_source = "framework_intelligence"
 
     has_package_json = (target_dir / "package.json").is_file()
     if (target_dir / "pnpm-lock.yaml").is_file():
@@ -101,9 +120,12 @@ def _detect_toolchain_and_assets(target_dir: Path, kind: str) -> dict[str, Any]:
             cgo_enabled = "1"
 
     runtime_dirs = [d for d in ("resources", "database", "config", "public") if (target_dir / d).is_dir()]
+    active_src = go_source if kind == "go" else rust_source
     return {
         "go_version": go_version,
         "rust_version": rust_version,
+        "toolchain_source": active_src,
+        "toolchain_verified": active_src != "fallback_default",
         "has_package_json": has_package_json,
         "pkg_manager": pkg_manager,
         "pkg_copy": pkg_copy,

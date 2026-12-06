@@ -21,6 +21,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+_STATE_ENGINE_DIR = Path(__file__).resolve().parent.parent
+if str(_STATE_ENGINE_DIR / "target-adapters") not in sys.path:
+    sys.path.insert(0, str(_STATE_ENGINE_DIR / "target-adapters"))
+from target_registry import get_target_profile, is_supported_target  # noqa: E402
+
 
 STATE_SUBDIRS = (
     "audit",
@@ -194,6 +199,19 @@ def _digest_file_map(files: dict[str, str]) -> str:
     ).hexdigest()
 
 
+def _default_patterns_for_target(kind: str, workspace: Path | None = None) -> tuple[str, ...]:
+    if kind in _TARGET_FINGERPRINT_PATTERNS:
+        return _TARGET_FINGERPRINT_PATTERNS[kind]
+    profile = get_target_profile(kind, workspace=workspace)
+    if not profile:
+        raise ValueError(f"Unsupported target kind: {kind}")
+    pats: list[str] = list(profile.get("manifest_files") or []) + list(profile.get("lockfiles") or [])
+    for ext in profile.get("source_extensions") or [f".{kind}"]:
+        pats.append(f"**/*{ext}")
+    pats.extend(["Dockerfile*", "docker-compose*.yml", "config/**/*", "deployment/**/*"])
+    return tuple(dict.fromkeys(pats))
+
+
 def compute_target_fingerprint(
     target_dir: Path,
     kind: str,
@@ -201,13 +219,12 @@ def compute_target_fingerprint(
     workspace: Path | None = None,
     extra_patterns: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
-    """M51/M67: Compute deterministic SHA-256 fingerprint of target Go/Rust source, config & deployment files."""
-    if kind not in _TARGET_FINGERPRINT_PATTERNS:
-        raise ValueError(f"Unsupported target kind: {kind}")
+    """Compute deterministic SHA-256 fingerprint of target source, config & deployment files."""
+    base_patterns = _default_patterns_for_target(kind, workspace=workspace)
     files: dict[str, str] = {}
     root = target_dir.resolve()
     patterns = _resolve_fingerprint_patterns(
-        _TARGET_FINGERPRINT_PATTERNS[kind],
+        base_patterns,
         workspace,
         f"target_patterns_{kind}",
         extra_patterns=extra_patterns,
@@ -235,7 +252,7 @@ def compute_target_fingerprint(
 
 
 def _write_target_fingerprint_unlocked(ws: Path, kind: str, target_dir: Path) -> dict[str, Any] | None:
-    if not target_dir.is_dir() or kind not in _TARGET_FINGERPRINT_PATTERNS:
+    if not target_dir.is_dir() or not is_supported_target(kind, workspace=ws):
         return None
     fp = compute_target_fingerprint(target_dir, kind, workspace=ws)
     atomic_write_json(ws / ".laravel-migrate" / "target-fingerprint.json", fp)
@@ -253,8 +270,8 @@ def record_target_fingerprint(
     with workspace_lock(ws, holder="target_fingerprint"):
         state = load_state(ws)
         k = str(kind or state.get("active_target") or "")
-        if k not in ("go", "rust"):
-            raise ValueError("No active Go or Rust target configured.")
+        if not k or not is_supported_target(k, workspace=ws):
+            raise ValueError("No active supported target configured.")
         t_info = (state.get("targets") or {}).get(k) or {}
         t_path_raw = t_info.get("path")
         if not t_path_raw or not Path(str(t_path_raw)).is_dir():
@@ -709,7 +726,7 @@ def init_workspace(
             atomic_write_json(mig_dir / "source-fingerprint.json", fp)
 
         act_t = str(state.get("active_target") or "")
-        if act_t in ("go", "rust"):
+        if act_t and is_supported_target(act_t, workspace=ws):
             t_raw = ((state.get("targets") or {}).get(act_t) or {}).get("path")
             if t_raw:
                 _write_target_fingerprint_unlocked(ws, act_t, Path(str(t_raw)))
@@ -724,10 +741,9 @@ def update_target(
     status: str = "configured",
     framework_version: str | None = None,
 ) -> dict[str, Any]:
-    if kind not in ("go", "rust"):
-        raise ValueError(f"Unsupported target kind: {kind}")
-
     ws = workspace.resolve()
+    if not is_supported_target(kind, workspace=ws):
+        raise ValueError(f"Unsupported target kind: {kind}")
     resolved_tgt = target_path.resolve()
 
     def _mut(state: dict[str, Any]) -> None:
@@ -857,12 +873,14 @@ def approve_plan(
     target: str,
     package_decisions: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Record explicit developer approval of plan.json and all package decisions."""
-    if target not in ("go", "rust"):
+    """Record explicit developer approval of plan.json, discovery evidence hash, and package decisions."""
+    ws = workspace.resolve()
+    if not is_supported_target(target, workspace=ws):
         raise ValueError(f"Unsupported target: {target}")
 
-    ws = workspace.resolve()
-    plan_path = ws / ".laravel-migrate" / "plans" / target / "plan.json"
+    plan_dir = ws / ".laravel-migrate" / "plans" / target
+    plan_path = plan_dir / "plan.json"
+    evidence_path = plan_dir / "package-discovery-evidence.json"
 
     def _mut(state: dict[str, Any]) -> None:
         if not plan_path.is_file():
@@ -879,14 +897,51 @@ def approve_plan(
                 f"Developer decisions required before plan approval for packages: {missing}"
             )
 
+        plan_sha = _plan_sha256(plan_path)
+        ev_sha = _plan_sha256(evidence_path) if evidence_path.is_file() else None
+        ev_data = json.loads(evidence_path.read_text(encoding="utf-8")) if evidence_path.is_file() else {}
+        ev_by_pkg = {
+            str(item.get("package")): item
+            for item in (ev_data.get("packages") or plan_data.get("package_compatibility") or [])
+            if isinstance(item, dict) and item.get("package")
+        }
+        now_ts = utc_now()
+        decision_records: dict[str, dict[str, Any]] = {}
+        for pkg_name, strategy in sorted(merged_decisions.items()):
+            pkg_meta = ev_by_pkg.get(pkg_name) or {}
+            decision_records[pkg_name] = {
+                "package": pkg_name,
+                "chosen_strategy": strategy,
+                "verification_status": pkg_meta.get("verification_status", "unverified"),
+                "classification": pkg_meta.get("classification", "unknown"),
+                "discovery_timestamp": pkg_meta.get("discovery_timestamp") or ev_data.get("discovery_timestamp"),
+                "discovery_evidence_sha256": ev_sha,
+                "plan_sha256": plan_sha,
+                "recorded_at": now_ts,
+            }
+
         state["active_target"] = target
         state["plan_approval"] = {
             "status": "approved",
             "target": target,
-            "plan_sha256": _plan_sha256(plan_path),
+            "plan_sha256": plan_sha,
+            "discovery_evidence_sha256": ev_sha,
             "package_decisions": merged_decisions,
-            "approved_at": utc_now(),
+            "decision_records": decision_records,
+            "approved_at": now_ts,
         }
+        history = list(state.get("decision_history") or [])
+        history.append(
+            {
+                "event": "plan_approved",
+                "target": target,
+                "plan_sha256": plan_sha,
+                "discovery_evidence_sha256": ev_sha,
+                "decisions": decision_records,
+                "approved_at": now_ts,
+            }
+        )
+        state["decision_history"] = history
 
     return save_state_locked(ws, _mut, holder="approve_plan")
 
@@ -1998,14 +2053,14 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--source", help="Path to Laravel PHP source directory.")
     p_init.add_argument("--go-target", help="Optional path to Laravel Go target.")
     p_init.add_argument("--rust-target", help="Optional path to Laravel Rust target.")
-    p_init.add_argument("--active-target", choices=["go", "rust"])
+    p_init.add_argument("--active-target")
 
     p_status = sub.add_parser("status", help="Show current state.json.")
     p_status.add_argument("--workspace", default=".")
 
-    p_target = sub.add_parser("set-target", help="Register Go or Rust target.")
+    p_target = sub.add_parser("set-target", help="Register migration target.")
     p_target.add_argument("--workspace", default=".")
-    p_target.add_argument("--kind", required=True, choices=["go", "rust"])
+    p_target.add_argument("--kind", required=True)
     p_target.add_argument("--path", required=True)
     p_target.add_argument("--status", default="configured")
     p_target.add_argument("--version", dest="framework_version")
@@ -2014,7 +2069,7 @@ def main(argv: list[str] | None = None) -> int:
     p_feat.add_argument("--workspace", default=".")
     p_feat.add_argument("--feature", required=True)
     p_feat.add_argument("--status", required=True)
-    p_feat.add_argument("--target", choices=["go", "rust"])
+    p_feat.add_argument("--target")
     p_feat.add_argument("--notes")
 
     p_mile = sub.add_parser("update-milestone", help="Update a milestone status.")
@@ -2027,7 +2082,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_app = sub.add_parser("approve-plan", help="Record developer approval of plan & package decisions.")
     p_app.add_argument("--workspace", default=".")
-    p_app.add_argument("--target", required=True, choices=["go", "rust"])
+    p_app.add_argument("--target", required=True)
     p_app.add_argument(
         "--decision",
         action="append",
@@ -2048,12 +2103,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p_gate = sub.add_parser("check-plan-gate", help="Verify plan approval & no pending scope changes.")
     p_gate.add_argument("--workspace", default=".")
-    p_gate.add_argument("--target", choices=["go", "rust"])
+    p_gate.add_argument("--target")
 
     p_fwe = sub.add_parser("record-framework-evidence", help="Record per-feature loaded target skill instructions.")
     p_fwe.add_argument("--workspace", default=".")
     p_fwe.add_argument("--feature", required=True)
-    p_fwe.add_argument("--framework", required=True, choices=["laravel-go", "laravel-rust"])
+    p_fwe.add_argument("--framework", required=True)
     p_fwe.add_argument("--framework-version", required=True)
     p_fwe.add_argument("--instruction", action="append", default=[])
     p_fwe.add_argument("--doc-ref", action="append", default=[])

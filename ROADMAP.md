@@ -909,3 +909,31 @@ Senior Laravel engineering review of remaining real-world gaps when migrating an
   - `tests/test_toolchain_go_legacy_crud_compile.py`
   - `tests/test_toolchain_rust_legacy_crud_compile.py`
 - **Acceptance Criteria**: Unit tests cover all M74–M78 fixes, Go (`go build ./...` / `go vet ./...`) and Rust (`cargo check --tests`) compile generated targets cleanly with zero regressions, and `ci_run_suite.py --fail-on-skip` passes.
+
+---
+
+## Phase 12 — Dynamic Capability-Driven Package Advisor & Planning-Time Ecosystem Verification (M80)
+
+### 90. M80 — P0: Replace Static Third-Party `PACKAGE_REGISTRY` with Source Capability Extraction, Dynamic Discovery & Deterministic Verification
+- **Status**: `[x]` Implemented (`engine/package-advisor/`, `engine/source-analysis/package_advisor.py`, `engine/source-analysis/audit_laravel.py`, `engine/migration-planner/planner.py`, `skills/{audit,plan}/SKILL.md`, `agents/package-compatibility-analyst.md`)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/package-advisor/{analyzer,discovery,verification,recommendation,report}/*.py`
+  - `engine/source-analysis/package_advisor.py`
+  - `engine/source-analysis/audit_laravel.py`
+  - `engine/migration-planner/planner.py`
+  - `skills/audit/SKILL.md`, `skills/plan/SKILL.md`, `agents/package-compatibility-analyst.md`
+- **Practical Gaps Identified**:
+  - A large hardcoded third-party `PACKAGE_REGISTRY` maps Laravel packages (e.g. `laravel/cashier`, `laravel/socialite`, `laravel/scout`, `spatie/laravel-permission`, `barryvdh/laravel-dompdf`) to static Go/Rust names that grow stale, ignore how the app actually uses the package, omit maintenance/security/license/toolchain checks, and only run once at initial audit time.
+- **Acceptance Criteria**:
+  - Remove hardcoded third-party `PACKAGE_REGISTRY` alternative mappings while retaining only core first-party Laravel/runtime rules (`CORE_FRAMEWORK_RULES`).
+  - Extract actual PHP source imports, traits, methods, config drivers, and tables via `analyzer/{composer,usage_scanner,capability_extractor}.py`.
+  - Provide deterministic discovery & verification adapters for `pkg.go.dev`, `proxy.golang.org` (`@latest` + `.mod`), `crates.io`, `docs.rs`, GitHub API, `OSV.dev`, and `ClearlyDefined`, evaluating the 10 mandatory criteria cleanly and marking missing evidence `unverified`.
+  - Run package discovery/verification at **planning time** (`planner.py`), save immutable `package-discovery-evidence.json` + `diff_vs_audit`, lock via `approve-plan`, and enforce zero dependency edits before approval.
+
+### 91. M81 — P1: Future-Proof Extensibility & Pluggable Target/Provider Registries (`target_registry.py`, `providers.py`, `state_manager.py`, `parity_report.py`, `compare_database.py`, `generator.py`)
+- **Status**: `[x]` Implemented (`tests/test_future_proof_architecture.py`)
+- **Priority**: P1 (High)
+- **Architectural Limitations Addressed**:
+  - Closed-world `go`/`rust` branching in project discovery, framework intelligence, quality gates, security scanning, and state management; single-provider GitHub/OSV/proxy lock-in; fixed `app/` scanning missing modular `autoload.psr-4` layouts; silent `verified` fallbacks in compatibility scoring and Dockerfile toolchain detection; flat `package_decisions` without evidence hashes; and hardcoded streaming database driver checks.
+- **Acceptance Criteria**: Declarative target profiles (`.laravel-migrate/targets/*.json` / `register_target_profile()`), pluggable ecosystem/GitLab-enabled VCS/advisory providers + `GOPROXY` support, dynamic `AGENTS.md` quality gates, PSR-4 modular source scanning + `.laravel-migrate/capability-rules.json`, strict `unverified` defaults on missing integration/migration-cost/toolchain evidence, immutable `decision_records` + `package_decision_audit`, and `register_streaming_driver()` all verified via `tests/test_future_proof_architecture.py`.

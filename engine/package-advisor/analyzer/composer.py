@@ -1,0 +1,160 @@
+"""Composer manifest parsing, PSR-4 namespace mapping, and core framework rules."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+
+# Only first-party Laravel core / runtime rules belong here.
+# Third-party PHP packages MUST NEVER map statically to hardcoded Go/Rust packages.
+CORE_FRAMEWORK_RULES: dict[str, dict[str, Any]] = {
+    "php": {
+        "classification": "runtime_replaced",
+        "requires_developer_decision": False,
+        "recommended_tier": "existing_target_framework_capability",
+        "summary": "Replaced by compiled Go or Rust binary.",
+        "fallback_strategies": ["Compile native Go or Rust binary without PHP runtime."],
+    },
+    "laravel/framework": {
+        "classification": "native_builtin",
+        "requires_developer_decision": False,
+        "recommended_tier": "existing_target_framework_capability",
+        "summary": "Core framework features covered by Laravel Go / Laravel Rust.",
+        "go_builtin": {"package": "go.laravel.com", "purpose": "Core Laravel Go framework"},
+        "rust_builtin": {"package": "laravel-rust", "purpose": "Core Laravel Rust framework"},
+        "fallback_strategies": ["Use installed target framework skills and documentation."],
+    },
+    "inertiajs/inertia-laravel": {
+        "classification": "native_builtin",
+        "requires_developer_decision": False,
+        "recommended_tier": "existing_target_framework_capability",
+        "summary": "Handled natively via target Inertia middleware and inertia-frontend skill.",
+        "go_builtin": {"package": "go.laravel.com", "purpose": "Built-in Inertia adapter"},
+        "rust_builtin": {"package": "laravel-rust", "purpose": "Built-in Inertia adapter"},
+        "fallback_strategies": ["Reuse existing React/Vue/Svelte pages under resources/js/pages/."],
+    },
+    "laravel/tinker": {
+        "classification": "not_required",
+        "requires_developer_decision": False,
+        "recommended_tier": "existing_target_framework_capability",
+        "summary": "Interactive PHP REPL is not required in compiled Go/Rust targets.",
+        "fallback_strategies": ["Use `laravel <command>` console commands or unit tests for diagnostics."],
+    },
+    "laravel/sanctum": {
+        "classification": "native_builtin",
+        "requires_developer_decision": True,
+        "recommended_tier": "existing_target_framework_capability",
+        "summary": "Session/API token auth; verify token hash compatibility with existing personal_access_tokens.",
+        "go_builtin": {"package": "go.laravel.com", "purpose": "Native auth & token guards"},
+        "rust_builtin": {"package": "laravel-rust", "purpose": "Native auth & token guards"},
+        "fallback_strategies": [
+            "Use target auth-and-authorization skill and preserve existing token hash verification if live tokens must survive cutover.",
+        ],
+    },
+    "laravel/breeze": {
+        "classification": "native_builtin",
+        "requires_developer_decision": True,
+        "recommended_tier": "existing_target_framework_capability",
+        "summary": "Auth scaffolding; port login/register/reset handlers using target auth skills.",
+        "fallback_strategies": ["Implement auth handlers natively using target auth-and-authorization skill."],
+    },
+    "laravel/horizon": {
+        "classification": "custom_implementation_recommended",
+        "requires_developer_decision": True,
+        "recommended_tier": "existing_target_framework_capability",
+        "summary": "Redis queue worker supervisor & metrics dashboard; replace with target queue workers and metrics.",
+        "fallback_strategies": [
+            "Use target framework queue workers (`queue:work`) + structured metrics/Prometheus/health endpoints.",
+        ],
+    },
+    "laravel/telescope": {
+        "classification": "not_required",
+        "requires_developer_decision": False,
+        "recommended_tier": "existing_target_framework_capability",
+        "summary": "PHP debugging assistant; replace with structured JSON logs, Prometheus metrics, and OpenTelemetry.",
+        "fallback_strategies": ["Use structured request/query logging and /metrics observability endpoints."],
+    },
+    "laravel/pulse": {
+        "classification": "not_required",
+        "requires_developer_decision": False,
+        "recommended_tier": "existing_target_framework_capability",
+        "summary": "PHP performance dashboard; replace with native runtime metrics and OpenTelemetry.",
+        "fallback_strategies": ["Export Prometheus/OpenTelemetry metrics from Go/Rust runtime."],
+    },
+}
+
+# Conventional PHP root namespaces derived from Composer package names when composer.lock
+# is absent (e.g. minimal fixture or un-installed repository).
+_COMMON_VENDOR_NAMESPACES: dict[str, list[str]] = {
+    "laravel/cashier": ["Laravel\\Cashier"],
+    "laravel/socialite": ["Laravel\\Socialite"],
+    "laravel/scout": ["Laravel\\Scout"],
+    "laravel/passport": ["Laravel\\Passport"],
+    "laravel/fortify": ["Laravel\\Fortify"],
+    "spatie/laravel-permission": ["Spatie\\Permission"],
+    "spatie/laravel-activitylog": ["Spatie\\Activitylog"],
+    "spatie/laravel-webhook-server": ["Spatie\\WebhookServer"],
+    "spatie/laravel-webhook-client": ["Spatie\\WebhookClient"],
+    "spatie/laravel-medialibrary": ["Spatie\\MediaLibrary"],
+    "spatie/laravel-data": ["Spatie\\LaravelData"],
+    "spatie/laravel-query-builder": ["Spatie\\QueryBuilder"],
+    "league/flysystem-aws-s3-v3": ["League\\Flysystem\\AwsS3V3"],
+    "livewire/livewire": ["Livewire"],
+    "filament/filament": ["Filament"],
+    "barryvdh/laravel-dompdf": ["Barryvdh\\DomPDF"],
+    "maatwebsite/excel": ["Maatwebsite\\Excel"],
+    "predis/predis": ["Predis"],
+    "sentry/sentry-laravel": ["Sentry\\Laravel", "Sentry"],
+}
+
+
+def extract_composer_lock_metadata(source_dir: Path | None) -> dict[str, dict[str, Any]]:
+    """Read autoload namespaces, descriptions, and resolved versions from composer.lock."""
+    if source_dir is None:
+        return {}
+    lock_path = source_dir / "composer.lock"
+    if not lock_path.is_file():
+        return {}
+    try:
+        raw = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+    meta: dict[str, dict[str, Any]] = {}
+    for bucket in ("packages", "packages-dev"):
+        for entry in raw.get(bucket) or []:
+            if not isinstance(entry, dict) or not entry.get("name"):
+                continue
+            autoload = entry.get("autoload") or {}
+            psr4 = autoload.get("psr-4") or {}
+            namespaces = [str(ns).strip("\\") for ns in psr4.keys() if str(ns).strip("\\")]
+            meta[str(entry["name"])] = {
+                "version": entry.get("version"),
+                "description": str(entry.get("description") or ""),
+                "keywords": [str(k) for k in (entry.get("keywords") or [])],
+                "homepage": entry.get("homepage") or ((entry.get("source") or {}).get("url")),
+                "namespaces": namespaces,
+                "dev": bucket == "packages-dev",
+            }
+    return meta
+
+
+def infer_php_namespaces(package: str, lock_meta: dict[str, Any] | None = None) -> list[str]:
+    """Return candidate PHP namespaces for usage scanning without guessing third-party targets."""
+    if lock_meta and lock_meta.get("namespaces"):
+        return list(lock_meta["namespaces"])
+    if package in _COMMON_VENDOR_NAMESPACES:
+        return list(_COMMON_VENDOR_NAMESPACES[package])
+    parts = [p for p in re.split(r"[/\-_]+", package) if p]
+    if "/" in package:
+        vendor, pkg_name = package.split("/", 1)
+        clean_pkg = re.sub(r"^laravel-", "", pkg_name)
+        v_cap = "".join(w.capitalize() for w in re.split(r"[-_]+", vendor) if w)
+        p_cap = "".join(w.capitalize() for w in re.split(r"[-_]+", clean_pkg) if w)
+        p_full = "".join(w.capitalize() for w in re.split(r"[-_]+", pkg_name) if w)
+        candidates = [f"{v_cap}\\{p_cap}", f"{v_cap}\\{p_full}", p_full]
+        return list(dict.fromkeys(c for c in candidates if c))
+    return ["".join(w.capitalize() for w in parts)]

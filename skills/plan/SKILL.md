@@ -31,7 +31,14 @@ Create an evidence-backed, framework-native migration plan for `--target=go` or 
    ```
    Read `<target_path>/AGENTS.md`, `<target_path>/.agents/skills/*/SKILL.md`, `skills/plan/references/<go|rust>-capabilities.md`, and `targets/<go|rust>/{discovery,architecture-rules}.md`.
 
-3. **Generate deterministic plan & package compatibility matrix**
+3. **Dynamic capability-driven package discovery & deterministic verification (Planning Time)**
+   Do **not** rely on stale initial audit guesses or install any packages yet (`go.mod` / `Cargo.toml` remain untouched until plan approval). Inspect actual PHP usage & capability briefs:
+   ```bash
+   python3 <plugin-root>/engine/source-analysis/package_advisor.py --packages .laravel-migrate/audit/packages.json --source <source_path> --framework-intel .laravel-migrate/framework-intelligence/<go|rust> --emit-discovery-briefs
+   ```
+   Invoke `package-compatibility-analyst` to research current Go (`pkg.go.dev`, `proxy.golang.org`, GitHub) and Rust (`crates.io`, `docs.rs`, GitHub) candidates by **required capability** (evaluating the hierarchy: framework capability -> maintained ecosystem library -> native stdlib implementation -> sidecar/isolated boundary -> defer) and save any LLM-evaluated candidates to `.laravel-migrate/plans/<go|rust>/candidates.json`.
+
+4. **Generate deterministic plan, verify candidates & persist reproducible discovery evidence**
    ```bash
    python3 <plugin-root>/engine/migration-planner/planner.py \
      --audit-dir .laravel-migrate/audit \
@@ -39,14 +46,15 @@ Create an evidence-backed, framework-native migration plan for `--target=go` or 
      --contracts-dir .laravel-migrate/contracts \
      --target <go|rust> \
      --target-path <target_path> \
+     --discover --check-versions \
      --output .laravel-migrate/plans/<go|rust>
    ```
-   Review `.laravel-migrate/plans/<go|rust>/plan.json` and `migration-plan.md`, refining Stage B target-native designs with `laravel-go-specialist` / `laravel-rust-specialist` and `database-analyst`.
+   (Pass `--candidates .laravel-migrate/plans/<go|rust>/candidates.json` if LLM candidates were curated; omit `--discover`/`--check-versions` only if offline, in which case unverified packages stay explicitly marked `unverified`.) This writes `.laravel-migrate/plans/<go|rust>/package-discovery-evidence.json`, `plan.json` (with `package_discovery_diff` vs initial audit), and `migration-plan.md`, refining Stage B target-native designs with `laravel-go-specialist` / `laravel-rust-specialist` and `database-analyst`.
 
-4. **Confirm database continuity, migration history, data compatibility, package decisions & developer approval**
+5. **Confirm database continuity, migration history, data compatibility, package decisions & developer approval**
    - Ensure existing tables, columns, keys, precision, polymorphic `*_type` discriminators, `encrypted` casts, `$2y$`/Sanctum auth formats, and `SoftDeletes` scoping (`data_compatibility` in `inventory.json`) are preserved AND the priority-1 `database_migrations` plan replicates every chronological PHP migration (`migration_history` in `.laravel-migrate/audit/database.json`) using the target's `database-and-models` skill (`references/database-equivalence.md`).
-   - Present every planned feature, Go/Rust alternative package (with latest checked version), and fallback recommendation (custom native build vs. sidecar vs. defer) to the developer.
-   - **Mandatory Sign-Off Gate**: Once the developer confirms the plan and package choices, lock approval before implementation:
+   - Present every planned feature, verified Go/Rust candidate (version, release recency, license, OSV.dev advisory check, repository URL, and 10-criteria compatibility matrix), or native/sidecar fallback recommendation to the developer. Any package missing live evidence must be flagged `unverified`.
+   - **Mandatory Sign-Off Gate**: Once the developer confirms the plan and package choices, lock approval before implementation (and before running `go get` or `cargo add`):
      ```bash
      python3 <plugin-root>/engine/checkpoint-manager/state_manager.py approve-plan --workspace . --target <go|rust> --decision "<vendor/pkg>=<chosen_strategy>"
      ```
