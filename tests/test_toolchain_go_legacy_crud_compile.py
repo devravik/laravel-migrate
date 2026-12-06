@@ -49,6 +49,27 @@ class TestM69GoToolchainCrudCompile(unittest.TestCase):
             vet = subprocess.run(["go", "vet", "./..."], cwd=str(go_dir), env=net_env, capture_output=True, text=True, check=False)
             self.assertEqual(vet.returncode, 0, f"go vet failed:\n{vet.stderr}\n{vet.stdout}")
 
+    def test_m76_rich_legacy_go_with_prefix_routekey_crypto_policies_webhooks_compiles(self) -> None:
+        self.assertIsNotNone(shutil.which("laravel"), "Requires official `laravel` CLI on PATH.")
+        self.assertIsNotNone(shutil.which("go"), "Requires `go` toolchain on PATH.")
+        rich_fx = _load("rich_fx_go", "tests/test_practical_legacy_parity.py")
+        net_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_dir = ws / "legacy-php"
+            rich_fx._write_rich_legacy_app(php_dir)
+            audit_dir = ws / ".laravel-migrate" / "audit"
+            audit_mod.audit_laravel_app(php_dir, audit_dir)
+
+            go_dir = ws / "legacy-go"
+            subprocess.run(["laravel", "new", "legacy-go", "--go"], cwd=str(ws), env=net_env, check=True, capture_output=True)
+            scaffold_mod.generate_from_audit(audit_dir, go_dir, "go", allow_overwrite=True)
+
+            bld = subprocess.run(["go", "build", "./..."], cwd=str(go_dir), env=net_env, capture_output=True, text=True, check=False)
+            self.assertEqual(bld.returncode, 0, f"Go build failed:\n{bld.stderr}\n{bld.stdout}")
+            vet = subprocess.run(["go", "vet", "./..."], cwd=str(go_dir), env=net_env, capture_output=True, text=True, check=False)
+            self.assertEqual(vet.returncode, 0, f"go vet failed:\n{vet.stderr}\n{vet.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

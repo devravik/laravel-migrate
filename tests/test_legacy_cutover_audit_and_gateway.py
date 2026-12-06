@@ -693,7 +693,8 @@ class TestM68M71OfflineLegacyCutoverParity(unittest.TestCase):
                 self.assertIn(fn, rs_orders_h)
             self.assertIn('col("deleted_at").is_null()', rs_orders_h)
             self.assertIn("deleted_at: laravel::now()", rs_orders_h)
-            self.assertIn(".paginate(15).await?", rs_orders_h)
+            self.assertIn(".paginate(per_page).await?", rs_orders_h)
+            self.assertIn(".unwrap_or(15)", rs_orders_h)
 
             rs_routes = (rs_dir / "src" / "routes" / "api.rs").read_text(encoding="utf-8")
             self.assertIn('"/health"', rs_routes)

@@ -47,6 +47,25 @@ class TestM69RustToolchainCrudCompile(unittest.TestCase):
             chk = subprocess.run(["cargo", "check", "--tests"], cwd=str(rs_dir), env=net_env, capture_output=True, text=True, check=False)
             self.assertEqual(chk.returncode, 0, f"cargo check --tests failed:\n{chk.stderr}\n{chk.stdout}")
 
+    def test_m76_rich_legacy_rust_with_prefix_routekey_crypto_policies_webhooks_compiles(self) -> None:
+        self.assertIsNotNone(shutil.which("laravel"), "Requires official `laravel` CLI on PATH.")
+        self.assertIsNotNone(shutil.which("cargo"), "Requires `cargo` Rust toolchain on PATH.")
+        rich_fx = _load("rich_fx_rs", "tests/test_practical_legacy_parity.py")
+        net_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_dir = ws / "legacy-php"
+            rich_fx._write_rich_legacy_app(php_dir)
+            audit_dir = ws / ".laravel-migrate" / "audit"
+            audit_mod.audit_laravel_app(php_dir, audit_dir)
+
+            rs_dir = ws / "legacy-rust"
+            subprocess.run(["laravel", "new", "legacy-rust", "--rust"], cwd=str(ws), env=net_env, check=True, capture_output=True)
+            scaffold_mod.generate_from_audit(audit_dir, rs_dir, "rust", allow_overwrite=True)
+
+            chk = subprocess.run(["cargo", "check", "--tests"], cwd=str(rs_dir), env=net_env, capture_output=True, text=True, check=False)
+            self.assertEqual(chk.returncode, 0, f"cargo check --tests failed:\n{chk.stderr}\n{chk.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -159,12 +159,24 @@ def _build_expected_response(
             "csv_headers": csv_headers,
         }
 
+    expected_html: dict[str, Any] | None = None
+    if ct_base == "text/html":
+        html_raw = exec_res.get("body") or ""
+        title_m = re.search(r"<title[^>]*>(.*?)</title>", html_raw, re.IGNORECASE | re.DOTALL)
+        form_actions = re.findall(r'<form\b[^>]*action=["\']([^"\']*)["\']', html_raw, re.IGNORECASE)
+        expected_html = {
+            "title": re.sub(r"\s+", " ", title_m.group(1)).strip() if title_m else None,
+            "form_actions": form_actions,
+            "forbid_text": ["Whoops!", "Stack trace:", "Fatal error:"],
+        }
+
     return {
         "status": status,
         "content_type_prefix": content_type.split(";")[0].strip(),
         "redirect_location": headers.get("location"),
         "json_schema": infer_json_schema(parsed_json) if parsed_json is not None else None,
         "json_body": parsed_json,
+        "expected_html": expected_html,
         "validation_error_keys": validation_keys,
         "require_validation_envelope": require_validation_envelope,
         "pagination_keys": pagination_keys,
@@ -486,6 +498,154 @@ def capture_cli_scenario(
     return {"contract_id": cid, "exit_code": proc.returncode, "path": str(out_path)}
 
 
+def generate_three_way_spec_from_audit(
+    audit_dir: Path,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """M77: Synthesize a runnable PHP <-> Go <-> Rust 3-way parity & handoff spec from audit artifacts."""
+    a_root = Path(audit_dir).resolve()
+    inventory = json.loads((a_root / "inventory.json").read_text(encoding="utf-8"))
+    db_info = json.loads((a_root / "database.json").read_text(encoding="utf-8"))
+
+    hidden_by_table: dict[str, list[str]] = {}
+    for m_rel, md in (inventory.get("model_details") or {}).items():
+        if isinstance(md, dict) and md.get("hidden"):
+            key = str(md.get("table") or Path(str(m_rel)).stem.lower())
+            hidden_by_table[key] = [str(c) for c in md["hidden"]]
+
+    eff_tables = (db_info.get("effective_schema") or {}).get("tables") or db_info.get("effective_schema") or {}
+    requests: list[dict[str, Any]] = [
+        {"name": "health_parity", "method": "GET", "uri": "/api/health", "expected_status": 200},
+    ]
+    seen_req: set[tuple[str, str, int]] = {("GET", "/api/health", 200)}
+    handoff_steps: list[dict[str, Any]] = []
+
+    for rt in inventory.get("routes") or []:
+        if not isinstance(rt, dict):
+            continue
+        method = str(rt.get("method") or "GET").upper()
+        uri = str(rt.get("uri") or "/")
+        mws = [str(m).lower() for m in (rt.get("middleware") or [])]
+        is_auth = any("sanctum" in m or m == "auth" or m.startswith("auth:") for m in mws)
+        is_inertia = bool(rt.get("inertia_component"))
+
+        forbid_cols: list[str] = []
+        for tbl_k, h_cols in hidden_by_table.items():
+            if tbl_k in uri.lower() or tbl_k.rstrip("s") in uri.lower():
+                forbid_cols.extend(h_cols)
+        forbid_cols = sorted(set(forbid_cols))
+
+        if is_auth and method == "GET" and "{" not in uri:
+            key = (method, uri, 401)
+            if key not in seen_req:
+                seen_req.add(key)
+                requests.append(
+                    {
+                        "name": f"unauth_{_slug_feature(uri)}_401",
+                        "method": method,
+                        "uri": uri,
+                        "headers": {"Accept": "application/json"},
+                        "expected_status": 401,
+                    }
+                )
+        elif method == "GET" and "{" not in uri and uri not in ("/up", "/health", "/api/health"):
+            key = (method, uri, 200)
+            if key not in seen_req:
+                seen_req.add(key)
+                req_item: dict[str, Any] = {
+                    "name": f"get_{_slug_feature(uri)}",
+                    "method": "GET",
+                    "uri": uri,
+                    "headers": {"X-Inertia": "true"} if is_inertia else {"Accept": "application/json"},
+                    "volatile_fields": ["created_at", "updated_at", "deleted_at", "version"],
+                    "expected_status": 200,
+                }
+                if forbid_cols:
+                    req_item["forbid_fields"] = forbid_cols
+                requests.append(req_item)
+        elif method == "GET" and "{" in uri:
+            missing_uri = re.sub(r"\{[^}]+\}", "999999999", uri)
+            key = ("GET", missing_uri, 404)
+            if key not in seen_req and not is_auth:
+                seen_req.add(key)
+                requests.append(
+                    {
+                        "name": f"missing_{_slug_feature(uri)}_404",
+                        "method": "GET",
+                        "uri": missing_uri,
+                        "headers": {"Accept": "application/json"},
+                        "expected_status": 404,
+                    }
+                )
+        elif method == "POST" and not is_auth and "{" not in uri and "webhook" not in uri.lower() and "login" not in uri.lower():
+            key = ("POST", uri, 422)
+            if key not in seen_req:
+                seen_req.add(key)
+                requests.append(
+                    {
+                        "name": f"invalid_{_slug_feature(uri)}_422",
+                        "method": "POST",
+                        "uri": uri,
+                        "headers": {"Accept": "application/json"},
+                        "json_body": {},
+                        "expected_status": 422,
+                    }
+                )
+
+    # Synthesize a sample cross-backend handoff sequence for the first resource table with CRUD routes
+    for tbl, tmeta in sorted(eff_tables.items()):
+        if tbl in ("users", "migrations", "personal_access_tokens", "sessions", "jobs", "failed_jobs", "cache"):
+            continue
+        has_crud = any(
+            isinstance(r, dict) and str(r.get("method", "")).upper() == "POST" and f"/{tbl}" in str(r.get("uri", ""))
+            for r in (inventory.get("routes") or [])
+        )
+        if not has_crud:
+            continue
+        cols = (tmeta.get("columns") or {}) if isinstance(tmeta, dict) else {}
+        pk_set = set(tmeta.get("primary_key") or ["id"])
+        sample_body: dict[str, Any] = {}
+        for cn, cm in cols.items():
+            if cn in pk_set or cn in ("created_at", "updated_at", "deleted_at"):
+                continue
+            if cm.get("stored_as") or cm.get("virtual_as"):
+                continue
+            ctype = str(cm.get("type") or "").upper()
+            if "INT" in ctype:
+                sample_body[cn] = 1
+            elif "BOOL" in ctype:
+                sample_body[cn] = True
+            elif "DECIMAL" in ctype or "NUMERIC" in ctype:
+                sample_body[cn] = "19.90"
+            elif cm.get("notnull", True):
+                sample_body[cn] = f"SYNTH-{cn[:8].upper()}"
+        if sample_body:
+            api_base = f"/api/{tbl}"
+            forbid_c = hidden_by_table.get(tbl, [])
+            handoff_steps.extend(
+                [
+                    {"name": "create_on_php", "backend": "php", "method": "POST", "uri": api_base, "json_body": sample_body, "expected_status": 201, "capture_id_from_json": "id", **({"forbid_fields": forbid_c} if forbid_c else {})},
+                    {"name": "read_on_go", "backend": "go", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 200, **({"forbid_fields": forbid_c} if forbid_c else {})},
+                    {"name": "read_on_rust", "backend": "rust", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 200, **({"forbid_fields": forbid_c} if forbid_c else {})},
+                    {"name": "delete_on_go", "backend": "go", "method": "DELETE", "uri": f"{api_base}/{{id}}", "expected_status": 200},
+                    {"name": "confirm_404_on_rust", "backend": "rust", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 404},
+                    {"name": "confirm_404_on_php", "backend": "php", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 404},
+                ]
+            )
+            break
+
+    spec = {
+        "schema_version": 1,
+        "generated_from": str(a_root),
+        "requests": requests,
+        "handoff_steps": handoff_steps,
+    }
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
+    return spec
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Capture Laravel PHP behavioural contracts.")
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -507,7 +667,15 @@ def main(argv: list[str] | None = None) -> int:
     p_cli.add_argument("--feature", default="console")
     p_cli.add_argument("cmd", nargs=argparse.REMAINDER)
 
+    p_synth = sub.add_parser("synth-three-way", help="Synthesize runnable 3-way parity & handoff spec from audit.")
+    p_synth.add_argument("--audit-dir", required=True)
+    p_synth.add_argument("--output", required=True)
+
     args = parser.parse_args(argv)
+    if args.mode == "synth-three-way":
+        res = generate_three_way_spec_from_audit(Path(args.audit_dir), Path(args.output))
+        print(json.dumps({"requests": len(res["requests"]), "handoff_steps": len(res["handoff_steps"]), "output": args.output}, indent=2))
+        return 0
     if args.mode == "from-audit":
         res = extract_contracts_from_audit(
             Path(args.audit_dir), Path(args.source), Path(args.output)

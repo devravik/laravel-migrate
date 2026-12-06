@@ -558,6 +558,74 @@ def _compute_switch_readiness(
     }
 
 
+def _compute_dual_target_summary(
+    ws: Path,
+    mig: Path,
+    state: dict[str, Any],
+    three_way: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Summarize parallel PHP <-> Go <-> Rust readiness when migrating to both Go and Rust."""
+    targets_cfg = state.get("targets") or {}
+    approvals = state.get("plan_approvals") or {}
+    features = state.get("features") or {}
+    per_target: dict[str, dict[str, Any]] = {}
+
+    for kind in ("go", "rust"):
+        t_meta = targets_cfg.get(kind)
+        t_path = Path(t_meta["path"]) if isinstance(t_meta, dict) and t_meta.get("path") else None
+        configured = bool(t_path and t_path.is_dir())
+        plan_ok = (mig / "plans" / kind / "plan.json").is_file()
+        approved = bool((approvals.get(kind) or {}).get("approved"))
+
+        rm_doc = _load_optional(mig / "generated" / kind / "route-mapping.json")
+        if rm_doc is None and t_path is not None:
+            rm_doc = _load_optional(t_path.parent / ".laravel-migrate-generated" / kind / "route-mapping.json")
+        rm_routes = list(rm_doc.get("routes") or []) if isinstance(rm_doc, dict) else []
+        impl_routes = sum(1 for r in rm_routes if str(r.get("status") or "").lower() in ("implemented", "verified"))
+
+        t_feats = [v for v in features.values() if isinstance(v, dict) and v.get("target") == kind]
+        ver_feats = sum(1 for v in t_feats if v.get("status") == "verified")
+        per_target[kind] = {
+            "configured": configured,
+            "path": str(t_path) if t_path else None,
+            "plan_present": plan_ok,
+            "plan_approved": approved,
+            "route_mapping_present": rm_doc is not None,
+            "routes_implemented": impl_routes,
+            "routes_total": len(rm_routes),
+            "features_count": len(t_feats),
+            "verified_features_count": ver_feats,
+        }
+
+    both_configured = per_target["go"]["configured"] and per_target["rust"]["configured"]
+    tw_ok = bool(
+        three_way
+        and three_way.get("overall_status") == "verified"
+        and (bool(three_way.get("handoff_verified", True)) if three_way.get("handoff_results") else True)
+    )
+    if not both_configured:
+        dual_status = "single_target_only"
+    elif (
+        tw_ok
+        and per_target["go"]["route_mapping_present"]
+        and per_target["rust"]["route_mapping_present"]
+        and per_target["go"]["routes_implemented"] == per_target["go"]["routes_total"] > 0
+        and per_target["rust"]["routes_implemented"] == per_target["rust"]["routes_total"] > 0
+    ):
+        dual_status = "verified"
+    elif tw_ok or per_target["go"]["route_mapping_present"] or per_target["rust"]["route_mapping_present"]:
+        dual_status = "partially_verified"
+    else:
+        dual_status = "unverified"
+
+    return {
+        "both_targets_configured": both_configured,
+        "three_way_verified": tw_ok,
+        "dual_target_status": dual_status,
+        "targets": per_target,
+    }
+
+
 def _reconcile_feature_statuses(
     diff: dict[str, Any] | None,
     component_statuses: dict[str, str],
@@ -886,6 +954,9 @@ def build_parity_report(
     ledger["summary"]["switch_readiness"] = switch_readiness["status"]
     ledger["summary"]["ready_to_switch"] = switch_readiness["ready_to_switch"]
 
+    dual_target = _compute_dual_target_summary(ws, mig, state, three_way)
+    ledger["summary"]["dual_target_status"] = dual_target["dual_target_status"]
+
     vals = set(component_statuses.values())
     if "failed" in vals or switch_readiness["status"] == "failed":
         overall = "failed"
@@ -909,6 +980,7 @@ def build_parity_report(
         "gates": component_statuses,
         "cutover_checks": cutover_checks,
         "switch_readiness": switch_readiness,
+        "dual_target_summary": dual_target,
         "evidence_tiers": evidence_tiers,
         **({"test_translation_coverage": test_cov} if test_cov is not None else {}),
         "compatibility_ledger_summary": ledger["summary"],
@@ -949,6 +1021,20 @@ def build_parity_report(
         md_lines.append(f"- `{sck}`: `{scv}`")
     if switch_readiness["blockers"]:
         md_lines.append(f"- **Blockers**: {switch_readiness['blockers']}")
+
+    md_lines.extend(
+        [
+            "",
+            "## Dual-Target Summary (Go & Rust)",
+            "",
+            f"- **Dual-Target Status**: `{dual_target['dual_target_status']}` (`both_targets_configured={dual_target['both_targets_configured']}`, `three_way_verified={dual_target['three_way_verified']}`)",
+        ]
+    )
+    for dk in ("go", "rust"):
+        dm = dual_target["targets"][dk]
+        md_lines.append(
+            f"- `{dk}`: configured=`{dm['configured']}`, plan_approved=`{dm['plan_approved']}`, routes=`{dm['routes_implemented']}/{dm['routes_total']}`, verified_features=`{dm['verified_features_count']}/{dm['features_count']}`"
+        )
 
     if test_cov is not None:
         md_lines.extend(
