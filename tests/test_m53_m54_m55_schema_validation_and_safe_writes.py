@@ -225,7 +225,7 @@ class TestM53M54M55SchemaValidationAndSafeWrites(unittest.TestCase):
             by_route = {r["route"]: r["status"] for r in res["route_mappings"]}
             self.assertEqual(by_route["GET /api/adjustments"], "implemented")
             self.assertEqual(by_route["POST /api/adjustments"], "implemented")
-            self.assertEqual(by_route["PUT /api/adjustments/{id}"], "unverified")
+            self.assertEqual(by_route["PUT /api/adjustments/{id}"], "implemented")
             self.assertEqual(by_route["POST /api/webhooks/stripe"], "unsupported")
             self.assertEqual(by_route["GET /api/legacy-export"], "intentionally_removed_with_approval")
 

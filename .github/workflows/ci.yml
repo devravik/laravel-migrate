@@ -43,6 +43,9 @@ jobs:
           test_m50_and_m35_orchestration_and_semantics.TestM50AndM35OrchestrationAndSemantics.test_m35_laravel_semantic_regressions_live_composer_and_redis_locks
           test_m56_m57_session_queue_sanctum_and_rollback.TestM56M57SessionQueueSanctumAndRollback.test_m56_m57_live_sanctum_abilities_session_queue_and_full_rollback
           test_m59_m60_streaming_and_legacy_corpus.TestM59M63M66LivePostgres
+          test_m68_m71_legacy_cutover_parity.TestM69GoToolchainCrudCompile
+          test_m68_m71_legacy_cutover_parity.TestM69RustToolchainCrudCompile
+          test_m73_live_three_way_production_switch
           test_e2e_real_laravel_migration.TestRealCompiledE2EMigration
           test_e2e_real_laravel_migration.TestScaffoldedLaravelFrameworkE2E
           test_e2e_real_laravel_migration.TestRealFrameworkMigrationE2E
@@ -91,6 +94,7 @@ jobs:
           tests.test_e2e_real_laravel_migration.TestRealFrameworkMigrationE2E.test_e2e_migrate_php_app_into_genuine_laravel_go_scaffold
           tests.test_m53_m54_m55_schema_validation_and_safe_writes
           tests.test_m42_m48_m49_corpus_frontend_and_ops
+          tests.test_m68_m71_legacy_cutover_parity.TestM69GoToolchainCrudCompile
 
   rust-framework:
     runs-on: ubuntu-latest
@@ -126,6 +130,7 @@ jobs:
           tests.test_e2e_real_laravel_migration.TestRealFrameworkMigrationE2E.test_e2e_migrate_php_app_into_genuine_laravel_rust_scaffold
           tests.test_m67_rust_schema_parity
           tests.test_m53_m54_m55_schema_validation_and_safe_writes
+          tests.test_m68_m71_legacy_cutover_parity.TestM69RustToolchainCrudCompile
 
   live-postgres-docker-and-php-interop:
     runs-on: ubuntu-latest
@@ -204,6 +209,7 @@ jobs:
           tests.test_m56_m57_session_queue_sanctum_and_rollback
           tests.test_m59_m60_streaming_and_legacy_corpus
           tests.test_m65_live_schema_execution
+          tests.test_m73_live_three_way_production_switch
 
   live-mysql-integration:
     runs-on: ubuntu-latest

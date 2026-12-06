@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -15,6 +16,19 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from package_advisor import assess_packages  # noqa: E402
+
+
+def _load_sql_ddl_parser():
+    cmp_path = Path(__file__).resolve().parent.parent / "database-comparator" / "compare_database.py"
+    spec = importlib.util.spec_from_file_location("lm_audit_compare_db", cmp_path)
+    if spec and spec.loader:
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return getattr(mod, "parse_sql_ddl_schema", None)
+    return None
+
+
+parse_sql_ddl_schema = _load_sql_ddl_parser()
 
 
 SECRET_ENV_PATTERNS = re.compile(
@@ -42,6 +56,199 @@ MODEL_FILLABLE_RE = re.compile(r"\$fillable\s*=\s*\[([^\]]*)\]", re.DOTALL)
 MODEL_CASTS_RE = re.compile(r"(?:\$casts\s*=\s*\[|function\s+casts\s*\([^)]*\)\s*(?::\s*array)?\s*\{\s*return\s*\[)([^\]]*)\]", re.DOTALL)
 RULE_ENTRY_RE = re.compile(r"['\"]([a-zA-Z0-9_.*-]+)['\"]\s*=>\s*([^,\n\]]+)")
 POLICY_METHOD_RE = re.compile(r"public\s+function\s+([a-zA-Z0-9_]+)\s*\(")
+
+
+def _find_matching_bracket(text: str, open_pos: int, open_ch: str = "[", close_ch: str = "]") -> int:
+    """Return index right after matching close bracket, respecting single/double quotes."""
+    depth = 1
+    i = open_pos + 1
+    in_q: str | None = None
+    n = len(text)
+    while i < n and depth > 0:
+        ch = text[i]
+        if in_q:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_q:
+                in_q = None
+        else:
+            if ch in ("'", '"'):
+                in_q = ch
+            elif ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+        i += 1
+    return i
+
+
+def _normalize_php_rule_item(item: str) -> list[str]:
+    """Translate a single PHP array-rule item (string literal or Rule:: helper) into pipe rule tokens."""
+    tok = item.strip().strip(",").strip()
+    if not tok:
+        return []
+    if (tok.startswith("'") and tok.endswith("'")) or (tok.startswith('"') and tok.endswith('"')):
+        inner = tok[1:-1].strip()
+        return [p.strip() for p in inner.split("|") if p.strip()]
+    if tok.startswith("Rule::unique"):
+        m = re.search(r"Rule::unique\s*\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*['\"]([^'\"]+)['\"])?\s*\)", tok)
+        if m:
+            tbl, col = m.group(1), m.group(2) or "NULL"
+            if "->ignore(" in tok:
+                ign_m = re.search(r"->ignore\s*\(\s*([^)]+)\)", tok)
+                ign_arg = (ign_m.group(1).strip().strip("'\"") if ign_m else "") or "route_id"
+                if "$" in ign_arg or "->" in ign_arg:
+                    ign_arg = "route_id"
+                return [f"unique:{tbl},{col},{ign_arg}"]
+            return [f"unique:{tbl},{col}"]
+    if tok.startswith("Rule::exists"):
+        m = re.search(r"Rule::exists\s*\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*['\"]([^'\"]+)['\"])?\s*\)", tok)
+        if m:
+            return [f"exists:{m.group(1)}" + (f",{m.group(2)}" if m.group(2) else "")]
+    if tok.startswith("Rule::in"):
+        m = re.search(r"Rule::in\s*\(\s*\[([^\]]+)\]\s*\)", tok)
+        if m:
+            vals = re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
+            if vals:
+                return [f"in:{','.join(vals)}"]
+    if tok.startswith("Rule::notIn"):
+        m = re.search(r"Rule::notIn\s*\(\s*\[([^\]]+)\]\s*\)", tok)
+        if m:
+            vals = re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
+            if vals:
+                return [f"not_in:{','.join(vals)}"]
+    if "requiredIf" in tok:
+        return ["sometimes"]
+    return []
+
+
+def _parse_php_rule_array_block(block: str) -> dict[str, str]:
+    """Parse a PHP validation associative array supporting string rules and multiline nested array rules."""
+    rules: dict[str, str] = {}
+    i = 0
+    n = len(block)
+    key_re = re.compile(r"['\"]([a-zA-Z0-9_.*-]+)['\"]\s*=>\s*")
+    while i < n:
+        km = key_re.search(block, i)
+        if not km:
+            break
+        field = km.group(1)
+        val_start = km.end()
+        while val_start < n and block[val_start].isspace():
+            val_start += 1
+        if val_start >= n:
+            break
+        if block[val_start] == "[":
+            arr_end = _find_matching_bracket(block, val_start, "[", "]")
+            arr_inner = block[val_start + 1 : arr_end - 1]
+            # Split array elements respecting quotes and parentheses
+            items: list[str] = []
+            cur: list[str] = []
+            p_depth = 0
+            b_depth = 0
+            q_char: str | None = None
+            idx = 0
+            while idx < len(arr_inner):
+                ch = arr_inner[idx]
+                if q_char:
+                    cur.append(ch)
+                    if ch == "\\" and idx + 1 < len(arr_inner):
+                        idx += 1
+                        cur.append(arr_inner[idx])
+                    elif ch == q_char:
+                        q_char = None
+                else:
+                    if ch in ("'", '"'):
+                        q_char = ch
+                        cur.append(ch)
+                    elif ch == "(":
+                        p_depth += 1
+                        cur.append(ch)
+                    elif ch == ")":
+                        p_depth = max(0, p_depth - 1)
+                        cur.append(ch)
+                    elif ch == "[":
+                        b_depth += 1
+                        cur.append(ch)
+                    elif ch == "]":
+                        b_depth = max(0, b_depth - 1)
+                        cur.append(ch)
+                    elif ch == "," and p_depth == 0 and b_depth == 0:
+                        items.append("".join(cur))
+                        cur = []
+                    else:
+                        cur.append(ch)
+                idx += 1
+            if cur:
+                items.append("".join(cur))
+            tokens: list[str] = []
+            for item in items:
+                tokens.extend(_normalize_php_rule_item(item))
+            if tokens:
+                rules[field] = "|".join(tokens)
+            i = arr_end
+        elif block[val_start] in ("'", '"'):
+            q = block[val_start]
+            j = val_start + 1
+            while j < n:
+                if block[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if block[j] == q:
+                    break
+                j += 1
+            val = block[val_start + 1 : j].strip()
+            if val:
+                rules[field] = val
+            i = j + 1
+        else:
+            # Skip simple variable/expression value until comma/newline
+            stmt_end = val_start
+            while stmt_end < n and block[stmt_end] not in (",", "\n"):
+                stmt_end += 1
+            i = stmt_end + 1
+    return rules
+
+
+def inspect_controller_actions(source_dir: Path) -> dict[str, Any]:
+    """Extract inline controller validation rules, pagination style, and API Resource usage."""
+    actions_by_controller: dict[str, Any] = {}
+    inline_rules: dict[str, dict[str, str]] = {}
+    for rel in _list_php_files(source_dir, "app/Http/Controllers"):
+        text = _read_text(source_dir / rel)
+        ctrl_name = Path(rel).stem
+        pagination_modes: list[str] = []
+        if re.search(r"->paginate\s*\(", text):
+            pagination_modes.append("length_aware")
+        if re.search(r"->simplePaginate\s*\(", text):
+            pagination_modes.append("simple")
+        if re.search(r"->cursorPaginate\s*\(", text):
+            pagination_modes.append("cursor")
+        resources_used = sorted(set(re.findall(r"([A-Za-z0-9_]+Resource)::(?:collection|make)\s*\(|new\s+([A-Za-z0-9_]+Resource)\s*\(", text)))
+        flat_res = sorted({a or b for a, b in resources_used if (a or b)})
+        form_requests = sorted(set(re.findall(r"\b([A-Za-z0-9_]+Request)\s+\$", text)))
+
+        # Inline $request->validate([...]) and Validator::make(..., [...])
+        extracted_inline: dict[str, str] = {}
+        for vm in re.finditer(r"(?:->validate|Validator::make)\s*\([^;\[]*?\[", text, re.DOTALL):
+            arr_open = text.find("[", vm.start(), vm.end())
+            if arr_open != -1:
+                arr_end = _find_matching_bracket(text, arr_open, "[", "]")
+                parsed = _parse_php_rule_array_block(text[arr_open + 1 : arr_end - 1])
+                extracted_inline.update(parsed)
+        if extracted_inline:
+            inline_rules[rel] = extracted_inline
+
+        actions_by_controller[ctrl_name] = {
+            "file": rel,
+            "pagination_modes": pagination_modes,
+            "api_resources": flat_res,
+            "form_requests": form_requests,
+            "has_inline_validation": bool(extracted_inline),
+            "uses_soft_deletes_queries": bool(re.search(r"(?:withTrashed|onlyTrashed|restore|forceDelete)", text)),
+        }
+    return {"controllers": actions_by_controller, "inline_request_rules": inline_rules}
 
 RESOURCE_ACTIONS = (
     ("get", "", "index"),
@@ -218,28 +425,41 @@ def inspect_routes_static(source_dir: Path) -> list[dict[str, Any]]:
                     active_mw.extend(re.findall(r"['\"]([^'\"]+)['\"]", mw_call.group(1)))
 
             method_l = method.lower()
+            controller_hint: str | None = None
+            stmt_tail = text[match.end() : stmt_end] if stmt_end != -1 else text[match.end() : match.end() + 250]
+            cm_arr = re.search(r"\[\s*([A-Za-z0-9_\\]+)::class\s*,\s*['\"]([a-zA-Z0-9_]+)['\"]\s*\]", stmt_tail)
+            cm_str = re.search(r"['\"]([A-Za-z0-9_\\]+@[a-zA-Z0-9_]+)['\"]", stmt_tail)
+            cm_res = re.search(r",\s*([A-Za-z0-9_\\]+)::class\s*\)", stmt_tail)
+            if cm_arr:
+                controller_hint = f"{cm_arr.group(1).split(chr(92))[-1]}@{cm_arr.group(2)}"
+            elif cm_str:
+                controller_hint = cm_str.group(1).split("\\")[-1]
+            elif cm_res:
+                controller_hint = cm_res.group(1).split("\\")[-1]
             if method_l in ("resource", "apiresource"):
                 actions = API_RESOURCE_ACTIONS if method_l == "apiresource" else RESOURCE_ACTIONS
                 base_uri = _join_uri(full_prefix, raw_uri)
                 for http_m, suffix, action_name in actions:
-                    discovered.append(
-                        {
-                            "file": rel,
-                            "method": http_m,
-                            "uri": f"{base_uri}{suffix}",
-                            "action": action_name,
-                            "middleware": sorted(set(active_mw)),
-                        }
-                    )
-            else:
-                discovered.append(
-                    {
+                    entry: dict[str, Any] = {
                         "file": rel,
-                        "method": method_l,
-                        "uri": _join_uri(full_prefix, raw_uri),
+                        "method": http_m,
+                        "uri": f"{base_uri}{suffix}",
+                        "action": action_name,
                         "middleware": sorted(set(active_mw)),
                     }
-                )
+                    if controller_hint:
+                        entry["controller"] = f"{controller_hint.split('@')[0]}@{action_name}"
+                    discovered.append(entry)
+            else:
+                entry = {
+                    "file": rel,
+                    "method": method_l,
+                    "uri": _join_uri(full_prefix, raw_uri),
+                    "middleware": sorted(set(active_mw)),
+                }
+                if controller_hint:
+                    entry["controller"] = controller_hint
+                discovered.append(entry)
     return discovered
 
 
@@ -347,9 +567,16 @@ def inspect_requests_and_policies(source_dir: Path) -> tuple[dict[str, Any], dic
     request_rules: dict[str, Any] = {}
     for rel in _list_php_files(source_dir, "app/Http/Requests"):
         text = _read_text(source_dir / rel)
-        rules = {k: v.strip() for k, v in RULE_ENTRY_RE.findall(text)}
-        if rules:
-            request_rules[rel] = rules
+        parsed_rules: dict[str, str] = {}
+        rules_m = re.search(r"function\s+rules\s*\([^)]*\)[^{]*\{.*?return\s*\[", text, re.DOTALL)
+        if rules_m:
+            arr_open = rules_m.end() - 1
+            arr_end = _find_matching_bracket(text, arr_open, "[", "]")
+            parsed_rules = _parse_php_rule_array_block(text[arr_open + 1 : arr_end - 1])
+        if not parsed_rules:
+            parsed_rules = {k: v.strip() for k, v in RULE_ENTRY_RE.findall(text)}
+        if parsed_rules:
+            request_rules[rel] = parsed_rules
 
     policy_abilities: dict[str, list[str]] = {}
     for rel in _list_php_files(source_dir, "app/Policies"):
@@ -1092,14 +1319,22 @@ def _parse_blueprint_operations(block: str) -> list[dict[str, Any]]:
         if m := re.search(r"\$table->renameColumn\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)", stmt):
             ops.append({"op": "rename_column", "from": m.group(1), "to": m.group(2)})
             continue
-        if m := re.search(r"\$table->(index|unique|primary)\s*\(\s*(\[[^\]]+\]|['\"][^'\"]+['\"])", stmt):
-            cols = re.findall(r"['\"]([^'\"]+)['\"]", m.group(2))
-            ops.append({"op": "add_index", "kind": m.group(1), "columns": cols})
-            continue
         if m := re.search(
-            r"\$table->foreign\s*\(\s*['\"]([^'\"]+)['\"]\s*\)->references\s*\(\s*['\"]([^'\"]+)['\"]\s*\)->on\s*\(\s*['\"]([^'\"]+)['\"]\s*\)",
+            r"\$table->(index|unique|primary)\s*\(\s*(\[[^\]]+\]|['\"][^'\"]+['\"])(?:\s*,\s*['\"]([^'\"]+)['\"])?",
             stmt,
         ):
+            cols = re.findall(r"['\"]([^'\"]+)['\"]", m.group(2))
+            idx_op: dict[str, Any] = {"op": "add_index", "kind": m.group(1), "columns": cols}
+            if m.group(3):
+                idx_op["name"] = m.group(3)
+            ops.append(idx_op)
+            continue
+        if m := re.search(
+            r"\$table->foreign\s*\(\s*(\[[^\]]+\]|['\"][^'\"]+['\"])\s*\)->references\s*\(\s*(\[[^\]]+\]|['\"][^'\"]+['\"])\s*\)->on\s*\(\s*['\"]([^'\"]+)['\"]\s*\)",
+            stmt,
+        ):
+            from_cols = re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
+            to_cols = re.findall(r"['\"]([^'\"]+)['\"]", m.group(2))
             on_del = "NO ACTION"
             on_upd = "NO ACTION"
             if "->cascadeOnDelete()" in stmt:
@@ -1112,24 +1347,43 @@ def _parse_blueprint_operations(block: str) -> list[dict[str, Any]]:
                 on_del = dm.group(1).upper()
             if "->cascadeOnUpdate()" in stmt:
                 on_upd = "CASCADE"
+            elif "->nullOnUpdate()" in stmt:
+                on_upd = "SET NULL"
+            elif "->restrictOnUpdate()" in stmt:
+                on_upd = "RESTRICT"
             elif um := re.search(r"->onUpdate\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", stmt):
                 on_upd = um.group(1).upper()
-            ops.append({"op": "add_fk", "from": m.group(1), "to": m.group(2), "table": m.group(3), "on_delete": on_del, "on_update": on_upd})
+            ops.append(
+                {
+                    "op": "add_fk",
+                    "columns": from_cols,
+                    "references": to_cols,
+                    "from": from_cols[0] if len(from_cols) == 1 else "",
+                    "to": to_cols[0] if len(to_cols) == 1 else "",
+                    "table": m.group(3),
+                    "on_delete": on_del,
+                    "on_update": on_upd,
+                    "deferrable": "->deferrable(" in stmt,
+                }
+            )
             continue
 
         col_m = re.search(
-            r"\$table->(foreignId|foreignUuid|foreignUlid|uuid|ulid|string|char|text|mediumText|longText|integer|bigInteger|unsignedBigInteger|unsignedInteger|smallInteger|tinyInteger|decimal|float|double|boolean|json|jsonb|date|dateTime|time|timestamp|enum)\s*\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*([^)]+))?\)",
+            r"\$table->(foreignId|foreignUuid|foreignUlid|uuid|ulid|string|char|text|mediumText|longText|integer|bigInteger|unsignedBigInteger|unsignedInteger|smallInteger|tinyInteger|decimal|float|double|boolean|json|jsonb|date|dateTime|time|timestamp|enum)\s*\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*(.+?))?\)(?=->|;|$)",
             stmt,
         )
         if col_m:
             lar_type, col_name, extra = col_m.groups()
             notnull = "->nullable()" not in stmt
+            is_unsigned = lar_type in ("unsignedBigInteger", "unsignedInteger") or "->unsigned()" in stmt
+            enum_vals = re.findall(r"['\"]([^'\"]+)['\"]", extra) if (lar_type == "enum" and extra) else []
+            enum_sql = "ENUM(" + ",".join(f"'{v}'" for v in enum_vals) + ")" if enum_vals else "VARCHAR(255)"
             type_map = {
                 "foreignId": "BIGINT",
-                "bigInteger": "BIGINT",
-                "unsignedBigInteger": "BIGINT",
-                "integer": "INTEGER",
-                "unsignedInteger": "INTEGER",
+                "bigInteger": "BIGINT UNSIGNED" if is_unsigned else "BIGINT",
+                "unsignedBigInteger": "BIGINT UNSIGNED",
+                "integer": "INTEGER UNSIGNED" if is_unsigned else "INTEGER",
+                "unsignedInteger": "INTEGER UNSIGNED",
                 "smallInteger": "SMALLINT",
                 "tinyInteger": "SMALLINT",
                 "string": f"VARCHAR({extra.strip() if extra and extra.strip().isdigit() else '255'})",
@@ -1151,17 +1405,33 @@ def _parse_blueprint_operations(block: str) -> list[dict[str, Any]]:
                 "decimal": f"NUMERIC({extra.replace(' ', '') if extra else '8,2'})",
                 "float": "DOUBLE PRECISION",
                 "double": "DOUBLE PRECISION",
-                "enum": "VARCHAR(255)",
+                "enum": enum_sql,
             }
-            ops.append(
-                {
-                    "op": "modify_column" if "->change()" in stmt else "add_column",
-                    "name": col_name,
-                    "type": type_map.get(lar_type, lar_type.upper()),
-                    "notnull": notnull,
-                    "unique": "->unique()" in stmt,
-                }
-            )
+            default_val: str | None = None
+            if "->useCurrent()" in stmt:
+                default_val = "CURRENT_TIMESTAMP"
+            elif d_raw_m := re.search(r"->default\s*\(\s*(?:DB::raw\s*\(\s*['\"]([^'\"]+)['\"]\s*\)|([^)]+))\s*\)", stmt):
+                if d_raw_m.group(1):
+                    default_val = d_raw_m.group(1).strip()
+                elif d_raw_m.group(2):
+                    default_val = d_raw_m.group(2).strip()
+            stored_as_m = re.search(r"->storedAs\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", stmt)
+            virtual_as_m = re.search(r"->virtualAs\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", stmt)
+            col_op: dict[str, Any] = {
+                "op": "modify_column" if "->change()" in stmt else "add_column",
+                "name": col_name,
+                "type": type_map.get(lar_type, lar_type.upper()),
+                "notnull": notnull,
+                "unique": "->unique()" in stmt,
+                "pk": "->primary()" in stmt,
+            }
+            if default_val is not None:
+                col_op["default"] = default_val
+            if stored_as_m:
+                col_op["stored_as"] = stored_as_m.group(1)
+            if virtual_as_m:
+                col_op["virtual_as"] = virtual_as_m.group(1)
+            ops.append(col_op)
             if lar_type in ("foreignId", "foreignUuid", "foreignUlid") and "->constrained" in stmt:
                 ref_m = re.search(r"->constrained\s*\(\s*(?:['\"]([^'\"]+)['\"])?\s*\)", stmt)
                 inferred_tbl = (ref_m.group(1) if ref_m and ref_m.group(1) else None) or (
@@ -1188,13 +1458,28 @@ def _parse_blueprint_operations(block: str) -> list[dict[str, Any]]:
 def parse_migration_timeline(
     source_dir: Path,
     migrations: list[str],
+    initial_schema: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Parse PHP migrations chronologically to capture exact migration history and resulting schema."""
+    """Parse PHP migrations chronologically (optionally seeded from schema/*.sql dumps) into history and effective schema."""
     timeline: list[dict[str, Any]] = []
-    effective_schema: dict[str, Any] = {}
+    effective_schema: dict[str, Any] = {
+        tbl: {
+            "columns": dict(meta.get("columns") or {}),
+            "primary_key": list(meta.get("primary_key") or []),
+            "foreign_keys": list(meta.get("foreign_keys") or []),
+            "indexes": list(meta.get("indexes") or []),
+            "checks": list(meta.get("checks") or []),
+        }
+        for tbl, meta in (initial_schema or {}).items()
+        if isinstance(meta, dict)
+    }
 
     schema_stmt_re = re.compile(
         r"Schema::(create|table|dropIfExists|drop|rename)\s*\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*(?:['\"]([^'\"]+)['\"]|function\s*\([^)]*\)[^{]*\{))?",
+        re.IGNORECASE,
+    )
+    alter_check_re = re.compile(
+        r'ALTER\s+TABLE\s+[`"]?([A-Za-z0-9_]+)[`"]?\s+ADD\s+CONSTRAINT\s+[`"]?([A-Za-z0-9_]+)[`"]?\s+CHECK\s*\(([^;]+?)\)',
         re.IGNORECASE,
     )
 
@@ -1223,7 +1508,6 @@ def parse_migration_timeline(
                 mig_ops.append({"action": "rename_table", "from": tbl, "to": rename_to})
                 continue
 
-            # Extract Blueprint closure body if present
             depth = 1
             i = m.end()
             while i < len(up_body) and depth > 0:
@@ -1238,17 +1522,24 @@ def parse_migration_timeline(
             mig_ops.append({"action": action, "table": tbl, "operations": bp_ops})
 
             tbl_state = effective_schema.setdefault(
-                tbl, {"columns": {}, "primary_key": [], "foreign_keys": [], "indexes": []}
+                tbl, {"columns": {}, "primary_key": [], "foreign_keys": [], "indexes": [], "checks": []}
             )
             for op in bp_ops:
                 kind = op["op"]
                 if kind in ("add_column", "modify_column"):
                     col_name = op["name"]
-                    tbl_state["columns"][col_name] = {
+                    col_rec: dict[str, Any] = {
                         "type": op["type"],
                         "notnull": bool(op.get("notnull", True)),
                         "pk": 1 if op.get("pk") else tbl_state["columns"].get(col_name, {}).get("pk", 0),
                     }
+                    if op.get("default") is not None:
+                        col_rec["default"] = op["default"]
+                    if op.get("stored_as"):
+                        col_rec["stored_as"] = op["stored_as"]
+                    if op.get("virtual_as"):
+                        col_rec["virtual_as"] = op["virtual_as"]
+                    tbl_state["columns"][col_name] = col_rec
                     if op.get("pk") and col_name not in tbl_state["primary_key"]:
                         tbl_state["primary_key"].append(col_name)
                     if op.get("unique"):
@@ -1261,19 +1552,44 @@ def parse_migration_timeline(
                     if op["from"] in tbl_state["columns"]:
                         tbl_state["columns"][op["to"]] = tbl_state["columns"].pop(op["from"])
                 elif kind == "add_fk":
-                    fk = {
-                        "from": op["from"],
+                    fk: dict[str, Any] = {
                         "table": op["table"],
-                        "to": op["to"],
                         "on_delete": op.get("on_delete", "NO ACTION"),
                         "on_update": op.get("on_update", "NO ACTION"),
                     }
+                    if op.get("columns"):
+                        fk["columns"] = list(op["columns"])
+                        fk["references"] = list(op.get("references") or [])
+                    if op.get("from"):
+                        fk["from"] = op["from"]
+                    if op.get("to"):
+                        fk["to"] = op["to"]
+                    if op.get("deferrable"):
+                        fk["deferrable"] = True
                     if fk not in tbl_state["foreign_keys"]:
                         tbl_state["foreign_keys"].append(fk)
                 elif kind == "add_index":
-                    idx_entry = {"kind": op["kind"], "columns": op["columns"]}
-                    if idx_entry not in tbl_state["indexes"]:
-                        tbl_state["indexes"].append(idx_entry)
+                    if op["kind"] == "primary":
+                        for pk_c in op["columns"]:
+                            if pk_c not in tbl_state["primary_key"]:
+                                tbl_state["primary_key"].append(pk_c)
+                            if pk_c in tbl_state["columns"]:
+                                tbl_state["columns"][pk_c]["pk"] = 1
+                    else:
+                        idx_entry: dict[str, Any] = {"kind": op["kind"], "columns": op["columns"]}
+                        if op.get("name"):
+                            idx_entry["name"] = op["name"]
+                        if idx_entry not in tbl_state["indexes"]:
+                            tbl_state["indexes"].append(idx_entry)
+
+        for cm in alter_check_re.finditer(up_body):
+            c_tbl, c_name, c_cond = cm.groups()
+            tbl_state = effective_schema.setdefault(
+                c_tbl, {"columns": {}, "primary_key": [], "foreign_keys": [], "indexes": [], "checks": []}
+            )
+            chk_rec = {"name": c_name.strip(), "condition": re.sub(r"\s+", " ", c_cond.strip())}
+            if chk_rec not in tbl_state["checks"]:
+                tbl_state["checks"].append(chk_rec)
 
         timeline.append(
             {
@@ -1316,12 +1632,25 @@ def inspect_database(source_dir: Path) -> dict[str, Any]:
         created_tables.extend(SCHEMA_CREATE_RE.findall(text))
         altered_tables.extend(SCHEMA_TABLE_RE.findall(text))
 
-    migration_history, effective_schema = parse_migration_timeline(source_dir, migrations)
     schema_dir = source_dir / "database" / "schema"
     schema_dumps = (
         sorted(p.relative_to(source_dir).as_posix() for p in schema_dir.glob("*.sql") if p.is_file())
         if schema_dir.is_dir()
         else []
+    )
+    dump_seed_schema: dict[str, Any] = {}
+    if schema_dumps and parse_sql_ddl_schema is not None:
+        conn_hint = str(db_meta.get("DB_CONNECTION") or "").lower()
+        for dump_rel in schema_dumps:
+            dump_txt = _read_text(source_dir / dump_rel)
+            dialect = "mysql" if ("mysql" in dump_rel.lower() or conn_hint in ("mysql", "mariadb") or "`" in dump_txt) else "pgsql"
+            parsed_dump = parse_sql_ddl_schema(dump_txt, dialect=dialect)
+            if isinstance(parsed_dump, dict):
+                dump_seed_schema.update(parsed_dump)
+                created_tables.extend(parsed_dump.keys())
+
+    migration_history, effective_schema = parse_migration_timeline(
+        source_dir, migrations, initial_schema=dump_seed_schema
     )
 
     models = _list_php_files(source_dir, "app/Models")
@@ -1994,6 +2323,9 @@ def audit_laravel_app(
         routes, route_source = static_routes, "static"
     database = inspect_database(src)
     request_rules, policy_abilities, model_details = inspect_requests_and_policies(src)
+    controller_info = inspect_controller_actions(src)
+    for c_rel, c_rules in (controller_info.get("inline_request_rules") or {}).items():
+        request_rules.setdefault(c_rel, c_rules)
     resource_details = inspect_api_resources(src)
     command_details, schedules = inspect_console_and_schedules(src)
     mail_details, notification_details, blade_views = inspect_mail_and_notifications(src)
@@ -2023,6 +2355,7 @@ def audit_laravel_app(
         "route_discovery_mode": route_source,
         "routes": routes,
         "controllers": _list_php_files(src, "app/Http/Controllers"),
+        "controller_actions": controller_info.get("controllers") or {},
         "requests": _list_php_files(src, "app/Http/Requests"),
         "request_rules": request_rules,
         "resources": [r["file"] for r in resource_details],
