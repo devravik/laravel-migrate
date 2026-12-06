@@ -47,6 +47,28 @@ class TestRustToolchainCrudCompile(unittest.TestCase):
             chk = subprocess.run(["cargo", "check", "--tests"], cwd=str(rs_dir), env=net_env, capture_output=True, text=True, check=False)
             self.assertEqual(chk.returncode, 0, f"cargo check --tests failed:\n{chk.stderr}\n{chk.stdout}")
 
+    def test_cors_credentials_redirect_fallback_custom_restore_rust_compiles(self) -> None:
+        self.assertIsNotNone(shutil.which("laravel"), "Requires official `laravel` CLI on PATH.")
+        self.assertIsNotNone(shutil.which("cargo"), "Requires `cargo` Rust toolchain on PATH.")
+        rich_fx = _load("rich_fx_rs_m83", "tests/test_practical_legacy_parity.py")
+        net_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_dir = ws / "legacy-php"
+            rich_fx._write_rich_legacy_app(php_dir)
+            (php_dir / "config").mkdir(parents=True, exist_ok=True)
+            (php_dir / "config" / "cors.php").write_text("<?php\nreturn ['allowed_origins' => ['https://app.example.com'], 'supports_credentials' => true];\n", encoding="utf-8")
+            (php_dir / "routes" / "web.php").write_text("<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::redirect('/old', '/welcome');\nRoute::permanentRedirect('/legacy', '/v1/invoices');\nRoute::fallback(fn () => response('missing', 404));\n", encoding="utf-8")
+            (php_dir / "routes" / "api.php").write_text("<?php\nuse App\\Http\\Controllers\\InvoiceController;\nuse Illuminate\\Support\\Facades\\Route;\nRoute::group(['prefix' => 'v1'], function () { Route::apiResource('invoices', InvoiceController::class); Route::post('invoices/{id}/cancel', [InvoiceController::class, 'cancel'])->middleware('auth:sanctum'); });\n", encoding="utf-8")
+            (php_dir / "app" / "Http" / "Controllers" / "InvoiceController.php").write_text("<?php\nnamespace App\\Http\\Controllers;\nuse Illuminate\\Http\\Request;\nclass InvoiceController extends Controller {\n  public function index(Request $request) { if ($request->filled('is_paid')) {} return InvoiceResource::collection(Invoice::query()->orderBy('id')->simplePaginate(25)); }\n  public function restore($id) { return Invoice::withTrashed()->findOrFail($id); }\n  public function cancel($id) { return response()->json(['cancelled' => $id]); }\n}\n", encoding="utf-8")
+            audit_dir = ws / ".laravel-migrate" / "audit"
+            audit_mod.audit_laravel_app(php_dir, audit_dir)
+            rs_dir = ws / "legacy-rust"
+            subprocess.run(["laravel", "new", "legacy-rust", "--rust"], cwd=str(ws), env=net_env, check=True, capture_output=True)
+            scaffold_mod.generate_from_audit(audit_dir, rs_dir, "rust", allow_overwrite=True)
+            chk = subprocess.run(["cargo", "check", "--tests"], cwd=str(rs_dir), env=net_env, capture_output=True, text=True, check=False)
+            self.assertEqual(chk.returncode, 0, f"cargo check --tests failed:\n{chk.stderr}\n{chk.stdout}")
+
     def test_rich_legacy_rust_with_prefix_routekey_crypto_policies_webhooks_compiles(self) -> None:
         self.assertIsNotNone(shutil.which("laravel"), "Requires official `laravel` CLI on PATH.")
         self.assertIsNotNone(shutil.which("cargo"), "Requires `cargo` Rust toolchain on PATH.")
@@ -63,6 +85,28 @@ class TestRustToolchainCrudCompile(unittest.TestCase):
             subprocess.run(["laravel", "new", "legacy-rust", "--rust"], cwd=str(ws), env=net_env, check=True, capture_output=True)
             scaffold_mod.generate_from_audit(audit_dir, rs_dir, "rust", allow_overwrite=True)
 
+            chk = subprocess.run(["cargo", "check", "--tests"], cwd=str(rs_dir), env=net_env, capture_output=True, text=True, check=False)
+            self.assertEqual(chk.returncode, 0, f"cargo check --tests failed:\n{chk.stderr}\n{chk.stdout}")
+
+    def test_cors_credentials_redirect_fallback_custom_restore_rust_compiles(self) -> None:
+        self.assertIsNotNone(shutil.which("laravel"), "Requires official `laravel` CLI on PATH.")
+        self.assertIsNotNone(shutil.which("cargo"), "Requires `cargo` Rust toolchain on PATH.")
+        rich_fx = _load("rich_fx_rs_m83", "tests/test_practical_legacy_parity.py")
+        net_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_dir = ws / "legacy-php"
+            rich_fx._write_rich_legacy_app(php_dir)
+            (php_dir / "config").mkdir(parents=True, exist_ok=True)
+            (php_dir / "config" / "cors.php").write_text("<?php\nreturn ['allowed_origins' => ['https://app.example.com'], 'supports_credentials' => true];\n", encoding="utf-8")
+            (php_dir / "routes" / "web.php").write_text("<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::redirect('/old', '/welcome');\nRoute::permanentRedirect('/legacy', '/v1/invoices');\nRoute::fallback(fn () => response('missing', 404));\n", encoding="utf-8")
+            (php_dir / "routes" / "api.php").write_text("<?php\nuse App\\Http\\Controllers\\InvoiceController;\nuse Illuminate\\Support\\Facades\\Route;\nRoute::group(['prefix' => 'v1'], function () { Route::apiResource('invoices', InvoiceController::class); Route::post('invoices/{id}/cancel', [InvoiceController::class, 'cancel'])->middleware('auth:sanctum'); });\n", encoding="utf-8")
+            (php_dir / "app" / "Http" / "Controllers" / "InvoiceController.php").write_text("<?php\nnamespace App\\Http\\Controllers;\nuse Illuminate\\Http\\Request;\nclass InvoiceController extends Controller {\n  public function index(Request $request) { if ($request->filled('is_paid')) {} return InvoiceResource::collection(Invoice::query()->orderBy('id')->simplePaginate(25)); }\n  public function restore($id) { return Invoice::withTrashed()->findOrFail($id); }\n  public function cancel($id) { return response()->json(['cancelled' => $id]); }\n}\n", encoding="utf-8")
+            audit_dir = ws / ".laravel-migrate" / "audit"
+            audit_mod.audit_laravel_app(php_dir, audit_dir)
+            rs_dir = ws / "legacy-rust"
+            subprocess.run(["laravel", "new", "legacy-rust", "--rust"], cwd=str(ws), env=net_env, check=True, capture_output=True)
+            scaffold_mod.generate_from_audit(audit_dir, rs_dir, "rust", allow_overwrite=True)
             chk = subprocess.run(["cargo", "check", "--tests"], cwd=str(rs_dir), env=net_env, capture_output=True, text=True, check=False)
             self.assertEqual(chk.returncode, 0, f"cargo check --tests failed:\n{chk.stderr}\n{chk.stdout}")
 

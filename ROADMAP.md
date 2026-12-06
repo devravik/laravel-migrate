@@ -937,3 +937,67 @@ Senior Laravel engineering review of remaining real-world gaps when migrating an
 - **Architectural Limitations Addressed**:
   - Closed-world `go`/`rust` branching in project discovery, framework intelligence, quality gates, security scanning, and state management; single-provider GitHub/OSV/proxy lock-in; fixed `app/` scanning missing modular `autoload.psr-4` layouts; silent `verified` fallbacks in compatibility scoring and Dockerfile toolchain detection; flat `package_decisions` without evidence hashes; and hardcoded streaming database driver checks.
 - **Acceptance Criteria**: Declarative target profiles (`.laravel-migrate/targets/*.json` / `register_target_profile()`), pluggable ecosystem/GitLab-enabled VCS/advisory providers + `GOPROXY` support, dynamic `AGENTS.md` quality gates, PSR-4 modular source scanning + `.laravel-migrate/capability-rules.json`, strict `unverified` defaults on missing integration/migration-cost/toolchain evidence, immutable `decision_records` + `package_decision_audit`, and `register_streaming_driver()` all verified via `tests/test_future_proof_architecture.py`.
+
+---
+
+## Phase 13 — Senior-Laravel Customer-Identical Legacy Parity (`M82–M86`)
+
+Senior Laravel production review of remaining practical gaps when migrating multi-year PHP Laravel applications to **both** Go and Rust so end customers experience zero visible difference:
+
+### 92. M82 — P0: Legacy Redirects, Fallbacks, CORS Policies, Query Filters/Sorts & `Tz` Migrations Audit (`audit_laravel.py`)
+- **Status**: `[x]` Implemented (`engine/source-analysis/audit_laravel.py`)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+- **Practical Gaps Identified**:
+  - `ROUTE_CALL_RE` and `inspect_routes_static()` omit `Route::redirect(...)`, `Route::permanentRedirect(...)`, `Route::fallback(...)`, and `Route::resources([...])` / `Route::apiResources([...])`, losing legacy SEO redirects (`301`/`302`) and SPA catch-all routes.
+  - `inspect_controller_actions()` and `inspect_requests_and_policies()` omit query filter/sort parameters (`$request->query(...)`, `$request->input(...)`, `AllowedFilter`, `->orderBy(...)`), eager loads (`->with(...)`), and `FormRequest::messages()` / `attributes()` custom validation messages.
+  - `inspect_config_frontend_and_queries()` records `cors_supports_credentials` as a bare boolean without extracting `allowed_origins`, `allowed_methods`, `allowed_headers`, `exposed_headers`, or `paths` from `config/cors.php`.
+  - `_parse_blueprint_operations()` omits `dateTimeTz`, `timestampTz`, and `$table->timestamps(0)` / `$table->softDeletesTz()` variants common in legacy PostgreSQL migrations.
+- **Acceptance Criteria**: Accurately extracts `Route::redirect`/`permanentRedirect`/`fallback`/`resources`, controller filter/sort/eager-load hints, `FormRequest` custom `messages()`/`attributes()`, `config/cors.php` allowlist policy fields, and `Tz`/precision column migrations without modifying source PHP files.
+
+### 93. M83 — P0: Rust Update Uniqueness, Sanctum Auth Endpoints, Credentialed CORS, Filters/Sorts & Web/Redirect Routing (`scaffold_target.py`)
+- **Status**: `[x]` Implemented (`engine/target-adapters/scaffold_target.py`)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/target-adapters/scaffold_target.py`
+- **Practical Gaps Identified**:
+  - Rust `Update{Model}` silently drops `unique(...)` validation (`scaffold_target.py`), causing duplicate updates to fail with `500` DB constraint errors instead of `422` `{message, errors}` (`unique("tbl", "col", ignore = route::<Model>("id"))`).
+  - Sanctum bearer verification middleware (`RequireSanctumBearer` / `require_sanctum_bearer`) and password helpers are generated, **but neither Go nor Rust generates `POST /api/login`, `POST /api/logout`, or `GET /api/user`** endpoints issuing PHP-compatible `{id}|{plainText}` SHA-256 `personal_access_tokens` rows.
+  - Generated API routers hardcode `Access-Control-Allow-Origin: *` and omit `OPTIONS` preflight handling, breaking Sanctum SPA / credentialed browser requests when `config/cors.php` enables `supports_credentials = true`.
+  - Generated `Index` handlers ignore URL query filters (`?col=val`) and `?sort=-col`/`?sort=col`, omit `SoftDeletes` restore/trashed routes when controllers use `withTrashed`/`restore`, and skip emitting `routes/web` / redirect / fallback / custom non-CRUD stubs.
+  - Go model sample tests emit `"GEN-101"` for `json.RawMessage` columns instead of valid `{}` JSON bytes.
+- **Acceptance Criteria**: Rust `Update` enforces `unique(..., ignore = route::<Model>("id"))`; Go & Rust both generate compilable `POST /api/login`, `POST /api/logout`, and `GET /api/user` Sanctum auth handlers when Sanctum is audited; CORS middleware enforces origin-allowlist + `Allow-Credentials: true` + `OPTIONS 204` when `cors_supports_credentials` is set; resource `Index` supports safe whitelisted filters + `?sort=`; redirect/fallback/web/custom stubs compile cleanly under `go build`, `go vet`, and `cargo check --tests`.
+
+### 94. M84 — P0: Stateful HTML/CSRF Capture Extraction, ISO-8601 Time Policy & Authenticated 3-Way Parity (`contracts.py`, `capture.py`, `runner.py`)
+- **Status**: `[x]` Implemented (`engine/contract-store/contracts.py`, `engine/behaviour-capture/capture.py`, `engine/differential-runner/runner.py`)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/contract-store/contracts.py`
+  - `engine/behaviour-capture/capture.py`
+  - `engine/differential-runner/runner.py`
+- **Practical Gaps Identified**:
+  - `HttpSessionClient.execute()` lacks `csrf:` (HTML hidden `_token` / `<meta name="csrf-token">`) and `regex:` extractors needed to capture and replay legacy stateful Blade form flows (`GET /login -> POST /login`).
+  - `capture.py synth-three-way` hardcodes `/api/{tbl}` ignoring versioned sub-prefixes (`/api/v1/{tbl}`), skips authenticated CRUD handoff steps when endpoints require `auth:sanctum`, and omits `Route::redirect` `301`/`302` and `Accept: application/json` vs `text/html` auth content-negotiation checks.
+  - `runner.py` lacks a `datetime_iso8601` policy mode to normalize identical timestamps differing only in subsecond precision or `+00:00` vs `Z`, and does not clear bearer headers cleanly after `/logout` steps in 3-way handoff sequences.
+- **Acceptance Criteria**: Stateful `csrf:`/`regex:` captures work end-to-end; `synth-three-way` honors exact API sub-prefixes, synthesizes login -> authenticated handoff -> logout -> revoked `401` flows, and includes redirects; `runner.py` supports `datetime_iso8601` instant equivalence cleanly.
+
+### 95. M85 — P1: Wildcard CORS Credentials Security Gate & Switch Readiness Coverage (`security_scan.py`, `parity_report.py`)
+- **Status**: `[x]` Implemented (`engine/target-adapters/security_scan.py`, `engine/reporting/parity_report.py`)
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `engine/target-adapters/security_scan.py`
+  - `engine/reporting/parity_report.py`
+- **Practical Gaps Identified**:
+  - `security_scan.py` does not flag `Access-Control-Allow-Origin: *` in Go/Rust handlers or routes when `audit/inventory.json` indicates `cors_supports_credentials = true`.
+  - `parity_report.py` `_compute_switch_readiness()` does not surface auth endpoint / redirect / custom-route coverage metrics explicitly.
+- **Acceptance Criteria**: `security_scan.py` blocks wildcard CORS on credentialed apps while passing origin-allowlisted CORS; `parity_report.py` records extended cutover route/CORS readiness checks without breaking existing schemas.
+
+### 96. M86 — P1: Zero-Difference Legacy Parity & Dual-Toolchain Verification (`tests/`)
+- **Status**: `[x]` Implemented (`tests/test_practical_legacy_parity.py`, `tests/test_toolchain_go_legacy_crud_compile.py`, `tests/test_toolchain_rust_legacy_crud_compile.py`)
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `tests/test_practical_legacy_parity.py`
+  - `tests/test_toolchain_go_legacy_crud_compile.py`
+  - `tests/test_toolchain_rust_legacy_crud_compile.py`
+- **Acceptance Criteria**: Dedicated offline unit tests plus live `go build ./...`, `go vet ./...`, and `cargo check --tests` checks verify every M82–M85 capability end-to-end with zero skipped or failed tests.

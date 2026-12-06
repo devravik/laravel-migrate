@@ -16,6 +16,7 @@ import sys
 import time
 import urllib.error
 import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -153,6 +154,27 @@ def _diff_laravel_values(
             det_val = pol.get("value", expected)
             if actual != det_val:
                 diffs.append(f"{path}: deterministic value mismatch: expected {det_val!r}, got {actual!r}")
+            return diffs
+        if mode == "datetime_iso8601":
+            def _parse_iso(raw_v: Any) -> datetime | None:
+                if not isinstance(raw_v, str) or not raw_v.strip():
+                    return None
+                s = raw_v.strip()
+                if s.endswith("Z"):
+                    s = s[:-1] + "+00:00"
+                try:
+                    dt = datetime.fromisoformat(s)
+                except ValueError:
+                    return None
+                return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+            dt_exp = _parse_iso(expected)
+            dt_act = _parse_iso(actual)
+            if dt_exp is None or dt_act is None:
+                if expected != actual:
+                    diffs.append(f"{path}: invalid ISO-8601 datetime comparison ({expected!r} vs {actual!r})")
+            elif int(dt_exp.timestamp()) != int(dt_act.timestamp()):
+                diffs.append(f"{path}: ISO-8601 instant mismatch: expected {expected!r}, got {actual!r}")
             return diffs
 
     if type(expected) is bool or type(actual) is bool:
@@ -1560,8 +1582,14 @@ def compare_three_way_runtimes(
             req_payload["json_body"] = _resolve_template_vars(step["json_body"], handoff_vars)
         if "body" in step:
             req_payload["body"] = _resolve_template_vars(step["body"], handoff_vars)
+        if "extract" in step:
+            req_payload["extract"] = dict(step["extract"])
 
         res = handoff_client.execute(backends[bk], req_payload, timeout=timeout)
+        for v_k, v_val in handoff_client.variables.items():
+            handoff_vars.setdefault(v_k, v_val)
+        if step.get("clear_bearer"):
+            handoff_vars.pop("token", None)
         step_diffs: list[str] = []
         exp_status = step.get("expected_status")
         if exp_status is not None:
