@@ -29,6 +29,58 @@ from contracts import HttpSessionClient, load_contracts, parse_set_cookie_attrib
 DECIMAL_STR_RE = re.compile(r"^-?\d+\.\d+$")
 
 
+def _extract_html_signature(html_text: str) -> dict[str, Any]:
+    """Extract normalized HTML/Blade signature stripping ephemeral CSRF tokens and Vite asset hashes."""
+    cleaned = re.sub(
+        r'(<input[^>]+name=["\']_token["\'][^>]+value=["\'])[^"\']*(["\'])',
+        r"\1__CSRF_TOKEN__\2",
+        html_text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r'(<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\'])[^"\']*(["\'])',
+        r"\1__CSRF_TOKEN__\2",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"(/build/assets/[A-Za-z0-9_.-]+?)-[A-Za-z0-9_-]{6,16}\.(js|css)", r"\1.__HASH__.\2", cleaned)
+    title_m = re.search(r"<title[^>]*>(.*?)</title>", cleaned, re.IGNORECASE | re.DOTALL)
+    title = re.sub(r"\s+", " ", title_m.group(1)).strip() if title_m else ""
+    forms: list[dict[str, str]] = []
+    for fm in re.finditer(r"<form\b([^>]*)>", cleaned, re.IGNORECASE):
+        attrs = fm.group(1)
+        act_m = re.search(r'action=["\']([^"\']*)["\']', attrs, re.IGNORECASE)
+        met_m = re.search(r'method=["\']([^"\']*)["\']', attrs, re.IGNORECASE)
+        forms.append(
+            {
+                "action": act_m.group(1) if act_m else "",
+                "method": (met_m.group(1) if met_m else "GET").upper(),
+            }
+        )
+    text_only = re.sub(r"<script\b[^>]*>.*?</script>", " ", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    text_only = re.sub(r"<style\b[^>]*>.*?</style>", " ", text_only, flags=re.IGNORECASE | re.DOTALL)
+    text_only = re.sub(r"<[^>]+>", " ", text_only)
+    text_only = re.sub(r"\s+", " ", text_only).strip()
+    return {
+        "title": title,
+        "forms": forms,
+        "text": text_only,
+        "normalized_html": re.sub(r"\s+", " ", cleaned).strip(),
+    }
+
+
+def _normalize_redirect_location(location: str | None) -> str | None:
+    if location is None:
+        return None
+    parsed = urllib.parse.urlparse(location)
+    if parsed.scheme and parsed.netloc:
+        out = parsed.path or "/"
+        if parsed.query:
+            out += f"?{parsed.query}"
+        return out
+    return location
+
+
 def _strip_volatile(value: Any, volatile_fields: set[str]) -> Any:
     if isinstance(value, dict):
         return {
@@ -163,10 +215,27 @@ def evaluate_response(
     expected_redirect = expected_resp.get("redirect_location")
     if expected_redirect is not None:
         actual_loc = lowered_headers.get("location")
-        if actual_loc != expected_redirect:
+        if _normalize_redirect_location(actual_loc) != _normalize_redirect_location(expected_redirect):
             mismatches.append(
                 f"redirect mismatch: expected {expected_redirect!r}, got {actual_loc!r}"
             )
+
+    exp_html = expected_resp.get("expected_html")
+    if isinstance(exp_html, dict):
+        sig = _extract_html_signature(actual_body)
+        if exp_html.get("title") is not None and sig["title"] != str(exp_html["title"]):
+            mismatches.append(f"HTML title mismatch: expected {exp_html['title']!r}, got {sig['title']!r}")
+        for marker in exp_html.get("must_contain") or []:
+            if str(marker) not in sig["text"] and str(marker) not in sig["normalized_html"]:
+                mismatches.append(f"HTML missing expected marker {marker!r}")
+        for forbidden in exp_html.get("forbid_text") or []:
+            if str(forbidden) in actual_body:
+                mismatches.append(f"HTML contains forbidden text {forbidden!r}")
+        if exp_html.get("form_actions"):
+            act_actions = [_normalize_redirect_location(f["action"]) for f in sig["forms"]]
+            for req_act in exp_html["form_actions"]:
+                if _normalize_redirect_location(str(req_act)) not in act_actions:
+                    mismatches.append(f"HTML missing form action {req_act!r} (got {act_actions})")
 
     expected_ct = expected_resp.get("content_type_prefix")
     if expected_ct:
@@ -1414,12 +1483,25 @@ def compare_three_way_runtimes(
             for leak in _check_forbidden_json_fields(php_json, forbid_fields):
                 req_diffs.append(f"{req_name} [php]: {leak}")
 
+        php_hdrs = {k.lower(): v for k, v in (php_res.get("headers") or {}).items()}
+        php_ct = php_hdrs.get("content-type", "").split(";")[0].strip().lower()
+        php_is_html = "text/html" in php_ct
+        php_is_inertia = php_hdrs.get("x-inertia", "").lower() == "true"
+
         for bk in ("go", "rust"):
             t_res = per_backend[bk]
+            t_hdrs = {k.lower(): v for k, v in (t_res.get("headers") or {}).items()}
             if t_res.get("status") != php_res.get("status"):
                 req_diffs.append(
                     f"{req_name} [{bk}]: status {t_res.get('status')} != php {php_res.get('status')} (body={t_res.get('body', '')[:160]})"
                 )
+            if 300 <= int(php_res.get("status") or 0) < 400:
+                p_loc = _normalize_redirect_location(php_hdrs.get("location"))
+                t_loc = _normalize_redirect_location(t_hdrs.get("location"))
+                if p_loc != t_loc:
+                    req_diffs.append(f"{req_name} [{bk}]: redirect location {t_loc!r} != php {p_loc!r}")
+            if php_is_inertia and t_hdrs.get("x-inertia", "").lower() != "true":
+                req_diffs.append(f"{req_name} [{bk}]: missing X-Inertia: true response header")
             t_json = t_res.get("json")
             if forbid_fields and t_json is not None:
                 for leak in _check_forbidden_json_fields(t_json, forbid_fields):
@@ -1431,6 +1513,17 @@ def compare_three_way_runtimes(
                     req_diffs.append(f"{req_name} [{bk}]: {diff_msg}")
             elif (php_json is None) != (t_json is None):
                 req_diffs.append(f"{req_name} [{bk}]: JSON presence mismatch against php")
+            elif php_is_html:
+                p_sig = _extract_html_signature(_normalize_backend_origin(str(php_res.get("body", "")), backends["php"]))
+                t_sig = _extract_html_signature(_normalize_backend_origin(str(t_res.get("body", "")), backends[bk]))
+                if p_sig["title"] != t_sig["title"]:
+                    req_diffs.append(f"{req_name} [{bk}]: HTML title {t_sig['title']!r} != php {p_sig['title']!r}")
+                p_forms = [{**f, "action": _normalize_redirect_location(f["action"])} for f in p_sig["forms"]]
+                t_forms = [{**f, "action": _normalize_redirect_location(f["action"])} for f in t_sig["forms"]]
+                if p_forms != t_forms:
+                    req_diffs.append(f"{req_name} [{bk}]: HTML forms {t_forms!r} != php {p_forms!r}")
+                if not spec.get("ignore_raw_body") and p_sig["text"] != t_sig["text"]:
+                    req_diffs.append(f"{req_name} [{bk}]: normalized HTML text mismatch against php")
             elif str(php_res.get("body", "")) != str(t_res.get("body", "")) and not spec.get("ignore_raw_body"):
                 req_diffs.append(f"{req_name} [{bk}]: raw response body mismatch against php")
 

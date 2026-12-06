@@ -833,3 +833,79 @@ Senior Laravel engineering review of practical drop-in cutover requirements wher
 ### 83. M72–M73 — P0: Full-Stack Legacy Production Switch Benchmark (PHP ↔ Go ↔ Rust Live 3-Way Cutover Proof)
 - **Status**: `[x]` Implemented (`tests/test_legacy_cutover_audit_and_gateway.py`, `tests/test_toolchain_go_legacy_crud_compile.py`, `tests/test_toolchain_rust_legacy_crud_compile.py`, `tests/test_live_three_way_production_switch.py`)
 - **Acceptance Criteria**: Offline unit/compile suite passes `--fail-on-skip`; live benchmark migrates a Composer-installed `laravel/laravel` app (`database/schema/*.sql` dump + incremental migrations + `$hidden` + `SoftDeletes` + array/inline FormRequests + full CRUD `apiResource` + pagination + Sanctum auth + `$2y$` password hashing + queued job + scheduled task) to compiled Go & Rust targets sharing PostgreSQL 16 and Redis 7, executing identical 3-way requests (`PHP == Go == Rust`) and mid-session switching (`PHP -> Go -> Rust -> PHP`).
+
+---
+
+## Phase 11 — Senior-Laravel Practical Legacy Parity, Auth/Crypto/HTML Fidelity & Dual-Target Cutover (M74–M79)
+
+Senior Laravel engineering review of remaining real-world gaps when migrating an old, multi-year Laravel PHP production app to **both** Go and Rust so customers see zero visible difference:
+
+### 84. M74 — P0: Legacy PHP Audit Completeness (`audit_laravel.py` & `package_advisor.py`)
+- **Status**: `[x]` Implemented (`engine/source-analysis/audit_laravel.py`, `engine/source-analysis/package_advisor.py`)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+  - `engine/source-analysis/package_advisor.py`
+- **Practical Gaps Identified**:
+  - Legacy Laravel 5–10 `Route::group(['prefix' => ..., 'middleware' => ...], fn)`, `Route::controller(...)->group(...)`, `Route::match([...], ...)`, `Route::view(...)`, `->name(...)`, `->where(...)`, and route-model binding keys (`{order:slug}`) are missed or stripped.
+  - Controller-level middleware in `__construct()` (`$this->middleware(...)->only/except(...)`) and Laravel 11+ `HasMiddleware::middleware()` are not merged into route `middleware` lists, risking public exposure of auth-gated endpoints.
+  - Legacy `app/Http/Kernel.php` middleware aliases/groups and route-to-Blade/Inertia view mappings (`view(...)`, `Inertia::render(...)`) are not extracted.
+  - `_parse_blueprint_operations()` & `parse_migration_timeline()` miss `Schema::connection(...)`, legacy `increments`/`bigIncrements`/`mediumIncrements`/`smallIncrements`/`tinyIncrements`, `foreignIdFor`, `ipAddress`/`macAddress`/`year`/`tinyText`/`binary`/`unsignedDecimal`/`nullableTimestamps`, quote-safe statement splitting, and `dropForeign`/`dropIndex`/`dropUnique`/`renameIndex`/`dropPrimary`/`dropSoftDeletes`.
+  - `inspect_requests_and_policies()` omits model `getRouteKeyName()`, `$guarded`, `$perPage`, `scope*`, accessors/mutators, and Eloquent relationships (`belongsTo`/`hasMany`/`hasOne`/`belongsToMany`).
+  - `PACKAGE_REGISTRY` misses common legacy packages (`laravel/passport`, `spatie/laravel-medialibrary`, `spatie/laravel-data`, `spatie/laravel-query-builder`, `spatie/laravel-backup`, `barryvdh/laravel-dompdf`, `maatwebsite/excel`, `predis/predis`, `sentry/sentry-laravel`, `filament/filament`, `laravel/telescope`, `laravel/pulse`).
+- **Acceptance Criteria**: Accurately extracts legacy route groups, controller `__construct`/`HasMiddleware` middleware, route keys, Kernel aliases, Blade/Inertia route mappings, legacy Blueprint operations + index/FK drops, model scopes/relations/route keys, and expanded Composer package guidance.
+
+### 85. M75 — P0: SQL Dump Parser Hardening & Squashed Schema Ordering (`compare_database.py` & `scaffold_target.py`)
+- **Status**: `[x]` Implemented (`engine/database-comparator/compare_database.py`, `engine/target-adapters/scaffold_target.py`)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/database-comparator/compare_database.py`
+  - `engine/target-adapters/scaffold_target.py`
+- **Practical Gaps Identified**:
+  - `parse_sql_ddl_schema()` throws `KeyError: 'from'` when sorting composite `FOREIGN KEY (a, b) REFERENCES ...` inside `CREATE TABLE`, misses `ALTER TABLE ... ADD CONSTRAINT ... UNIQUE / CHECK` emitted by `pg_dump`, and mishandles PostgreSQL `::type` default casts and MySQL `/*!...*/` / key prefix lengths.
+  - `scaffold_target.py` assigns `2026_12_05_*` timestamps to squashed `database/schema/*.sql` tables while keeping older `2025_*` timestamps on incremental migrations, causing fresh `laravel migrate` to fail when incremental migrations reference squashed parent tables.
+- **Acceptance Criteria**: Composite FKs, `pg_dump` `ALTER TABLE ... UNIQUE/CHECK`, `::type` casts, and MySQL dump prefixes parse without error; squashed baseline tables are emitted strictly before the earliest incremental PHP migration.
+
+### 86. M76 — P0: Rust & Go Auth/Tenant/Routing/Envelope/Crypto Parity (`scaffold_target.py`)
+- **Status**: `[x]` Implemented (`engine/target-adapters/scaffold_target.py`)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/target-adapters/scaffold_target.py`
+- **Practical Gaps Identified**:
+  - Rust `update()` disables tenant filtering (`include_request_tenant=False`), creating a cross-tenant IDOR gap compared to Go and Rust `show`/`destroy`.
+  - Rust `require_sanctum_bearer` omits `users` existence verification and `abilities` (`403`) checks present in Go `RequireSanctumBearer`, and Rust `index()` hardcodes `paginate(15)` ignoring `?per_page=`.
+  - API sub-prefixes (`/api/v1/orders`) and custom route keys (`{order:slug}` / `getRouteKeyName()`) are flattened to `/api/{tbl}/{id}`, `$visible` whitelists and `$casts` (`boolean`) are ignored, and `Index` non-paginated `JsonResource` collections return `{"<tbl>": ...}` instead of `{"data": ...}`.
+  - Audited `encrypted` casts/`Crypt::`, `URL::temporarySignedRoute`, Sanctum `/login`+`/logout`+`/user`, custom routes, Policies, and inbound HMAC webhooks emit no native Go/Rust runtime helpers or compilable stubs.
+- **Acceptance Criteria**: Go and Rust targets both enforce tenant scoping across all CRUD methods, full Sanctum parity (`abilities`, `expires_at`, deleted-user check), exact sub-prefixes and route keys, `$visible` + `$casts` + `JsonResource` envelopes, native `Crypt`/signed-URL/auth helpers when audited, and compilable stubs for custom routes, policies, and webhooks.
+
+### 87. M77 — P0: HTML/Blade/Inertia/Error Parity & Auto-Synthesized 3-Way Specs (`capture.py` & `runner.py`)
+- **Status**: `[x]` Implemented (`engine/behaviour-capture/capture.py`, `engine/differential-runner/runner.py`)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/behaviour-capture/capture.py`
+  - `engine/differential-runner/runner.py`
+- **Practical Gaps Identified**:
+  - `runner.py` lacks normalized HTML/Blade and Inertia parity comparison (origin-normalized `Location` redirects, CSRF `_token` / Vite hash stripping, `<title>`/form/marker checks, `X-Inertia` `component`/`props` comparison).
+  - `capture.py` `from-audit` produces only static skeletons and requires manual `scenarios.json` / `--handoff-file` authoring before running `runner.py --three-way`.
+- **Acceptance Criteria**: `runner.py` evaluates normalized HTML/Blade, redirect, and Inertia parity inside `evaluate_response()` and `compare_three_way_runtimes()`; `capture.py synth-three-way` deterministically generates runnable 3-way request and handoff specs from `audit/inventory.json` and `audit/database.json`.
+
+### 88. M78 — P1: Dual-Target (`PHP ↔ Go ↔ Rust`) Unified Report & Modernized Skills (`parity_report.py`, `skills/{migrate,verify}/SKILL.md`)
+- **Status**: `[x]` Implemented (`engine/reporting/parity_report.py`, `skills/migrate/SKILL.md`, `skills/verify/SKILL.md`)
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `engine/reporting/parity_report.py`
+  - `skills/migrate/SKILL.md`
+  - `skills/verify/SKILL.md`
+- **Practical Gaps Identified**:
+  - `parity_report.py` only surfaces the single `active_target`, lacking a unified `dual_target_summary` when migrating to **both** Go and Rust simultaneously.
+  - `skills/migrate/SKILL.md` and `skills/verify/SKILL.md` omit `scaffold_target.py`, `state_manager.py run-state-probe`/`verify-state`, `compare-stream`, `runner.py --three-way`, `coexist-verify`, `verify --verify-runtime`, and `switch_readiness`.
+- **Acceptance Criteria**: `parity-report.{json,md}` and `compatibility-ledger.json` emit `dual_target_summary` when both Go and Rust targets exist; `migrate` and `verify` skills reflect the complete M1–M78 workflow.
+
+### 89. M79 — P1: Practical Legacy Parity Test Suite & Toolchain Verification (`tests/`)
+- **Status**: `[x]` Implemented (`tests/test_practical_legacy_parity.py`, `tests/test_toolchain_go_legacy_crud_compile.py`, `tests/test_toolchain_rust_legacy_crud_compile.py`)
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `tests/test_practical_legacy_parity.py` (new)
+  - `tests/test_toolchain_go_legacy_crud_compile.py`
+  - `tests/test_toolchain_rust_legacy_crud_compile.py`
+- **Acceptance Criteria**: Unit tests cover all M74–M78 fixes, Go (`go build ./...` / `go vet ./...`) and Rust (`cargo check --tests`) compile generated targets cleanly with zero regressions, and `ci_run_suite.py --fail-on-skip` passes.

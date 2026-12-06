@@ -1322,8 +1322,58 @@ def _normalize_sql_type(raw_type: str) -> str:
     return t
 
 
+def _strip_col_prefix_len(raw: str) -> str:
+    return _strip_ident(re.sub(r"\(\s*\d+\s*\)\s*$", "", raw.strip()))
+
+
+def _extract_sql_default(rest: str) -> str | None:
+    """Extract DEFAULT value handling quoted literals, PostgreSQL ::type casts, and function calls."""
+    m = re.search(r"\bDEFAULT\s+", rest, re.IGNORECASE)
+    if not m:
+        return None
+    tail = rest[m.end() :].lstrip()
+    if not tail:
+        return None
+    if tail[0] in ("'", '"'):
+        q = tail[0]
+        i = 1
+        while i < len(tail):
+            if tail[i] == "\\" and i + 1 < len(tail):
+                i += 2
+                continue
+            if tail[i] == q:
+                if i + 1 < len(tail) and tail[i + 1] == q:
+                    i += 2
+                    continue
+                i += 1
+                break
+            i += 1
+        return tail[:i]
+    if tail[0] == "(":
+        depth = 1
+        i = 1
+        in_sq = False
+        while i < len(tail) and depth > 0:
+            ch = tail[i]
+            if ch == "'":
+                in_sq = not in_sq
+            elif not in_sq:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            i += 1
+        return tail[:i]
+    fn_m = re.match(r"([A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\))(?:::[A-Za-z0-9_ ]+)?", tail)
+    if fn_m:
+        return fn_m.group(1)
+    tok_m = re.match(r"([^\s,]+?)(?:::[A-Za-z0-9_ ]+)?(?=\s|$|,)", tail)
+    return tok_m.group(1) if tok_m else None
+
+
 def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any]:
     """Parse PostgreSQL or MySQL DDL dumps into normalized schema dictionaries."""
+    sql_text = re.sub(r"/\*![0-9]*.*?\*/", "", sql_text, flags=re.DOTALL)
     schema: dict[str, Any] = {}
     create_re = re.compile(
         r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)\s*\(",
@@ -1364,7 +1414,7 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
             if upper.startswith(("PRIMARY KEY", "CONSTRAINT ", "UNIQUE ", "KEY ", "INDEX ", "FULLTEXT ", "FOREIGN KEY", "CHECK ")):
                 pk_m = re.search(r"PRIMARY\s+KEY\s*\(([^)]+)\)", entry, re.IGNORECASE)
                 if pk_m:
-                    pks.extend(_strip_ident(c) for c in pk_m.group(1).split(","))
+                    pks.extend(_strip_col_prefix_len(c) for c in pk_m.group(1).split(","))
                 fk_m = re.search(
                     r"FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+([^\s(]+)\s*\(([^)]+)\)(.*)$",
                     entry,
@@ -1386,13 +1436,19 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
                         fk_rec["from"] = from_cols[0]
                         fk_rec["to"] = to_cols[0]
                     fks.append(fk_rec)
-                uq_m = re.search(r"\bUNIQUE\s+(?:KEY\s+|INDEX\s+)?(?:[`\"]?[A-Za-z0-9_]+[`\"]?\s*)?\(([^)]+)\)", entry, re.IGNORECASE)
+                uq_m = re.search(r"\bUNIQUE\s+(?:KEY\s+|INDEX\s+)?(?:[`\"]?([A-Za-z0-9_]+)[`\"]?\s*)?\(([^)]+)\)", entry, re.IGNORECASE)
                 if uq_m:
-                    indexes.append({"columns": [_strip_ident(c) for c in uq_m.group(1).split(",")], "unique": True})
+                    ix_d: dict[str, Any] = {"columns": [_strip_col_prefix_len(c) for c in _split_top_level_commas(uq_m.group(2)) if c.strip()], "unique": True}
+                    if uq_m.group(1):
+                        ix_d["name"] = uq_m.group(1)
+                    indexes.append(ix_d)
                 else:
-                    ix_m = re.search(r"^(?:KEY|INDEX)\s+(?:[`\"]?[A-Za-z0-9_]+[`\"]?\s*)?\(([^)]+)\)", entry, re.IGNORECASE)
+                    ix_m = re.search(r"^(?:KEY|INDEX)\s+(?:[`\"]?([A-Za-z0-9_]+)[`\"]?\s*)?\((.+)\)\s*$", entry, re.IGNORECASE)
                     if ix_m:
-                        indexes.append({"columns": [_strip_ident(c) for c in ix_m.group(1).split(",")], "unique": False})
+                        ix_d = {"columns": [_strip_col_prefix_len(c) for c in _split_top_level_commas(ix_m.group(2)) if c.strip()], "unique": False}
+                        if ix_m.group(1):
+                            ix_d["name"] = ix_m.group(1)
+                        indexes.append(ix_d)
                 chk_m = re.search(r"\bCHECK\s*\((.+)\)", entry, re.IGNORECASE)
                 if chk_m:
                     checks.append(re.sub(r"\s+", " ", chk_m.group(1).strip()))
@@ -1404,7 +1460,7 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
             col_name = _strip_ident(col_m.group(1))
             rest = col_m.group(2).strip()
             type_m = re.match(
-                r"^([A-Za-z0-9_ ]+?(?:\([^)]+\))?)(?=\s+(?:NOT\s+NULL|NULL|DEFAULT|PRIMARY\s+KEY|UNIQUE|AUTO_INCREMENT|GENERATED|REFERENCES|CHECK|COMMENT)|$)",
+                r"^([A-Za-z0-9_ ]+?(?:\([^)]+\))?(?:\s+without\s+time\s+zone|\s+with\s+time\s+zone)?)(?=\s+(?:NOT\s+NULL|NULL|DEFAULT|PRIMARY\s+KEY|UNIQUE|AUTO_INCREMENT|GENERATED|REFERENCES|CHECK|COMMENT)|$)",
                 rest,
                 re.IGNORECASE,
             )
@@ -1412,11 +1468,11 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
             notnull = bool(re.search(r"\bNOT\s+NULL\b", rest, re.IGNORECASE)) or bool(
                 re.search(r"\bPRIMARY\s+KEY\b", rest, re.IGNORECASE)
             )
-            def_m = re.search(r"\bDEFAULT\s+([^\s,]+(?:\([^)]*\))?)", rest, re.IGNORECASE)
+            dflt_val = _extract_sql_default(rest)
             columns[col_name] = {
                 "type": col_type,
                 "notnull": notnull,
-                "default": def_m.group(1) if def_m else None,
+                "default": dflt_val,
                 "pk": 1 if re.search(r"\bPRIMARY\s+KEY\b", rest, re.IGNORECASE) else 0,
             }
             if columns[col_name]["pk"] and col_name not in pks:
@@ -1428,11 +1484,14 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
             )
             if inline_fk_m:
                 on_update, on_delete = _extract_fk_actions(inline_fk_m.group(3))
+                ref_c = _strip_ident(inline_fk_m.group(2))
                 fks.append(
                     {
+                        "columns": [col_name],
+                        "referenced_columns": [ref_c],
                         "from": col_name,
                         "table": _strip_ident(inline_fk_m.group(1)),
-                        "to": _strip_ident(inline_fk_m.group(2)),
+                        "to": ref_c,
                         "on_update": on_update,
                         "on_delete": on_delete,
                     }
@@ -1445,8 +1504,15 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
         schema[tbl_name] = {
             "columns": columns,
             "primary_key": pks,
-            "foreign_keys": sorted(fks, key=lambda x: (x["from"], x["table"], x["to"])),
-            "indexes": sorted(indexes, key=lambda x: (x["unique"], tuple(x["columns"]))),
+            "foreign_keys": sorted(
+                fks,
+                key=lambda x: (
+                    tuple(x.get("columns") or ([x["from"]] if x.get("from") else [])),
+                    x.get("table") or "",
+                    tuple(x.get("referenced_columns") or ([x["to"]] if x.get("to") else [])),
+                ),
+            ),
+            "indexes": sorted(indexes, key=lambda x: (bool(x.get("unique")), tuple(x.get("columns") or []), x.get("where") or "")),
             "check_constraints": sorted(checks),
             "dialect": dialect,
         }
@@ -1462,7 +1528,7 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
         tbl = _strip_ident(m.group(3))
         raw_cols = m.group(4)
         where_part = re.sub(r"\s+", " ", m.group(5).strip()) if m.group(5) else None
-        cols = [_strip_ident(c.split()[0]) for c in _split_top_level_commas(raw_cols) if c.strip()]
+        cols = [_strip_col_prefix_len(c.split()[0]) for c in _split_top_level_commas(raw_cols) if c.strip()]
         idx_entry: dict[str, Any] = {"name": idx_name, "columns": cols, "unique": is_uniq}
         if where_part:
             idx_entry["where"] = where_part
@@ -1470,7 +1536,7 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
             idx_entry["expression"] = re.sub(r"\s+", " ", raw_cols.strip())
         if tbl in schema:
             schema[tbl]["indexes"].append(idx_entry)
-            schema[tbl]["indexes"].sort(key=lambda x: (x["unique"], tuple(x["columns"]), x.get("where") or ""))
+            schema[tbl]["indexes"].sort(key=lambda x: (bool(x.get("unique")), tuple(x.get("columns") or []), x.get("where") or ""))
 
     db_objects: dict[str, Any] = {"views": {}, "triggers": {}, "procedures": {}, "unsupported": []}
     for vm in re.finditer(r"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+([^\s(]+)\s+AS\s+([^;]+);", sql_text, re.IGNORECASE | re.DOTALL):
@@ -1484,7 +1550,7 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
     if any(db_objects.values()):
         schema["__objects__"] = db_objects
 
-    # Parse pg_dump style ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY / FOREIGN KEY
+    # Parse pg_dump style ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY / UNIQUE / CHECK / FOREIGN KEY
     alter_pk_re = re.compile(
         r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)\s+ADD\s+CONSTRAINT\s+[^\s]+\s+PRIMARY\s+KEY\s*\(([^)]+)\)",
         re.IGNORECASE,
@@ -1498,6 +1564,30 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
                 if pk_col in schema[tbl]["columns"]:
                     schema[tbl]["columns"][pk_col]["pk"] = idx
                     schema[tbl]["columns"][pk_col]["notnull"] = True
+
+    alter_uq_re = re.compile(
+        r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)\s+ADD\s+CONSTRAINT\s+([^\s]+)\s+UNIQUE\s*\(([^)]+)\)",
+        re.IGNORECASE,
+    )
+    for m in alter_uq_re.finditer(sql_text):
+        tbl = _strip_ident(m.group(1))
+        if tbl in schema:
+            u_cols = [_strip_ident(c) for c in m.group(3).split(",") if c.strip()]
+            schema[tbl]["indexes"].append({"name": _strip_ident(m.group(2)), "columns": u_cols, "unique": True})
+            schema[tbl]["indexes"].sort(key=lambda x: (bool(x.get("unique")), tuple(x.get("columns") or []), x.get("where") or ""))
+
+    alter_chk_re = re.compile(
+        r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)\s+ADD\s+CONSTRAINT\s+([^\s]+)\s+CHECK\s*\(([^;]+?)\)\s*(?:NOT\s+VALID\s*)?;",
+        re.IGNORECASE,
+    )
+    for m in alter_chk_re.finditer(sql_text):
+        tbl = _strip_ident(m.group(1))
+        if tbl in schema:
+            cond = re.sub(r"\s+", " ", m.group(3).strip())
+            if cond.endswith(")") and cond.count("(") < cond.count(")"):
+                cond = cond[:-1].strip()
+            schema[tbl]["check_constraints"].append(cond)
+            schema[tbl]["check_constraints"].sort()
 
     alter_fk_re = re.compile(
         r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)\s+ADD\s+CONSTRAINT\s+([^\s]+)\s+FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+([^\s(]+)\s*\(([^)]+)\)([^;]*)",

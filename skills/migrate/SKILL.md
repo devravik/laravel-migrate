@@ -36,7 +36,12 @@ Implement planned features incrementally into the target Laravel Go or Laravel R
      python3 <plugin-root>/engine/checkpoint-manager/state_manager.py record-framework-evidence --workspace . --feature <feature_id> --framework <laravel-go|laravel-rust> --framework-version <ver> --instruction AGENTS.md --instruction "<skill>/SKILL.md" --reviewed
      ```
 3. **Implement a complete vertical slice** following `targets/<go|rust>/architecture-rules.md` and `references/pragmatic-solid.md`:
-   - When implementing `database_migrations` (priority 1), read the target's `database-and-models` skill and replicate all historical PHP migrations from `.laravel-migrate/audit/database.json` (`migration_history`) into target `database/migrations/` in exact chronological order, preserving migration IDs/timestamps (`YYYY_MM_DD_NNNNNN_name`) so fresh `laravel migrate` builds the identical schema and existing production databases seamlessly accept new migrations.
+   - When implementing `database_migrations` (priority 1), read the target's `database-and-models` skill and replicate all historical PHP migrations from `.laravel-migrate/audit/database.json` (`migration_history` and any squashed `schema_dump_tables`) into target `database/migrations/` in exact chronological order, preserving migration IDs/timestamps (`YYYY_MM_DD_NNNNNN_name`) so fresh `laravel migrate` builds the identical schema and existing production databases seamlessly accept new migrations.
+   - Optionally bootstrap schema-faithful models, CRUD handlers (`Index`/`Show`/`Store`/`Update`/`Destroy` with `$hidden`/`$visible`/`SoftDeletes`/pagination/tenant scoping), Sanctum middleware, crypto/webhook/policy helpers, and async stubs via safe staged code generation (never overwriting developer-edited files without `--allow-overwrite`):
+     ```bash
+     python3 <plugin-root>/engine/target-adapters/scaffold_target.py generate-from-audit --audit-dir .laravel-migrate/audit --target <target_path> --kind <go|rust>
+     ```
+     Review staged diffs under `.laravel-migrate/generated/<go|rust>/` and implement custom domain logic for any non-CRUD routes listed in `route-mapping.json`.
    - Routes, resource handlers, request validation, authorization policies, domain operations/services, models, migrations/schema bindings, jobs/events, and frontend pages.
 4. **Write native feature tests** using target framework test utilities (`tests.New(t)` in Go, `#[laravel::test]` in Rust, subsystem fakes).
 5. **Run native quality gates & PHP independence check**:

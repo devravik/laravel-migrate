@@ -185,6 +185,122 @@ PACKAGE_REGISTRY: dict[str, dict[str, Any]] = {
         "rust_alternatives": [],
         "fallback_strategies": ["Replace route('...') JS calls with target Wayfinder helpers or explicit URL constants."],
     },
+    "laravel/passport": {
+        "classification": "native_alternative_available",
+        "requires_developer_decision": True,
+        "summary": "OAuth2 server issuing JWT/bearer tokens backed by oauth_* tables and RSA keys.",
+        "go_alternatives": [
+            {"package": "github.com/golang-jwt/jwt/v5", "purpose": "RS256/HS256 JWT signing & verification"},
+            {"package": "github.com/go-oauth2/oauth2/v4", "purpose": "OAuth2 authorization/token server"},
+        ],
+        "rust_alternatives": [
+            {"package": "jsonwebtoken", "purpose": "RS256/HS256 JWT signing & verification"},
+        ],
+        "fallback_strategies": [
+            "Preserve oauth_clients/oauth_access_tokens/oauth_refresh_tokens tables and existing RSA oauth-private.key / oauth-public.key so active JWTs survive cutover.",
+        ],
+    },
+    "spatie/laravel-medialibrary": {
+        "classification": "custom_implementation_recommended",
+        "requires_developer_decision": True,
+        "summary": "Polymorphic media attachments & image conversions stored in the `media` table.",
+        "go_alternatives": [{"package": "github.com/disintegration/imaging", "purpose": "Image resizing/thumbnail conversions"}],
+        "rust_alternatives": [{"package": "image", "purpose": "Image resizing/thumbnail conversions"}],
+        "fallback_strategies": [
+            "Preserve the `media` table schema + literal model_type FQCNs + Flysystem/S3 disk paths and process conversions via queued jobs.",
+        ],
+    },
+    "spatie/laravel-data": {
+        "classification": "native_builtin",
+        "requires_developer_decision": False,
+        "summary": "Typed DTOs & validation objects; maps directly to Go validation structs and Rust #[laravel::input] structs.",
+        "go_alternatives": [{"package": "go.laravel.com", "purpose": "Native typed request/response structs"}],
+        "rust_alternatives": [{"package": "laravel-rust", "purpose": "Native #[laravel::input] & serde structs"}],
+        "fallback_strategies": ["Port DTO properties, casts, and validation attributes to native typed structs."],
+    },
+    "spatie/laravel-query-builder": {
+        "classification": "custom_implementation_recommended",
+        "requires_developer_decision": True,
+        "summary": "URL query string filtering, sorting, and eager-load includes (?filter[], ?sort=, ?include=).",
+        "go_alternatives": [],
+        "rust_alternatives": [],
+        "fallback_strategies": [
+            "Implement explicit allowlisted filter/sort/include query builder helpers matching exact parameter names and defaults.",
+        ],
+    },
+    "spatie/laravel-backup": {
+        "classification": "not_required",
+        "requires_developer_decision": False,
+        "summary": "Scheduled database/file backups; replace with pg_dump/mysqldump cron jobs or cloud managed snapshots.",
+        "go_alternatives": [],
+        "rust_alternatives": [],
+        "fallback_strategies": ["Use infrastructure cron/systemd/Kubernetes backup jobs running pg_dump or mysqldump."],
+    },
+    "barryvdh/laravel-dompdf": {
+        "classification": "native_alternative_available",
+        "requires_developer_decision": True,
+        "summary": "Server-side HTML-to-PDF invoice/report rendering.",
+        "go_alternatives": [{"package": "github.com/go-pdf/fpdf", "purpose": "Native Go PDF generation"}],
+        "rust_alternatives": [{"package": "printpdf", "purpose": "Native Rust PDF generation"}],
+        "fallback_strategies": [
+            "Option A: Render PDFs natively with fpdf/printpdf.",
+            "Option B: Run headless Chromium / Gotenberg sidecar for pixel-identical HTML/CSS-to-PDF rendering.",
+        ],
+    },
+    "maatwebsite/excel": {
+        "classification": "native_alternative_available",
+        "requires_developer_decision": True,
+        "summary": "CSV/XLSX spreadsheet imports and exports.",
+        "go_alternatives": [{"package": "github.com/xuri/excelize/v2", "purpose": "Full-featured Go XLSX reader/writer"}],
+        "rust_alternatives": [
+            {"package": "calamine", "purpose": "Fast XLSX/ODS/XLS reader"},
+            {"package": "rust_xlsxwriter", "purpose": "Native XLSX writer"},
+        ],
+        "fallback_strategies": ["Use excelize (Go) or calamine + rust_xlsxwriter (Rust) and preserve exact column headers & CSV BOM/encoding."],
+    },
+    "predis/predis": {
+        "classification": "native_alternative_available",
+        "requires_developer_decision": False,
+        "summary": "Redis client; replaced by native Go/Rust Redis drivers sharing the same Redis prefix & key contracts.",
+        "go_alternatives": [{"package": "github.com/redis/go-redis/v9", "purpose": "Standard Go Redis client"}],
+        "rust_alternatives": [{"package": "redis", "purpose": "Standard Rust async Redis client"}],
+        "fallback_strategies": ["Use native Redis client with exact Laravel REDIS_PREFIX / queue key namespace alignment."],
+    },
+    "sentry/sentry-laravel": {
+        "classification": "native_alternative_available",
+        "requires_developer_decision": False,
+        "summary": "Error tracking & performance tracing.",
+        "go_alternatives": [{"package": "github.com/getsentry/sentry-go", "purpose": "Official Sentry Go SDK"}],
+        "rust_alternatives": [{"package": "sentry", "purpose": "Official Sentry Rust SDK"}],
+        "fallback_strategies": ["Wire Sentry middleware/panic handler with existing SENTRY_LARAVEL_DSN."],
+    },
+    "filament/filament": {
+        "classification": "custom_implementation_recommended",
+        "requires_developer_decision": True,
+        "summary": "Livewire-based Laravel admin panel; no 1:1 Go/Rust drop-in.",
+        "go_alternatives": [],
+        "rust_alternatives": [],
+        "fallback_strategies": [
+            "Option A (Recommended): Port admin resources to Inertia.js + React/Vue pages backed by Go/Rust CRUD endpoints.",
+            "Option B: Keep Filament /admin behind gateway path routing while migrating public APIs and workers first.",
+        ],
+    },
+    "laravel/telescope": {
+        "classification": "not_required",
+        "requires_developer_decision": False,
+        "summary": "PHP debugging assistant; replace with structured JSON logs, Prometheus metrics, and OpenTelemetry.",
+        "go_alternatives": [],
+        "rust_alternatives": [],
+        "fallback_strategies": ["Use structured request/query logging and /metrics observability endpoints."],
+    },
+    "laravel/pulse": {
+        "classification": "not_required",
+        "requires_developer_decision": False,
+        "summary": "PHP performance dashboard; replace with native runtime metrics and OpenTelemetry.",
+        "go_alternatives": [],
+        "rust_alternatives": [],
+        "fallback_strategies": ["Export Prometheus/OpenTelemetry metrics from Go/Rust runtime."],
+    },
 }
 
 
