@@ -2126,7 +2126,7 @@ def generate_from_audit(
                     if update_rule_lines:
                         h_lines.extend(["\tif err := r.ValidateInto(&form,", *update_rule_lines, "\t); err != nil {"])
                     else:
-                        h_lines.append("\tif err := r.Bind(&form); err != nil {")
+                        h_lines.append("\tif err := r.BindInto(&form); err != nil {")
                     h_lines.extend(["\t\treturn web.Fail(err)", "\t}", "\tvals := db.Values{}", *update_val_lines])
                 else:
                     h_lines.append("\tvals := db.Values{}")
