@@ -20,7 +20,7 @@ from target_registry import get_target_profile  # noqa: E402
 
 
 PHP_RUNTIME_DEP_RE = re.compile(
-    r"(\bphp\s+artisan\b|\bcomposer\s+(?:install|run|exec)\b|exec\.Command\([\"']php[\"']|Command::new\([\"']php[\"'])",
+    r"(\bphp\s+artisan\b|\bphp-fpm\b|/usr/bin/php\b|\bcomposer\s+(?:install|run|exec)\b|exec\.Command(?:Context)?\([^)]*[\"']php[\"']|Command::new\([\"']php[\"'])",
     re.IGNORECASE,
 )
 
@@ -60,17 +60,20 @@ def check_php_independence(target_dir: Path) -> dict[str, Any]:
         return {"independent": False, "findings": [{"file": str(root), "detail": "target directory missing"}]}
 
     scan_exts = {".go", ".rs", ".sh", ".yml", ".yaml", ".json", ".toml", ".service"}
+    scan_names = {"Dockerfile", "Makefile", "Procfile", ".env", ".env.example", ".env.production", "compose.yml", "compose.yaml"}
     ignored_dirs = {"vendor", "target", "node_modules", ".git", ".laravel-migrate"}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in ignored_dirs)
         for fname in sorted(filenames):
             path = Path(dirpath) / fname
-            if path.suffix not in scan_exts and path.name != "Dockerfile":
+            if path.suffix not in scan_exts and path.name not in scan_names:
                 continue
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
+            if path.name.startswith(".env"):
+                text = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
             for match in PHP_RUNTIME_DEP_RE.finditer(text):
                 findings.append(
                     {
@@ -134,6 +137,14 @@ def _run_shell_or_argv_gate(cmd: list[str], cwd: Path, *, mode: str = "exit_zero
     return res
 
 
+def _matches_command_prefix(cmd_str: str, profile: dict[str, Any], kind: str) -> bool:
+    prefixes = [str(p).strip() for p in (profile.get("command_prefixes") or []) if str(p).strip()]
+    if not prefixes:
+        return True
+    expanded = list(prefixes) + (["go vet", "golangci-lint", "staticcheck"] if kind == "go" else []) + (["rustfmt"] if kind == "rust" else []) + ["pnpm run", "yarn run", "bun run", "make"]
+    return any(cmd_str == p.strip() or cmd_str.startswith(p.strip() + " ") or cmd_str.startswith(p) for p in expanded)
+
+
 def run_native_quality_gates(
     target_dir: Path,
     kind: str,
@@ -168,7 +179,7 @@ def run_native_quality_gates(
                     argv = shlex.split(s)
                 except ValueError:
                     continue
-                if _is_allowed_gate_argv(argv, kind):
+                if _is_allowed_gate_argv(argv, kind) and _matches_command_prefix(s, profile, kind):
                     discovered_cmds.append(s)
         except (OSError, json.JSONDecodeError):
             discovered_cmds = []
@@ -205,7 +216,7 @@ def run_native_quality_gates(
                 else ("bun" if ((root / "bun.lock").is_file() or (root / "bun.lockb").is_file()) and shutil.which("bun") else "npm")
             )
         )
-        for script_name in ("types:check", "check", "build"):
+        for script_name in ("types:check", "lint", "check", "test", "build"):
             if script_name in scripts:
                 gates.append(_run_gate([pm, "run", script_name], root))
 

@@ -496,13 +496,25 @@ def _render_rust_schema_column(
     elif kind == "decimal":
         p, s = _parse_decimal_params(t)
         line = f'            table.decimal("{col_name}", {p}, {s})'
+    elif kind == "float":
+        line = f'            table.double("{col_name}")' if ("DOUBLE" in t or "FLOAT8" in t) else f'            table.float("{col_name}")'
     elif kind == "bool":
         line = f'            table.boolean("{col_name}")'
     elif kind in ("int", "uint"):
         base_tok = t.split("(")[0].strip()
         line = f'            table.big_integer("{col_name}")' if base_tok in ("BIGSERIAL", "BIGINT", "INT8") else f'            table.integer("{col_name}")'
+        if kind == "uint":
+            line += ".unsigned()"
+    elif "BYTEA" in t or "BLOB" in t or "BINARY" in t:
+        line = f'            table.binary("{col_name}")'
     elif kind == "time":
-        line = f'            table.timestamp("{col_name}")'
+        base_t = t.split("(")[0].strip()
+        if base_t == "DATE":
+            line = f'            table.date("{col_name}")'
+        elif base_t in ("TIME", "TIMETZ"):
+            line = f'            table.time("{col_name}")'
+        else:
+            line = f'            table.timestamp("{col_name}")'
     elif "TEXT" in t:
         line = f'            table.text("{col_name}")'
     else:
@@ -641,11 +653,62 @@ def _migration_stem_for_table(
     return stem
 
 
+def _users_pk_spec(eff_tables: dict[str, Any]) -> tuple[bool, str, str]:
+    """Return (is_string_pk, go_type, rust_type) for users.id / tokenable_id (supports int & UUID/ULID PKs)."""
+    u_cols = ((eff_tables.get("users") or {}).get("columns") or {})
+    u_pk = u_cols.get("id") or {}
+    u_type = str(u_pk.get("type") or "").upper()
+    is_str = any(tok in u_type for tok in ("UUID", "ULID", "CHAR", "VARCHAR", "TEXT"))
+    return (is_str, "string" if is_str else "int64", "String" if is_str else "i64")
+
+
+def _filter_writable_columns(
+    cols: dict[str, Any],
+    pk_set: set[str],
+    traits: dict[str, Any],
+) -> list[tuple[str, dict[str, Any]]]:
+    """Enforce Laravel $fillable / $guarded mass-assignment rules on generated Store/Update inputs (CWE-915)."""
+    fillable = {str(c) for c in (traits.get("fillable") or []) if str(c).strip()}
+    guarded = {str(c) for c in (traits.get("guarded") or []) if str(c).strip()}
+    out: list[tuple[str, dict[str, Any]]] = []
+    for cn, cm in cols.items():
+        if cn in pk_set or cn in ("created_at", "updated_at", "deleted_at"):
+            continue
+        if cm.get("stored_as") or cm.get("generated_as") or cm.get("virtual_as"):
+            continue
+        if fillable and cn not in fillable:
+            continue
+        if not fillable and guarded and "*" not in guarded and cn in guarded:
+            continue
+        out.append((cn, cm))
+    return out
+
+
+def _dedup_route_lines(lines: list[str], seen_routes: set[tuple[str, str]], is_rust: bool = False) -> list[str]:
+    """Deduplicate (METHOD, normalized_path) route registrations to prevent Go 1.22+ ServeMux panics."""
+    pat = (
+        re.compile(r'route\.(get|post|put|patch|delete|options|any)\(\s*"([^"]+)"')
+        if is_rust
+        else re.compile(r'\.(Get|Post|Put|Patch|Delete|Options|Any)\(\s*"([^"]+)"')
+    )
+    out: list[str] = []
+    for ln in lines:
+        m = pat.search(ln)
+        if m:
+            norm_path = re.sub(r"\{[^}]+\}", "{_}", m.group(2).strip())
+            key = (m.group(1).upper(), norm_path)
+            if key in seen_routes:
+                continue
+            seen_routes.add(key)
+        out.append(ln)
+    return out
+
+
 def _apply_model_casts_to_columns(
     cols: dict[str, Any],
     model_casts: dict[str, str],
 ) -> dict[str, dict[str, Any]]:
-    """Apply Laravel Eloquent $casts hints (boolean/json/array/decimal) over raw SQL types without mutating source."""
+    """Apply Laravel Eloquent $casts hints (boolean/json/array/decimal/datetime/encrypted) over raw SQL types without mutating source."""
     if not model_casts:
         return cols
     adjusted: dict[str, dict[str, Any]] = {}
@@ -654,8 +717,17 @@ def _apply_model_casts_to_columns(
         cast_v = str(model_casts.get(cn) or "").lower().strip()
         if cast_v in ("bool", "boolean"):
             rec["type"] = "BOOLEAN"
-        elif cast_v in ("array", "json", "object", "collection", "ascollection", "asarrayobject"):
-            rec["type"] = "JSON"
+        elif cast_v in ("array", "json", "object", "collection", "ascollection", "asarrayobject", "encrypted:array", "encrypted:collection", "encrypted:object"):
+            if not cast_v.startswith("encrypted:"):
+                rec["type"] = "JSON"
+            else:
+                rec["encrypted_cast"] = True
+        elif cast_v == "encrypted":
+            rec["encrypted_cast"] = True
+        elif cast_v == "hashed":
+            rec["hashed_cast"] = True
+        elif cast_v.startswith(("date", "datetime", "immutable_date", "immutable_datetime", "timestamp")):
+            rec["type"] = "TIMESTAMP" if ("datetime" in cast_v or "timestamp" in cast_v) else "DATE"
         elif cast_v.startswith("decimal:"):
             scale = cast_v.split(":", 1)[1].strip()
             if scale.isdigit():
@@ -912,12 +984,18 @@ def _collect_model_traits(
     tbl: str,
     meta: dict[str, Any],
 ) -> dict[str, Any]:
-    """Extract $hidden/$visible/$casts, SoftDeletes, route key, prefix, pagination, Sanctum, and tenant scope."""
+    """Extract $hidden/$visible/$casts/$fillable/$guarded/$appends, SoftDeletes, route key, prefix, pagination, Sanctum, and tenant scope."""
     sing = _singular(tbl)
     cols = meta.get("columns") or {}
     hidden_cols: set[str] = {"password", "remember_token"} if tbl == "users" else set()
     visible_cols: set[str] = set()
     casts: dict[str, str] = {}
+    fillable: list[str] = []
+    guarded: list[str] = []
+    guarded_explicitly_open = False
+    with_relations: list[str] = []
+    appends: list[str] = []
+    key_strategy = "auto_increment_int"
     soft_deletes = "deleted_at" in cols
     route_key: str | None = None
     per_page = 15
@@ -931,6 +1009,22 @@ def _collect_model_traits(
             visible_cols.update(str(c) for c in (m_meta.get("visible") or []))
             for ck, cv in (m_meta.get("casts") or {}).items():
                 casts[str(ck)] = str(cv)
+            for fc in m_meta.get("fillable") or []:
+                if str(fc) not in fillable:
+                    fillable.append(str(fc))
+            for gc in m_meta.get("guarded") or []:
+                if str(gc) not in guarded:
+                    guarded.append(str(gc))
+            if m_meta.get("guarded_explicitly_open"):
+                guarded_explicitly_open = True
+            for wr in m_meta.get("with") or []:
+                if str(wr) not in with_relations:
+                    with_relations.append(str(wr))
+            for ap in m_meta.get("appends") or []:
+                if str(ap) not in appends:
+                    appends.append(str(ap))
+            if m_meta.get("key_strategy"):
+                key_strategy = str(m_meta["key_strategy"])
             if m_meta.get("soft_deletes"):
                 soft_deletes = True
             if m_meta.get("route_key_name"):
@@ -953,7 +1047,7 @@ def _collect_model_traits(
         c_low = str(c_name).lower()
         if sing in c_low or tbl.lower() in c_low:
             modes = c_meta.get("pagination_modes") or []
-            if modes:
+            if modes and pagination_mode is None:
                 pagination_mode = str(modes[0])
             c_res = [str(x) for x in (c_meta.get("api_resources") or []) if str(x).strip()]
             if c_res:
@@ -963,7 +1057,6 @@ def _collect_model_traits(
             controller_sorts.extend(str(x) for x in (c_meta.get("allowed_sorts") or []))
             if c_meta.get("has_restore_action") or c_meta.get("uses_soft_deletes_queries"):
                 has_restore_action = True
-            break
 
     resource_wire_keys: list[str] = []
     ctrl_res_lowers = {x.lower() for x in ctrl_api_resources}
@@ -1029,6 +1122,12 @@ def _collect_model_traits(
         "hidden_cols": hidden_cols,
         "visible_cols": visible_cols,
         "casts": casts,
+        "fillable": fillable,
+        "guarded": guarded,
+        "guarded_explicitly_open": guarded_explicitly_open,
+        "with_relations": with_relations,
+        "appends": appends,
+        "key_strategy": key_strategy,
         "soft_deletes": soft_deletes,
         "pagination_mode": pagination_mode,
         "uses_api_resource": uses_api_resource,
@@ -1239,6 +1338,8 @@ def _go_unique_rule_expr(
     ignore_val = args[2] if len(args) > 2 else ""
     id_col = args[3] if len(args) > 3 else ""
     extra_wheres = args[4:] if len(args) > 4 else []
+    if ignore_val == "route_id" or any(ch in ignore_val for ch in ("$", "->", "(", ")")):
+        ignore_val = ""
     has_ignore = bool(ignore_val) and ignore_val.upper() != "NULL"
     has_extra = len(extra_wheres) >= 2
     if u_tbl == table_name and u_col == col_name and not has_ignore and not has_extra and not id_col:
@@ -1574,6 +1675,7 @@ def generate_from_audit(
             fn_name = f"extend{_pascal_case(tbl)}Table"
             uses_db = False
             col_lines = []
+            ext_raw_sqls: list[str] = []
             for cn, cm in ext["columns"].items():
                 c_line, c_db = _render_go_schema_column(cn, cm, [], {}, set())
                 uses_db = uses_db or c_db
@@ -1581,6 +1683,7 @@ def generate_from_audit(
             for ix in ext["indexes"]:
                 if ix["where"] or ix["expressions"] or ix["include"] or ix["orders"] or ix["deferrable"]:
                     uses_db = True
+                    ext_raw_sqls.append(_build_index_raw_sql(tbl, ix))
                 elif ix["unique"]:
                     col_lines.append(f"\t\ttable.Unique({', '.join(_go_escape(c) for c in ix['columns'])})")
                 else:
@@ -1602,6 +1705,8 @@ def generate_from_audit(
                     )
                     continue
                 deferred_fks.append((tbl, fk))
+            if ext_raw_sqls:
+                uses_db = True
             imp_lines = ['\t"context"', ""]
             if uses_db:
                 imp_lines.append('\t"go.laravel.com/db"')
@@ -1619,6 +1724,7 @@ def generate_from_audit(
                 "\t}); err != nil {",
                 "\t\treturn err",
                 "\t}",
+                *[f'\tif _, err := db.Exec(ctx, {_go_escape(stmt)}); err != nil {{ return err }}' for stmt in ext_raw_sqls],
                 "\treturn nil",
                 "}",
             ]
@@ -1795,32 +1901,32 @@ def generate_from_audit(
             route_mount_path: str = str(traits.get("route_mount_path") or tbl)
             has_single_pk = len(pk_cols) <= 1
 
-            writable_cols = [
-                (cn, cm)
-                for cn, cm in cols.items()
-                if cn not in pk_set
-                and cn not in ("created_at", "updated_at", "deleted_at")
-                and not (cm.get("stored_as") or cm.get("generated_as") or cm.get("virtual_as"))
-            ]
+            writable_cols = _filter_writable_columns(cols, pk_set, traits)
             field_is_ptr: dict[str, bool] = {}
             field_meta: dict[str, tuple[str, bool]] = {}
+            update_field_meta: dict[str, tuple[str, bool]] = {}
             for cn, cm in writable_cols:
                 raw_rs = col_rules.get(cn, [])
                 is_ptr = ("nullable" in raw_rs) or ("sometimes" in raw_rs) or (not bool(cm.get("notnull", True)))
                 field_is_ptr[cn] = is_ptr
                 raw_go_t, _ = _col_go_type(cn, cm, False, force_nullable=False)
                 field_meta[cn] = (raw_go_t.lstrip("*"), is_ptr)
+                update_field_meta[cn] = (raw_go_t.lstrip("*"), True)
 
             prohibits_map: dict[str, list[str]] = {}
+            update_prohibits_map: dict[str, list[str]] = {}
             for cn, _ in writable_cols:
                 for r in col_rules.get(cn, []):
                     if r.startswith("prohibits:"):
                         targets = [p.strip() for p in r.split(":", 1)[1].split(",") if p.strip()]
                         cond = _go_field_presence_expr(cn, field_meta)
+                        upd_cond = _go_field_presence_expr(cn, update_field_meta).replace("f.", "form.")
                         for tgt in targets:
                             prohibits_map.setdefault(tgt, []).append(f"rule.When({cond}, rule.Prohibited)")
+                            update_prohibits_map.setdefault(tgt, []).append(f"rule.When({upd_cond}, rule.Prohibited)")
 
             form_fields: list[str] = []
+            update_form_fields: list[str] = []
             rule_lines: list[str] = []
             update_rule_lines: list[str] = []
             assign_lines: list[str] = []
@@ -1844,34 +1950,51 @@ def generate_from_audit(
                     table_name=tbl,
                     extra_rules=prohibits_map.get(cn),
                 )
+                upd_go_t = go_t if go_t.startswith("*") else f"*{go_t}"
+                upd_raw_rs = [r for r in raw_rs if r != "required"]
+                _, f_upd_raw_rules, _, _ = _resolve_go_handler_field_spec(
+                    cn,
+                    cm,
+                    upd_raw_rs,
+                    unique_cols,
+                    m_name,
+                    update_field_meta,
+                    table_name=tbl,
+                    extra_rules=update_prohibits_map.get(cn),
+                )
                 _, f_imps = _col_go_type(cn, cm, False, force_nullable=field_is_ptr[cn])
                 handler_type_imps.update(f_imps)
                 fp = _pascal_case(cn)
                 form_fields.append(f'\t{fp} {go_t} `json:"{cn}"`')
+                update_form_fields.append(f'\t{fp} {upd_go_t} `json:"{cn}"`')
                 if f_rules:
                     rule_lines.append(f"\t\trule.Field(&f.{fp}, {', '.join(f_rules)}),")
-                    upd_rules = [
-                        (
-                            f"model.Unique[models.{m_name}]().Ignore(&item)"
-                            if r.startswith("model.Unique[")
-                            else re.sub(r"\bf\.([A-Z][A-Za-z0-9_]*)", r"form.\1", r)
-                        )
-                        for r in f_rules
-                    ]
-                    update_rule_lines.append(f"\t\trule.Field(&form.{fp}, {', '.join(upd_rules)}),")
                 else:
                     rule_lines.append(f"\t\trule.Field(&f.{fp}),")
 
-                # Handle FormRequest nullable/sometimes pointer -> non-pointer model column safely
+                upd_rules: list[str] = []
+                for ur in f_upd_raw_rules:
+                    ur_norm = re.sub(r"\bf\.([A-Z][A-Za-z0-9_]*)", r"form.\1", ur)
+                    if ur_norm.startswith("model.Unique["):
+                        upd_rules.append(f"model.Unique[models.{m_name}]().Ignore(&item)")
+                    elif ur_norm.startswith("rule.Unique(") and ".Ignore(" not in ur_norm:
+                        upd_rules.append(f"{ur_norm}.Ignore(&item)")
+                    else:
+                        upd_rules.append(ur_norm)
+                if upd_rules:
+                    update_rule_lines.append(f"\t\trule.Field(&form.{fp}, {', '.join(upd_rules)}),")
+
+                # Handle FormRequest nullable/sometimes pointer -> non-pointer model column safely,
+                # and ALWAYS keep UpdateForm fields pointer-typed so partial PATCH never zero-clobbers omitted columns.
                 model_go_t, _ = _col_go_type(cn, cm, False, force_nullable=False)
+                if not model_go_t.startswith("*"):
+                    update_val_lines.append(f'\tif form.{fp} != nil {{ vals["{cn}"] = *form.{fp} }}')
+                else:
+                    update_val_lines.append(f'\tif form.{fp} != nil {{ vals["{cn}"] = form.{fp} }}')
                 if go_t.startswith("*") and not model_go_t.startswith("*"):
                     ptr_unwrap_lines.append(f"\t\tif form.{fp} != nil {{ item.{fp} = *form.{fp} }}")
-                    update_val_lines.append(f'\tif form.{fp} != nil {{ vals["{cn}"] = *form.{fp} }}')
-                elif go_t.startswith("*"):
-                    update_val_lines.append(f'\tif form.{fp} != nil {{ vals["{cn}"] = form.{fp} }}')
-                else:
+                elif not go_t.startswith("*"):
                     assign_lines.append(f"{fp}: form.{fp}")
-                    update_val_lines.append(f'\tvals["{cn}"] = form.{fp}')
 
                 if req_kind == "is_required":
                     req_fields.append(cn)
@@ -1920,6 +2043,10 @@ def generate_from_audit(
                     [
                         f"type Store{m_name} struct {{",
                         *form_fields,
+                        "}",
+                        "",
+                        f"type Update{m_name} struct {{",
+                        *update_form_fields,
                         "}",
                         "",
                         f"func (f *Store{m_name}) Rules() validation.Rules {{",
@@ -2008,17 +2135,34 @@ def generate_from_audit(
                 lit_f = ", ".join(_go_escape(fc) for fc in filter_cols)
                 go_filter_lines.extend([
                     f"\tfor _, fc := range []string{{{lit_f}}} {{",
-                    "\t\tif fv := strings.TrimSpace(r.URL.Query().Get(fc)); fv != \"\" {",
-                    '\t\t\tq = q.Where(fc, "=", fv)',
+                    '\t\tfv := strings.TrimSpace(r.URL.Query().Get(fc))',
+                    '\t\tif fv == "" {',
+                    '\t\t\tfv = strings.TrimSpace(r.URL.Query().Get("filter[" + fc + "]"))',
+                    "\t\t}",
+                    '\t\tif fv != "" {',
+                    '\t\t\tif strings.Contains(fv, ",") {',
+                    '\t\t\t\tparts := strings.Split(fv, ",")',
+                    '\t\t\t\tvals := make([]any, 0, len(parts))',
+                    '\t\t\t\tfor _, p := range parts {',
+                    '\t\t\t\t\tif tp := strings.TrimSpace(p); tp != "" {',
+                    '\t\t\t\t\t\tvals = append(vals, tp)',
+                    '\t\t\t\t\t}',
+                    '\t\t\t\t}',
+                    '\t\t\t\tif len(vals) > 0 { q = q.WhereIn(fc, vals) }',
+                    '\t\t\t} else {',
+                    '\t\t\t\tq = q.Where(fc, "=", fv)',
+                    '\t\t\t}',
                     "\t\t}",
                     "\t}",
                 ])
             go_trashed_lines: list[str] = []
-            if has_restore:
+            if soft_deletes:
                 go_trashed_lines = [
                     *_go_base_query_lines("q", skip_soft_delete=True),
                     '\ttrashedMode := strings.TrimSpace(r.URL.Query().Get("trashed"))',
-                    '\tif trashedMode != "with" {',
+                    '\tif trashedMode == "only" {',
+                    '\t\tq = q.WhereNotNull("deleted_at")',
+                    '\t} else if trashedMode != "with" {',
                     '\t\tq = q.WhereNull("deleted_at")',
                     "\t}",
                 ]
@@ -2055,7 +2199,11 @@ def generate_from_audit(
                     "\t\tif err != nil {",
                     "\t\t\treturn web.Fail(err)",
                     "\t\t}",
-                    "\t\treturn web.JSON(page.WithQueryString())",
+                    (
+                        f"\t\treturn web.JSON(page.Map(func(it models.{m_name}) map[string]any {{ return toResourceMap(it) }}).WithQueryString())"
+                        if has_wire_proj
+                        else "\t\treturn web.JSON(page.WithQueryString())"
+                    ),
                     "\t}",
                     "\titems, err := q.Get(r)",
                     "\tif err != nil {",
@@ -2122,7 +2270,7 @@ def generate_from_audit(
             if has_single_pk:
                 h_lines.extend(["", "func Update(r *web.Request) *web.Response {", *_go_base_query_lines("q"), f"\titem, err := {go_from_route}", "\tif err != nil {", "\t\treturn web.Fail(err)", "\t}"])
                 if writable_cols:
-                    h_lines.append(f"\tvar form Store{m_name}")
+                    h_lines.append(f"\tvar form Update{m_name}")
                     if update_rule_lines:
                         h_lines.extend(["\tif err := r.ValidateInto(&form,", *update_rule_lines, "\t); err != nil {"])
                     else:
@@ -2139,6 +2287,8 @@ def generate_from_audit(
                         "\t\tif err != nil {",
                         "\t\t\treturn web.Fail(err)",
                         "\t\t}",
+                        *_go_base_query_lines("qRef"),
+                        f"\t\tif refreshed, rerr := {go_from_route.replace('q.', 'qRef.')}; rerr == nil {{ item = refreshed }}",
                         "\t}",
                         f"\treturn web.JSON({_go_single_res('item')})",
                         "}",
@@ -2184,6 +2334,8 @@ def generate_from_audit(
                             "\tif err != nil {",
                             "\t\treturn web.Fail(err)",
                             "\t}",
+                            *_go_base_query_lines("qRef", skip_soft_delete=True),
+                            f"\tif refreshed, rerr := {restore_lookup.replace('q.', 'qRef.')}; rerr == nil {{ item = refreshed }}",
                             f"\treturn web.JSON({_go_single_res('item')})",
                             "}",
                         ]
@@ -2304,14 +2456,17 @@ def generate_from_audit(
                 if added_custom_go and cust_imp not in route_imports:
                     route_imports.append(cust_imp)
 
-            pub_regs = [r.replace("__GRP__", "api") for r in route_regs]
-            prot_regs = [r.replace("__GRP__", "authAPI") for r in sanctum_route_regs]
+            seen_go_routes: set[tuple[str, str]] = {("GET", "/health")}
+            pub_regs = _dedup_route_lines([r.replace("__GRP__", "api") for r in route_regs], seen_go_routes, is_rust=False)
+            prot_regs = _dedup_route_lines([r.replace("__GRP__", "authAPI") for r in sanctum_route_regs], seen_go_routes, is_rust=False)
             rbac_blocks: list[str] = []
             for r_idx, (rules_t, grp_lines) in enumerate(sorted(go_rbac_route_groups.items())):
                 args_lit = ", ".join(_go_escape(rule) for rule in rules_t)
                 grp_var = f"rbacAPI{r_idx}"
-                rbac_blocks.append(f"\t{grp_var} := authAPI.Middleware(middleware.RequireRoleOrPermission({args_lit}))")
-                rbac_blocks.extend(ln.replace("__GRP__", grp_var) for ln in grp_lines)
+                dedup_grp = _dedup_route_lines([ln.replace("__GRP__", grp_var) for ln in grp_lines], seen_go_routes, is_rust=False)
+                if dedup_grp:
+                    rbac_blocks.append(f"\t{grp_var} := authAPI.Middleware(middleware.RequireRoleOrPermission({args_lit}))")
+                    rbac_blocks.extend(dedup_grp)
             need_mw_pkg = bool(prot_regs or rbac_blocks or runtime_caps["has_throttle"])
             imp_extra = [f'\t"{mod_name}/middleware"'] if need_mw_pkg else []
             need_cors_helpers = cors_creds or (bool(cors_origins) and cors_origins != ["*"])
@@ -2724,13 +2879,7 @@ def generate_from_audit(
 
             unique_cols = _extract_unique_cols(meta)
             col_rules = _collect_rules_for_table(inventory, sing, tbl)
-            writable_cols = [
-                (cn, cm)
-                for cn, cm in cols.items()
-                if cn not in pk_set
-                and cn not in ("created_at", "updated_at", "deleted_at")
-                and not (cm.get("stored_as") or cm.get("generated_as") or cm.get("virtual_as"))
-            ]
+            writable_cols = _filter_writable_columns(cols, pk_set, traits_rs)
             has_dec = any("DECIMAL" in str(cm.get("type") or "").upper() or "NUMERIC" in str(cm.get("type") or "").upper() for _, cm in writable_cols)
             input_fields: list[str] = []
             update_input_fields: list[str] = []
@@ -2741,7 +2890,8 @@ def generate_from_audit(
             for cn, cm in writable_cols:
                 raw_rs = col_rules.get(cn, [])
                 opt = ("nullable" in raw_rs) or ("sometimes" in raw_rs) or (not bool(cm.get("notnull", True)))
-                rt, is_dec = _col_rust_type(cn, cm, False, force_nullable=opt)
+                rt, col_imps_rs = _col_rust_type(cn, cm, False, force_nullable=opt)
+                is_dec = "decimal" in col_imps_rs
                 v_attrs: list[str] = []
                 ckind = _col_kind_flags(cn, cm)
                 is_numeric_col = ckind in ("int", "uint", "float", "decimal") or "integer" in raw_rs or "numeric" in raw_rs
@@ -2767,7 +2917,8 @@ def generate_from_audit(
                         v_attrs.append("email")
                     elif r == "uuid":
                         v_attrs.append("uuid")
-                upd_attrs = list(v_attrs)
+                upd_attrs = [a for a in v_attrs if a != "required"]
+                upd_rt = rt if rt.startswith("Sometimes<") else f"Sometimes<{rt}>"
                 if cn in unique_cols or any(r.startswith("unique:") for r in raw_rs):
                     v_attrs.append(f"unique({m_name}::{cn})")
                     upd_attrs.append(f'unique("{tbl}", "{cn}", ignore = route::<{m_name}>("id"))')
@@ -2776,7 +2927,7 @@ def generate_from_audit(
                 input_fields.append(f"    pub {cn}: {rt},")
                 if upd_attrs:
                     update_input_fields.append(f"    #[validate({', '.join(upd_attrs)})]")
-                update_input_fields.append(f"    pub {cn}: {rt},")
+                update_input_fields.append(f"    pub {cn}: {upd_rt},")
                 if not opt or "required" in raw_rs:
                     base_rt = rt[7:-1] if rt.startswith("Option<") else rt
                     if is_dec:
@@ -2798,7 +2949,9 @@ def generate_from_audit(
             if has_dec:
                 rh_lines.append("use laravel::numeric::Decimal;")
             if input_fields and has_single_pk_rs:
-                rh_lines.append("use laravel::validation::ValidRequest;")
+                rh_lines.append("use laravel::validation::{Sometimes, ValidRequest};")
+            elif input_fields:
+                rh_lines.append("use laravel::validation::Sometimes;")
             rh_lines.extend([
                 "use laravel::prelude::*;",
                 "use serde_json::json;",
@@ -2876,7 +3029,7 @@ def generate_from_audit(
                 ck_f = _col_kind_flags(fc, cols.get(fc, {}))
                 if ck_f in ("int", "uint"):
                     rs_filter_lines.extend([
-                        f'            if k == "{fc}" {{',
+                        f'            if k == "{fc}" || k == "filter[{fc}]" {{',
                         "                if let Ok(iv) = v.parse::<i64>() {",
                         f'                    q = q.filter(col("{fc}").eq(iv));',
                         "                }",
@@ -2884,14 +3037,14 @@ def generate_from_audit(
                     ])
                 elif ck_f == "bool":
                     rs_filter_lines.extend([
-                        f'            if k == "{fc}" {{',
+                        f'            if k == "{fc}" || k == "filter[{fc}]" {{',
                         '                let bv = v == "true" || v == "1";',
                         f'                q = q.filter(col("{fc}").eq(bv));',
                         "            }",
                     ])
                 else:
                     rs_filter_lines.extend([
-                        f'            if k == "{fc}" {{',
+                        f'            if k == "{fc}" || k == "filter[{fc}]" {{',
                         f'                q = q.filter(col("{fc}").eq(v.to_string()));',
                         "            }",
                     ])
@@ -2905,41 +3058,57 @@ def generate_from_audit(
                 f'        _ => q = q.order_by("{order_col}"),',
                 "    }",
             ]
-            rs_index_query_init = (
-                [
-                    *_rs_base_query("q", include_request_tenant=True, skip_soft_delete=True),
-                    '    if !matches!(trashed_param.as_deref(), Some("with")) {',
-                    '        q = q.filter(col("deleted_at").is_null());',
-                    "    }",
-                ]
-                if has_restore_rs
-                else _rs_base_query("q", include_request_tenant=True)
-            )
+            rs_index_query_init = _rs_base_query("q", include_request_tenant=True, skip_soft_delete=soft_deletes_rs)
             rh_lines.extend([
+                "fn decode_query_component(raw: &str) -> String {",
+                "    let replaced = raw.replace('+', \" \");",
+                "    let bytes = replaced.as_bytes();",
+                "    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());",
+                "    let mut i = 0;",
+                "    while i < bytes.len() {",
+                "        if bytes[i] == b'%' && i + 2 < bytes.len() {",
+                "            if let Ok(hx) = std::str::from_utf8(&bytes[i + 1..i + 3]) {",
+                "                if let Ok(val) = u8::from_str_radix(hx, 16) {",
+                "                    out.push(val);",
+                "                    i += 3;",
+                "                    continue;",
+                "                }",
+                "            }",
+                "        }",
+                "        out.push(bytes[i]);",
+                "        i += 1;",
+                "    }",
+                "    String::from_utf8_lossy(&out).into_owned()",
+                "}",
+                "",
                 "pub async fn index(request: Request) -> laravel::Result<Response> {",
                 "    let mut sort_param: Option<String> = None;",
-                *(["    let mut trashed_param: Option<String> = None;"] if has_restore_rs else []),
+                *(["    let mut trashed_param: Option<String> = None;"] if soft_deletes_rs else []),
                 *rs_index_query_init,
                 "    if let Some(qs) = request.uri().query() {",
                 "        for kv in qs.split('&') {",
-                "            let Some((k, v)) = kv.split_once('=') else { continue; };",
+                "            let Some((raw_k, raw_v)) = kv.split_once('=') else { continue; };",
+                "            let k = decode_query_component(raw_k);",
+                "            let v = decode_query_component(raw_v);",
                 "            if v.is_empty() { continue; }",
-                '            if k == "sort" { sort_param = Some(v.to_string()); continue; }',
-                *(["            if k == \"trashed\" { trashed_param = Some(v.to_string()); continue; }"] if has_restore_rs else []),
+                '            if k == "sort" { sort_param = Some(v); continue; }',
+                *(["            if k == \"trashed\" { trashed_param = Some(v); continue; }"] if soft_deletes_rs else []),
                 *rs_filter_lines,
                 "        }",
                 "    }",
                 *(
                     [
-                        '    if !matches!(trashed_param.as_deref(), Some("with")) {',
-                        '        q = q.filter(col("deleted_at").is_null());',
+                        '    match trashed_param.as_deref() {',
+                        '        Some("only") => q = q.filter(col("deleted_at").is_not_null()),',
+                        '        Some("with") => {},',
+                        '        _ => q = q.filter(col("deleted_at").is_null()),',
                         "    }",
                     ]
-                    if has_restore_rs
+                    if soft_deletes_rs
                     else []
                 ),
                 *rs_sort_block,
-                f'    let use_paginate = {rs_pag_default} || request.uri().query().is_some_and(|qs| qs.contains("page=") || qs.contains("per_page="));',
+                f'    let use_paginate = {rs_pag_default} || request.uri().query().is_some_and(|qs| qs.split(\'&\').any(|kv| matches!(kv.split_once(\'=\').map(|(k, _)| k), Some("page" | "per_page"))));',
                 "    if use_paginate {",
                 "        let per_page: u64 = request",
                 "            .uri()",
@@ -2953,7 +3122,25 @@ def generate_from_audit(
                 "            .filter(|&n| (1..=100).contains(&n))",
                 f"            .unwrap_or({default_per_page_rs});",
                 f"        let page = {rs_pag_call};",
-                "        return Ok(Json(page).into_response());",
+                *(
+                    [
+                        "        let mut pv = serde_json::to_value(&page).unwrap_or_else(|_| json!({}));",
+                        '        if let Some(arr) = pv.get_mut("data").and_then(|d| d.as_array_mut()) {',
+                        "            for item_val in arr.iter_mut() {",
+                        "                if let Some(obj) = item_val.as_object() {",
+                        "                    let mut out = serde_json::Map::new();",
+                        "                    for k in RESOURCE_WIRE_KEYS {",
+                        "                        out.insert((*k).to_string(), obj.get(*k).cloned().unwrap_or(serde_json::Value::Null));",
+                        "                    }",
+                        "                    *item_val = serde_json::Value::Object(out);",
+                        "                }",
+                        "            }",
+                        "        }",
+                        "        return Ok(Json(pv).into_response());",
+                    ]
+                    if has_wire_proj_rs
+                    else ["        return Ok(Json(page).into_response());"]
+                ),
                 "    }",
                 f"    let items: Vec<{m_name}> = q.get().await?;",
                 *(
@@ -3290,16 +3477,27 @@ def generate_from_audit(
                     "}",
                 ]
 
+            seen_rs_routes: set[tuple[str, str]] = {("GET", "/version"), ("GET", "/health")}
+            dedup_pub_rs = _dedup_route_lines(r_route_regs, seen_rs_routes, is_rust=True)
+            dedup_sanctum_rs = _dedup_route_lines(r_sanctum_route_regs, seen_rs_routes, is_rust=True)
+            dedup_rbac_blocks: list[str] = []
+            for rules_t, grp_lines in sorted(r_rbac_route_groups.items()):
+                fn_rb = _rust_authz_fn_name(rules_t)
+                filtered_grp = _dedup_route_lines(["    " + ln for ln in grp_lines], seen_rs_routes, is_rust=True)
+                if filtered_grp:
+                    dedup_rbac_blocks.append(f"        route.middleware({fn_rb}).group(|route| {{")
+                    dedup_rbac_blocks.extend(filtered_grp)
+                    dedup_rbac_blocks.append("        });")
             inner_api_regs = [
-                *r_route_regs,
+                *dedup_pub_rs,
                 *(
                     [
                         "        route.middleware(require_sanctum_bearer).group(|route| {",
-                        *r_sanctum_route_regs,
-                        *r_rbac_blocks,
+                        *dedup_sanctum_rs,
+                        *dedup_rbac_blocks,
                         "        });",
                     ]
-                    if (r_sanctum_route_regs or r_rbac_blocks)
+                    if (dedup_sanctum_rs or dedup_rbac_blocks)
                     else []
                 ),
             ]
@@ -3377,6 +3575,7 @@ def _sanctum_go_source() -> str:
                 "package middleware",
                 "",
                 "import (",
+                '\t"context"',
                 '\t"crypto/sha256"',
                 '\t"crypto/subtle"',
                 '\t"encoding/hex"',
@@ -3388,6 +3587,19 @@ def _sanctum_go_source() -> str:
                 '\t"go.laravel.com/db"',
                 '\t"go.laravel.com/web"',
                 ")",
+                "",
+                "type sanctumContextKey string",
+                "",
+                "const (",
+                '\tsanctumUserIDKey    sanctumContextKey = "sanctum_user_id"',
+                '\tsanctumAbilitiesKey sanctumContextKey = "sanctum_abilities"',
+                ")",
+                "",
+                "// SanctumUserID returns the authenticated tokenable ID attached by RequireSanctumBearer.",
+                "func SanctumUserID(r *web.Request) (int64, bool) {",
+                "\tid, ok := r.Value(sanctumUserIDKey).(int64)",
+                "\treturn id, ok && id > 0",
+                "}",
                 "",
                 "type sanctumTokenRow struct {",
                 '\tTokenableType string  `db:"tokenable_type"`',
@@ -3435,11 +3647,11 @@ def _sanctum_go_source() -> str:
                 '\t\t\t\treturn web.JSON(map[string]string{"message": "Unauthenticated."}).WithStatus(401)',
                 "\t\t\t}",
                 "\t\t}",
+                "\t\tvar abilities []string",
+                '\t\tif row.Abilities != nil && strings.TrimSpace(*row.Abilities) != "" {',
+                "\t\t\t_ = json.Unmarshal([]byte(*row.Abilities), &abilities)",
+                "\t\t}",
                 "\t\tif len(requiredAbilities) > 0 {",
-                "\t\t\tvar abilities []string",
-                '\t\t\tif row.Abilities != nil && strings.TrimSpace(*row.Abilities) != "" {',
-                "\t\t\t\t_ = json.Unmarshal([]byte(*row.Abilities), &abilities)",
-                "\t\t\t}",
                 '\t\t\tif !slices.Contains(abilities, "*") {',
                 "\t\t\t\tfor _, reqAb := range requiredAbilities {",
                 "\t\t\t\t\tif !slices.Contains(abilities, reqAb) {",
@@ -3449,7 +3661,9 @@ def _sanctum_go_source() -> str:
                 "\t\t\t}",
                 "\t\t}",
                 '\t\t_, _ = db.Exec(r, "UPDATE personal_access_tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?", tokenID)',
-                "\t\treturn next(r)",
+                "\t\tctx := context.WithValue(r, sanctumUserIDKey, row.TokenableID)",
+                "\t\tctx = context.WithValue(ctx, sanctumAbilitiesKey, abilities)",
+                "\t\treturn next(r.WithContext(ctx))",
                 "\t})",
                 "}",
             ]
@@ -3919,11 +4133,11 @@ def _emit_go_auth_handler(eff_tables: dict[str, Any], _write) -> None:
         "\tif err != nil {",
         "\t\treturn web.Fail(err)",
         "\t}",
-        "\tu, err := db.SelectOne[authUserRow](",
-        "\t\tr,",
-        f'\t\t"SELECT {select_cols} FROM users WHERE email = ?{soft_clause} LIMIT 1",',
-        "\t\tform.Email,",
-        "\t)",
+        "\t\tu, err := db.SelectOne[authUserRow](",
+        "\t\t\tr,",
+        f'\t\t\t"SELECT {select_cols} FROM users WHERE LOWER(email) = ?{soft_clause} LIMIT 1",',
+        "\t\t\tstrings.ToLower(strings.TrimSpace(form.Email)),",
+        "\t\t)",
         "\tif err != nil || !hash.Check(form.Password, u.Password) {",
         "\t\treturn web.JSON(map[string]any{",
         '\t\t\t"message": "The provided credentials are incorrect.",',
@@ -4190,9 +4404,9 @@ def _emit_rust_auth_handler(eff_tables: dict[str, Any], _write) -> None:
         "}",
         "",
         "pub async fn login(Valid(form): Valid<LoginInput>) -> laravel::Result<Response> {",
-        "    let email = form.email.clone();",
+        "    let email = form.email.trim().to_ascii_lowercase();",
         "    let row: Option<AuthUserRow> = db::query!(",
-        f'        "SELECT {select_cols} FROM users WHERE email = {{email}}{soft_clause} LIMIT 1"',
+        f'        "SELECT {select_cols} FROM users WHERE LOWER(email) = {{email}}{soft_clause} LIMIT 1"',
         "    ).select_one_as().await?;",
         "    let Some(u) = row else {",
         '        return Ok((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "message": "The provided credentials are incorrect.", "errors": { "email": ["The provided credentials are incorrect."] } }))).into_response());',
@@ -4389,15 +4603,15 @@ def _rbac_go_source(eff_tables: dict[str, Any]) -> str:
         perm_union = (
             '\n\t\t\t" UNION SELECT p.name FROM permissions p '
             'INNER JOIN role_has_permissions rhp ON rhp.permission_id = p.id '
-            'INNER JOIN model_has_roles mhr ON mhr.role_id = rhp.role_id WHERE mhr.model_id = ?"'
+            'INNER JOIN model_has_roles mhr ON mhr.role_id = rhp.role_id WHERE mhr.model_id = ? AND mhr.model_type = ?"'
             if has_spatie_perms
             else ""
         )
-        args_str = "row.TokenableID, row.TokenableID" if has_spatie_perms else "row.TokenableID"
+        args_str = "row.TokenableID, row.TokenableType, row.TokenableID, row.TokenableType" if has_spatie_perms else "row.TokenableID, row.TokenableType"
         role_check_block = [
             "\t\t\trows, qerr := db.Select[rbacNameRow](",
             "\t\t\t\tr,",
-            f'\t\t\t\t"SELECT r.name FROM roles r INNER JOIN model_has_roles mhr ON mhr.role_id = r.id WHERE mhr.model_id = ?"{perm_union},',
+            f'\t\t\t\t"SELECT r.name FROM roles r INNER JOIN model_has_roles mhr ON mhr.role_id = r.id WHERE mhr.model_id = ? AND mhr.model_type = ?"{perm_union},',
             f"\t\t\t\t{args_str},",
             "\t\t\t)",
             "\t\t\tif qerr == nil {",
@@ -4543,16 +4757,28 @@ def _throttle_go_source(default_limit: int, default_window_secs: int) -> str:
         "\t\t\t\tlimit = parsed",
         "\t\t\t}",
         "\t\t}",
-        '\t\tkey := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))',
+        "\t\tkey := strings.TrimSpace(r.IP())",
+        '\t\tif strings.TrimSpace(os.Getenv("TRUSTED_PROXIES")) != "" {',
+        '\t\t\tif fwd := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0]); fwd != "" {',
+        "\t\t\t\tkey = fwd",
+        "\t\t\t}",
+        "\t\t}",
         '\t\tif key == "" {',
         "\t\t\tkey = strings.TrimSpace(r.RemoteAddr)",
         "\t\t}",
         '\t\tif key == "" {',
-        '\t\t\tkey = "global"',
+        '\t\t\tkey = "peer"',
         "\t\t}",
         '\t\tkey = key + "|" + r.Header.Get("Authorization")',
         "\t\tnow := time.Now()",
         "\t\tmu.Lock()",
+        "\t\tif len(buckets) > 4096 {",
+        "\t\t\tfor bk, bv := range buckets {",
+        "\t\t\t\tif now.After(bv.resetAt) {",
+        "\t\t\t\t\tdelete(buckets, bk)",
+        "\t\t\t\t}",
+        "\t\t\t}",
+        "\t\t}",
         "\t\tb, ok := buckets[key]",
         "\t\tif !ok || now.After(b.resetAt) {",
         "\t\t\tb = &throttleBucket{count: 0, resetAt: now.Add(time.Duration(decaySeconds) * time.Second)}",
@@ -4606,16 +4832,24 @@ def _emit_go_storage_handler(_write) -> None:
         "\tif err != nil {",
         '\t\treturn "", false',
         "\t}",
+        "\tevalRoot, err := filepath.EvalSymlinks(root)",
+        "\tif err != nil {",
+        "\t\tevalRoot = root",
+        "\t}",
         "\tfull := filepath.Join(root, trimmed)",
-        "\trelCheck, err := filepath.Rel(root, full)",
+        "\trealFull, err := filepath.EvalSymlinks(full)",
+        "\tif err != nil {",
+        '\t\treturn "", false',
+        "\t}",
+        "\trelCheck, err := filepath.Rel(evalRoot, realFull)",
         '\tif err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {',
         '\t\treturn "", false',
         "\t}",
-        "\tinfo, err := os.Stat(full)",
+        "\tinfo, err := os.Stat(realFull)",
         "\tif err != nil || info.IsDir() {",
         '\t\treturn "", false',
         "\t}",
-        "\treturn full, true",
+        "\treturn realFull, true",
         "}",
         "",
         "func ServePublic(r *web.Request) *web.Response {",
@@ -4648,25 +4882,26 @@ def _rbac_rust_source(eff_tables: dict[str, Any], rule_groups: list[tuple[str, .
     has_spatie = "roles" in eff_tables and "model_has_roles" in eff_tables
     has_spatie_perms = has_spatie and "permissions" in eff_tables and "role_has_permissions" in eff_tables
     has_user_role = "role" in ((eff_tables.get("users") or {}).get("columns") or {})
-    role_fetch: list[str] = ["        let uid = tok_row.tokenable_id;"]
+    role_fetch: list[str] = ["        let uid = tok_row.tokenable_id;", "        let mtype = &tok_row.tokenable_type;"]
     if has_spatie:
         role_fetch.extend([
-            '        let role_rows: Vec<(String,)> = db::query!("SELECT r.name FROM roles r INNER JOIN model_has_roles mhr ON mhr.role_id = r.id WHERE mhr.model_id = {uid}").select_all_as().await.unwrap_or_default();',
+            '        let role_rows: Vec<(String,)> = db::query!("SELECT r.name FROM roles r INNER JOIN model_has_roles mhr ON mhr.role_id = r.id WHERE mhr.model_id = {uid} AND mhr.model_type = {mtype}").select_all_as().await?;',
             "        for (r_name,) in role_rows { granted.push(r_name); }",
         ])
         if has_spatie_perms:
             role_fetch.extend([
-                '        let perm_rows: Vec<(String,)> = db::query!("SELECT p.name FROM permissions p INNER JOIN role_has_permissions rhp ON rhp.permission_id = p.id INNER JOIN model_has_roles mhr ON mhr.role_id = rhp.role_id WHERE mhr.model_id = {uid}").select_all_as().await.unwrap_or_default();',
+                '        let perm_rows: Vec<(String,)> = db::query!("SELECT p.name FROM permissions p INNER JOIN role_has_permissions rhp ON rhp.permission_id = p.id INNER JOIN model_has_roles mhr ON mhr.role_id = rhp.role_id WHERE mhr.model_id = {uid} AND mhr.model_type = {mtype}").select_all_as().await?;',
                 "        for (p_name,) in perm_rows { granted.push(p_name); }",
             ])
     elif has_user_role:
         role_fetch.extend([
-            '        let u_role: Option<String> = db::query!("SELECT role FROM users WHERE id = {uid} LIMIT 1").scalar().await.unwrap_or(None);',
+            "        let _ = mtype;",
+            '        let u_role: Option<String> = db::query!("SELECT role FROM users WHERE id = {uid} LIMIT 1").scalar().await?;',
             "        if let Some(rn) = u_role.filter(|s| !s.trim().is_empty()) { granted.push(rn.trim().to_string()); }",
         ])
     else:
         role_fetch.extend([
-            "        let _ = uid;",
+            "        let _ = (uid, mtype);",
             "        granted.extend(ab_list.iter().cloned());",
         ])
 
@@ -4709,6 +4944,7 @@ def _rbac_rust_source(eff_tables: dict[str, Any], rule_groups: list[tuple[str, .
         "",
         "#[derive(db::FromRow)]",
         "struct RbacTokenRow {",
+        "    tokenable_type: String,",
         "    tokenable_id: i64,",
         "    abilities: Option<String>,",
         "}",
@@ -4736,7 +4972,7 @@ def _rbac_rust_source(eff_tables: dict[str, Any], rule_groups: list[tuple[str, .
         '    let token = raw.strip_prefix("Bearer ").map(str::trim).unwrap_or("");',
         "    let Some((id_str, _)) = token.split_once('|') else { return Ok(Some(forbidden_rbac())); };",
         "    let Ok(token_id) = id_str.parse::<i64>() else { return Ok(Some(forbidden_rbac())); };",
-        '    let row: Option<RbacTokenRow> = db::query!("SELECT tokenable_id, abilities FROM personal_access_tokens WHERE id = {token_id} LIMIT 1").select_one_as().await?;',
+        '    let row: Option<RbacTokenRow> = db::query!("SELECT tokenable_type, tokenable_id, abilities FROM personal_access_tokens WHERE id = {token_id} AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP) LIMIT 1").select_one_as().await?;',
         "    let Some(tok_row) = row else { return Ok(Some(forbidden_rbac())); };",
         '    let ab_list: Vec<String> = tok_row.abilities.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();',
         "    let mut granted: Vec<String> = Vec::new();",
@@ -4776,11 +5012,20 @@ def _throttle_rust_source(default_limit: int, default_window_secs: int) -> str:
         "pub async fn throttle_api(request: Request, next: Next) -> Response {",
         f'    let limit: u64 = std::env::var("RATE_LIMIT_MAX").ok().and_then(|s| s.trim().parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or({lim});',
         f"    let decay = Duration::from_secs({win});",
-        '    let key = format!("{}|{}", request.header("x-forwarded-for").unwrap_or("global"), request.header("authorization").unwrap_or(""));',
+        '    let trusted_proxies = std::env::var("TRUSTED_PROXIES").ok().map(|s| !s.trim().is_empty()).unwrap_or(false);',
+        '    let client_key = if trusted_proxies {',
+        '        request.header("x-forwarded-for").and_then(|s| s.split(\',\').next()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("peer")',
+        "    } else {",
+        '        "peer"',
+        "    };",
+        '    let key = format!("{}|{}", client_key, request.header("authorization").unwrap_or(""));',
         "    let now = Instant::now();",
         "    let map = BUCKETS.get_or_init(|| Mutex::new(HashMap::new()));",
         "    let (cnt, reset_at) = {",
         "        let mut guard = map.lock().expect(\"throttle lock poisoned\");",
+        "        if guard.len() > 4096 {",
+        "            guard.retain(|_, (_, exp)| *exp > now);",
+        "        }",
         "        let entry = guard.entry(key).or_insert((0, now + decay));",
         "        if now >= entry.1 {",
         "            *entry = (0, now + decay);",
@@ -4828,8 +5073,12 @@ def _emit_rust_storage_handler(_write) -> None:
         "    }",
         "    if clean_parts.as_os_str().is_empty() { return None; }",
         '    let root = std::env::var("STORAGE_PUBLIC_ROOT").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("storage/app/public"));',
-        "    let full = root.join(&clean_parts);",
-        "    full.is_file().then_some(full)",
+        "    let Ok(canon_root) = std::fs::canonicalize(&root) else { return None; };",
+        "    let Ok(canon_full) = std::fs::canonicalize(root.join(&clean_parts)) else { return None; };",
+        "    if !canon_full.starts_with(&canon_root) || !canon_full.is_file() {",
+        "        return None;",
+        "    }",
+        "    Some(canon_full)",
         "}",
         "",
         "pub async fn serve_public(Params(path): Params<String>) -> Response {",
@@ -4963,6 +5212,12 @@ def _emit_go_async_artifacts(inventory: dict[str, Any], _write, *, existing_root
                 f_chain += ".Monthly()"
             elif any("everyfive" in f.lower() for f in freqs):
                 f_chain += ".EveryFiveMinutes()"
+            elif any("everyten" in f.lower() for f in freqs):
+                f_chain += ".EveryTenMinutes()"
+            elif any("everyfifteen" in f.lower() for f in freqs):
+                f_chain += ".EveryFifteenMinutes()"
+            elif any("everythirty" in f.lower() for f in freqs):
+                f_chain += ".EveryThirtyMinutes()"
             elif any("everyminute" in f.lower() for f in freqs):
                 f_chain += ".EveryMinute()"
             else:
@@ -5019,6 +5274,14 @@ def _emit_rust_async_artifacts(inventory: dict[str, Any], _write, *, existing_ro
                     f_chain += ".weekly()"
                 elif any("monthly" in f.lower() for f in freqs):
                     f_chain += ".monthly()"
+                elif any("everyfive" in f.lower() for f in freqs):
+                    f_chain += ".every_five_minutes()"
+                elif any("everyten" in f.lower() for f in freqs):
+                    f_chain += ".every_ten_minutes()"
+                elif any("everyfifteen" in f.lower() for f in freqs):
+                    f_chain += ".every_fifteen_minutes()"
+                elif any("everythirty" in f.lower() for f in freqs):
+                    f_chain += ".every_thirty_minutes()"
                 elif any("everyminute" in f.lower() for f in freqs):
                     f_chain += ".every_minute()"
                 else:
