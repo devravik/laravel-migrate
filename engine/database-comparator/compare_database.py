@@ -2327,6 +2327,48 @@ def check_sequence_continuity(
     }
 
 
+def generate_postgres_sequence_sync_sql(schema: dict[str, Any]) -> str:
+    """M90: Generate deterministic idempotent PostgreSQL setval(...) statements from MAX(pk) after data cutover."""
+    ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+    tables = schema.get("tables") if isinstance(schema.get("tables"), dict) else {}
+    statements: list[str] = [
+        "-- Post-cutover PostgreSQL sequence synchronization (idempotent; prevents PK collisions)",
+        "BEGIN;",
+    ]
+    emitted = False
+    for tbl, meta in sorted(tables.items()):
+        if not isinstance(meta, dict) or not ident_re.match(str(tbl)):
+            continue
+        pk_cols = [str(c) for c in (meta.get("primary_key") or [])]
+        if len(pk_cols) != 1:
+            continue
+        pk_col = pk_cols[0]
+        if not ident_re.match(pk_col):
+            continue
+        col_meta = (meta.get("columns") or {}).get(pk_col) or {}
+        col_type = str(col_meta.get("type") or "").upper()
+        is_serial_or_int = bool(col_meta.get("auto_increment")) or (
+            any(tok in col_type for tok in ("INT", "SERIAL", "BIGINT", "SMALLINT"))
+            and not any(tok in col_type for tok in ("UUID", "CHAR", "TEXT"))
+        )
+        if not is_serial_or_int:
+            continue
+        statements.append(
+            f"SELECT setval(pg_get_serial_sequence('\"{tbl}\"', '{pk_col}'), "
+            f"COALESCE((SELECT MAX(\"{pk_col}\") FROM \"{tbl}\"), 0) + 1, false);"
+        )
+        emitted = True
+
+    if not emitted:
+        for seq_name, seq_val in sorted((schema.get("__sequences__") or {}).items()):
+            if ident_re.match(str(seq_name)) and seq_val is not None:
+                statements.append(f"SELECT setval('\"{seq_name}\"', {max(1, int(seq_val))}, true);")
+                emitted = True
+
+    statements.append("COMMIT;")
+    return "\n".join(statements) + "\n"
+
+
 def list_migration_ids(project_dir: Path) -> list[str]:
     """List ordered migration IDs under database/migrations/, skipping registry files."""
     mig_dir = project_dir.resolve() / "database" / "migrations"

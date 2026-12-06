@@ -201,7 +201,7 @@ class HttpSessionClient:
         query = spec.get("query") or {}
         if query:
             sep = "&" if "?" in url else "?"
-            url = f"{url}{sep}{urllib.parse.urlencode(query)}"
+            url = f"{url}{sep}{urllib.parse.urlencode(query, doseq=True)}"
 
         headers = {
             k: v
