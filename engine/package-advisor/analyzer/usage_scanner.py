@@ -186,9 +186,7 @@ def scan_package_usage(
     related_tables: list[str] = []
     middleware_refs: list[str] = []
 
-    ns_patterns = [re.compile(rf"^\s*use\s+({re.escape(ns)}[^;]*);", re.MULTILINE) for ns in namespaces if ns]
-    pkg_slug_token = re.escape(pkg_short)
-
+    ns_patterns = [re.compile(rf"^\s*use\s+({re.escape(ns)}(?:\\[^;\s]*|\s+as\b[^;]*)?);", re.MULTILINE) for ns in namespaces if ns]
     for rel, content in corpus:
         file_matched = False
 
@@ -203,7 +201,7 @@ def scan_package_usage(
         # 2. Config files matching package name or hinted config keys
         if rel.startswith("config/"):
             cfg_stem = Path(rel).stem.lower()
-            if cfg_stem in hint_configs or re.search(rf"\b{pkg_slug_token}\b", content, re.IGNORECASE):
+            if cfg_stem in hint_configs:
                 if rel not in config_files:
                     config_files.append(rel)
                 for dm in re.finditer(r"['\"](?:driver|default|connection)['\"]\s*=>\s*(?:env\([^,]+,\s*)?['\"]([a-z0-9_-]+)['\"]", content, re.IGNORECASE):

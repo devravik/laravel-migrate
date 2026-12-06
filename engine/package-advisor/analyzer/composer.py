@@ -111,6 +111,9 @@ _COMMON_VENDOR_NAMESPACES: dict[str, list[str]] = {
 }
 
 
+_GENERIC_APP_NAMESPACES = {"app", "tests", "database", "database\\factories", "database\\seeders"}
+
+
 def extract_composer_lock_metadata(source_dir: Path | None) -> dict[str, dict[str, Any]]:
     """Read autoload namespaces, descriptions, and resolved versions from composer.lock."""
     if source_dir is None:
@@ -130,7 +133,11 @@ def extract_composer_lock_metadata(source_dir: Path | None) -> dict[str, dict[st
                 continue
             autoload = entry.get("autoload") or {}
             psr4 = autoload.get("psr-4") or {}
-            namespaces = [str(ns).strip("\\") for ns in psr4.keys() if str(ns).strip("\\")]
+            namespaces = [
+                str(ns).strip("\\")
+                for ns in psr4.keys()
+                if str(ns).strip("\\") and str(ns).strip("\\").lower() not in _GENERIC_APP_NAMESPACES
+            ]
             meta[str(entry["name"])] = {
                 "version": entry.get("version"),
                 "description": str(entry.get("description") or ""),
@@ -145,7 +152,9 @@ def extract_composer_lock_metadata(source_dir: Path | None) -> dict[str, dict[st
 def infer_php_namespaces(package: str, lock_meta: dict[str, Any] | None = None) -> list[str]:
     """Return candidate PHP namespaces for usage scanning without guessing third-party targets."""
     if lock_meta and lock_meta.get("namespaces"):
-        return list(lock_meta["namespaces"])
+        filtered = [ns for ns in lock_meta["namespaces"] if ns.lower() not in _GENERIC_APP_NAMESPACES]
+        if filtered:
+            return filtered
     if package in _COMMON_VENDOR_NAMESPACES:
         return list(_COMMON_VENDOR_NAMESPACES[package])
     parts = [p for p in re.split(r"[/\-_]+", package) if p]

@@ -172,7 +172,7 @@ def evaluate_single_package(
     ts = discovery_ts or utc_now_iso()
     usage = scan_package_usage(pkg, corpus, lock_meta)
 
-    if section_name == "require_dev" and pkg not in CORE_FRAMEWORK_RULES and not usage["observed_in_source"]:
+    if section_name == "require_dev" and pkg not in CORE_FRAMEWORK_RULES and not usage.get("imported_symbols"):
         return {
             "package": pkg,
             "section": section_name,

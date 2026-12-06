@@ -184,7 +184,22 @@ class TestPackageAdvisorAndApprovalGate(unittest.TestCase):
                             "spatie/laravel-permission": "^6.0",
                             "acme/proprietary-erp-sdk": "^2.1",
                         },
-                        "require-dev": {"phpunit/phpunit": "^11.0"},
+                        "require-dev": {"phpunit/phpunit": "^11.0", "laravel/pint": "^1.0"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (php_app / "composer.lock").write_text(
+                json.dumps(
+                    {
+                        "packages": [],
+                        "packages-dev": [
+                            {
+                                "name": "laravel/pint",
+                                "version": "v1.18.0",
+                                "autoload": {"psr-4": {"App\\": "app/"}},
+                            }
+                        ],
                     }
                 ),
                 encoding="utf-8",
@@ -198,7 +213,7 @@ class TestPackageAdvisorAndApprovalGate(unittest.TestCase):
                 encoding="utf-8",
             )
             (php_app / "app" / "Services" / "ErpSync.php").write_text(
-                "<?php\nnamespace App\\Services;\nuse Acme\\ProprietaryErpSdk\\ErpClient;\nclass ErpSync { public function run($c) { return $c->pushLedger(); } }\n",
+                "<?php\nnamespace App\\Services;\nuse App\\Models\\User;\nuse Acme\\ProprietaryErpSdk\\ErpClient;\nclass ErpSync { public function run($c) { return $c->pushLedger(); } }\n",
                 encoding="utf-8",
             )
             (php_app / "database" / "migrations" / "2025_01_01_000000_rbac.php").write_text(
@@ -224,6 +239,12 @@ class TestPackageAdvisorAndApprovalGate(unittest.TestCase):
             self.assertEqual(perm["classification"], "custom_implementation_recommended")
             self.assertEqual(perm["recommended_approach"]["tier"], "native_stdlib_implementation")
             self.assertIn("roles", perm["source_evidence"]["related_tables"])
+
+            # Standalone require-dev CLI tools whose composer.lock has generic `App\\` must stay dev_only_review
+            pint = by_name["laravel/pint"]
+            self.assertEqual(pint["classification"], "dev_only_review")
+            self.assertFalse(pint["requires_developer_decision"])
+            self.assertNotIn("laravel/pint", offline["decisions_required_packages"])
 
             # Unknown package inspects actual source file & method calls
             unknown = by_name["acme/proprietary-erp-sdk"]
