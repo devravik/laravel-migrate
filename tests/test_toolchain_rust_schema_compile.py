@@ -27,8 +27,8 @@ scaffold_mod = _load("m67_scaffold", "engine/target-adapters/scaffold_target.py"
 complex_fx = _load("rust_schema_complex_fx", "tests/helpers/complex_schema_fixture.py")
 
 
-class TestM67RustToolchainSchemaCompile(unittest.TestCase):
-    def test_m67_rust_complex_schema_generates_and_compiles_with_cargo(self) -> None:
+class TestRustToolchainSchemaCompile(unittest.TestCase):
+    def test_rust_complex_schema_generates_and_compiles_with_cargo(self) -> None:
         self.assertIsNotNone(shutil.which("laravel"), "Requires official `laravel` CLI on PATH.")
         self.assertIsNotNone(shutil.which("cargo"), "Requires `cargo` Rust toolchain on PATH.")
 

@@ -98,8 +98,8 @@ def _start_mock_runtime(store: _SharedStoreState, role: str) -> tuple[socketserv
     return srv, t, f"http://127.0.0.1:{port}"
 
 
-class TestM41DualTrafficCoexistenceAndRollback(unittest.TestCase):
-    def test_live_m41_php_go_rust_shared_postgres_redis_coexistence_and_rollback(self) -> None:
+class TestLiveDualTrafficCoexistenceAndRollback(unittest.TestCase):
+    def test_live_php_go_rust_shared_postgres_redis_coexistence_and_rollback(self) -> None:
         base_dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
         if not base_dsn:
             self.skipTest("Set TEST_POSTGRES_DSN to run live M41 shared PostgreSQL coexistence & rollback test.")
@@ -111,6 +111,7 @@ class TestM41DualTrafficCoexistenceAndRollback(unittest.TestCase):
         psql_bin = shutil.which("psql")
         if not all([php_bin, composer_bin, laravel_bin, go_bin, cargo_bin, psql_bin]):
             self.skipTest("Requires php, composer, laravel, go, cargo, and psql on PATH.")
+        assert php_bin and composer_bin and laravel_bin and go_bin and cargo_bin and psql_bin
 
         has_pdo_pgsql = (
             subprocess.run([php_bin, "-r", "echo extension_loaded('pdo_pgsql') ? '1' : '0';"], capture_output=True, text=True, check=True).stdout.strip()

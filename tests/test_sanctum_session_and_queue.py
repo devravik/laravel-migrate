@@ -35,7 +35,7 @@ scaffold_mod = _load("m39_scaffold", "engine/target-adapters/scaffold_target.py"
 db_mod = _load("m39_db", "engine/database-comparator/compare_database.py")
 
 
-class TestM39SanctumSessionAndQueueE2E(unittest.TestCase):
+class TestSanctumSessionAndQueue(unittest.TestCase):
     def test_php_serialize_session_queue_and_sanctum_lifecycle_helpers(self) -> None:
         # 1. PHP session array decode (bridgeable) vs PHP serialized object (flagged non-bridgeable)
         raw_sess = 'a:3:{s:6:"_token";s:8:"csrf1234";s:19:"login_web_59ba36add";i:42;s:4:"cart";a:1:{i:0;s:7:"SKU-101";}}'
@@ -120,7 +120,7 @@ class TestM39SanctumSessionAndQueueE2E(unittest.TestCase):
             self.assertIn("RequireSanctumBearer", (go_dir / "middleware" / "sanctum.go").read_text(encoding="utf-8"))
             self.assertIn("require_sanctum_bearer", (rust_dir / "src" / "http" / "middleware" / "sanctum.rs").read_text(encoding="utf-8"))
 
-    def test_m56_strict_php_serialize_and_fail_closed_queue_classification(self) -> None:
+    def test_strict_php_serialize_and_fail_closed_queue_classification(self) -> None:
         # 1. Binary bytes in PHP serialize() must not be silently replaced or marked bridgeable
         raw_bin = b'a:1:{s:3:"bin";s:3:"\xff\xfe\x00";}'
         val, bridgeable = runner_mod.parse_php_serialized_value(raw_bin)

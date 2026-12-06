@@ -28,8 +28,8 @@ scaffold_mod = _load("m65_scaffold", "engine/target-adapters/scaffold_target.py"
 db_mod = _load("m65_db", "engine/database-comparator/compare_database.py")
 
 
-class TestM65LiveSchemaExecution(unittest.TestCase):
-    def test_m65_m67_live_schema_execution_constraints_rollback_and_rust_parity(self) -> None:
+class TestLivePostgresSchemaExecution(unittest.TestCase):
+    def test_live_schema_execution_constraints_rollback_and_rust_parity(self) -> None:
         pg_dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
         if not pg_dsn:
             self.skipTest("Set TEST_POSTGRES_DSN to run live M65/M67 schema execution & catalog parity test.")

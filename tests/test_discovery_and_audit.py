@@ -681,7 +681,7 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             self.assertEqual(tc["matched_count"], 1)
             self.assertEqual(tc["unmatched_source_cases"], ["rejects_empty_cart", "refunds invoice"])
 
-    def test_m14_recursive_route_directory_and_bootstrap_route_discovery(self) -> None:
+    def test_recursive_route_directory_and_bootstrap_route_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             php_app = Path(tmp) / "nested-routes"
             _create_sample_laravel_php(php_app)
@@ -705,7 +705,7 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             self.assertIn(("get", "/api/orders"), uris)
             self.assertIn(("post", "/webhooks/stripe"), uris)
 
-    def test_m22_m23_runtime_reconciliation_and_external_integrations(self) -> None:
+    def test_runtime_reconciliation_and_external_integrations(self) -> None:
         from unittest.mock import patch
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -771,7 +771,7 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             self.assertTrue(exts["payment"]["sandbox_mode_hint"])
             self.assertIn("oauth", exts)
 
-    def test_m37_5_php_config_expression_parser_and_provenance(self) -> None:
+    def test_php_config_expression_parser_and_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             php_app = ws / "cfg-php"

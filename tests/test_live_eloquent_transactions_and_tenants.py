@@ -29,8 +29,8 @@ m38_mod = _load("live_pg_helpers", "tests/helpers/live_postgres.py")
 runner_mod = _load("m4567_runner", "engine/differential-runner/runner.py")
 
 
-class TestM45M46M47DbEloquentAndTenantSemantics(unittest.TestCase):
-    def test_live_m45_m46_m47_postgres_eloquent_transactions_and_pooled_tenant_isolation(self) -> None:
+class TestLiveDbEloquentAndTenantSemantics(unittest.TestCase):
+    def test_live_postgres_eloquent_transactions_and_pooled_tenant_isolation(self) -> None:
         base_dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
         if not base_dsn:
             self.skipTest("Set TEST_POSTGRES_DSN to run live M45/M46/M47 PostgreSQL verification suite.")

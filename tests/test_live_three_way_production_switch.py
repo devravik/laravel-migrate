@@ -333,8 +333,8 @@ Route::middleware('auth:sanctum')->group(function () {
             boot_app.write_text(bt, encoding="utf-8")
 
 
-class TestM73LiveThreeWayProductionSwitch(unittest.TestCase):
-    def test_m73_live_composer_php_to_go_and_rust_three_way_production_switch(self) -> None:
+class TestLiveThreeWayProductionSwitch(unittest.TestCase):
+    def test_live_composer_php_to_go_and_rust_three_way_production_switch(self) -> None:
         base_dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
         if not base_dsn:
             self.skipTest("Set TEST_POSTGRES_DSN to run M73 live 3-way production switch benchmark.")
@@ -346,6 +346,7 @@ class TestM73LiveThreeWayProductionSwitch(unittest.TestCase):
         psql_bin = shutil.which("psql")
         if not all([php_bin, composer_bin, laravel_bin, go_bin, cargo_bin, psql_bin]):
             self.skipTest("Requires php, composer, laravel, go, cargo, and psql on PATH.")
+        assert php_bin and composer_bin and laravel_bin and go_bin and cargo_bin and psql_bin
 
         has_pdo_pgsql = (
             subprocess.run([php_bin, "-r", "echo extension_loaded('pdo_pgsql') ? '1' : '0';"], capture_output=True, text=True, check=True).stdout.strip()

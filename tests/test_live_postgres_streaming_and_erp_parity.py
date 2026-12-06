@@ -82,15 +82,15 @@ def _wait_ready(url: str, timeout: float = 20.0) -> None:
     raise TimeoutError(f"Server at {url} did not become ready within {timeout}s")
 
 
-class TestM59M63M66LivePostgres(unittest.TestCase):
-    def test_m59_streaming_live_postgres_large_table_parity(self) -> None:
+class TestLivePostgresStreamingAndErpParity(unittest.TestCase):
+    def test_streaming_live_postgres_large_table_parity(self) -> None:
         pg_dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
-        if not pg_dsn or not shutil.which("psql"):
+        psql = shutil.which("psql")
+        if not pg_dsn or not psql:
             self.skipTest("Set TEST_POSTGRES_DSN with psql installed to test live PostgreSQL streaming parity.")
 
         parsed = urllib.parse.urlparse(pg_dsn)
         base_url = f"postgresql://{parsed.username or 'laravel'}:{parsed.password or 'secret'}@{parsed.hostname or '127.0.0.1'}:{parsed.port or 5432}"
-        psql = shutil.which("psql")
         for dbn in ("m59_src", "m59_dst"):
             subprocess.run([psql, pg_dsn, "-v", "ON_ERROR_STOP=1", "-c", f'DROP DATABASE IF EXISTS "{dbn}";'], check=True, capture_output=True)
             subprocess.run([psql, pg_dsn, "-v", "ON_ERROR_STOP=1", "-c", f'CREATE DATABASE "{dbn}";'], check=True, capture_output=True)
@@ -116,13 +116,13 @@ class TestM59M63M66LivePostgres(unittest.TestCase):
         self.assertEqual(res["total_rows_compared"], 1200)
         self.assertEqual(res["chunks_processed"], 6)
 
-    def test_m66_cross_engine_sqlite_vs_postgres_repeatable_read_streaming(self) -> None:
+    def test_cross_engine_sqlite_vs_postgres_repeatable_read_streaming(self) -> None:
         pg_dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
-        if not pg_dsn or not shutil.which("psql"):
+        psql = shutil.which("psql")
+        if not pg_dsn or not psql:
             self.skipTest("Set TEST_POSTGRES_DSN with psql installed to test cross-engine SQLite<->PG streaming parity.")
         parsed = urllib.parse.urlparse(pg_dsn)
         base_url = f"postgresql://{parsed.username or 'laravel'}:{parsed.password or 'secret'}@{parsed.hostname or '127.0.0.1'}:{parsed.port or 5432}"
-        psql = shutil.which("psql")
         pg_db = "m66_cross_pg"
         dst_dsn = f"{base_url}/{pg_db}"
         subprocess.run([psql, pg_dsn, "-v", "ON_ERROR_STOP=1", "-c", f'DROP DATABASE IF EXISTS "{pg_db}";'], check=True, capture_output=True)
@@ -172,7 +172,7 @@ class TestM59M63M66LivePostgres(unittest.TestCase):
         finally:
             subprocess.run([psql, pg_dsn, "-c", f'DROP DATABASE IF EXISTS "{pg_db}";'], check=False, capture_output=True)
 
-    def test_m63_genuine_legacy_laravel_erp_behavioral_parity(self) -> None:
+    def test_genuine_legacy_laravel_erp_behavioral_parity(self) -> None:
         base_dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
         if not base_dsn:
             self.skipTest("Set TEST_POSTGRES_DSN to run genuine M63 Composer Laravel -> Go behavioral parity benchmark.")
@@ -183,6 +183,7 @@ class TestM59M63M66LivePostgres(unittest.TestCase):
         psql_bin = shutil.which("psql")
         if not all([php_bin, composer_bin, laravel_bin, go_bin, psql_bin]):
             self.skipTest("Requires php, composer, laravel, go, and psql on PATH.")
+        assert php_bin and composer_bin and laravel_bin and go_bin and psql_bin
 
         parsed = urllib.parse.urlparse(base_dsn)
         base_url = f"postgresql://{parsed.username or 'laravel'}:{parsed.password or 'secret'}@{parsed.hostname or '127.0.0.1'}:{parsed.port or 5432}"

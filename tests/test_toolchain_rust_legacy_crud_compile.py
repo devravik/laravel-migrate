@@ -28,8 +28,8 @@ legacy_fx = _load("tc_legacy_fx", "tests/helpers/legacy_erp_fixture.py")
 _write_legacy_erp_fixture = legacy_fx._write_legacy_erp_fixture
 
 
-class TestM69RustToolchainCrudCompile(unittest.TestCase):
-    def test_m69_m70_legacy_rust_crud_async_checks_cleanly(self) -> None:
+class TestRustToolchainCrudCompile(unittest.TestCase):
+    def test_legacy_rust_crud_async_checks_cleanly(self) -> None:
         self.assertIsNotNone(shutil.which("laravel"), "Requires official `laravel` CLI on PATH.")
         self.assertIsNotNone(shutil.which("cargo"), "Requires `cargo` Rust toolchain on PATH.")
         net_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
@@ -47,7 +47,7 @@ class TestM69RustToolchainCrudCompile(unittest.TestCase):
             chk = subprocess.run(["cargo", "check", "--tests"], cwd=str(rs_dir), env=net_env, capture_output=True, text=True, check=False)
             self.assertEqual(chk.returncode, 0, f"cargo check --tests failed:\n{chk.stderr}\n{chk.stdout}")
 
-    def test_m76_rich_legacy_rust_with_prefix_routekey_crypto_policies_webhooks_compiles(self) -> None:
+    def test_rich_legacy_rust_with_prefix_routekey_crypto_policies_webhooks_compiles(self) -> None:
         self.assertIsNotNone(shutil.which("laravel"), "Requires official `laravel` CLI on PATH.")
         self.assertIsNotNone(shutil.which("cargo"), "Requires `cargo` Rust toolchain on PATH.")
         rich_fx = _load("rich_fx_rs", "tests/test_practical_legacy_parity.py")

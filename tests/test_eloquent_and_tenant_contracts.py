@@ -29,7 +29,7 @@ m38_mod = _load("live_pg_helpers", "tests/helpers/live_postgres.py")
 runner_mod = _load("m4567_runner", "engine/differential-runner/runner.py")
 
 
-class TestM45M46M47DbEloquentAndTenantSemantics(unittest.TestCase):
+class TestDbEloquentAndTenantSemantics(unittest.TestCase):
     def test_offline_contract_validators_for_eloquent_transactions_and_worker_isolation(self) -> None:
         ok_el = runner_mod.verify_eloquent_semantics_contract(
             all_row_ids=[1, 2],

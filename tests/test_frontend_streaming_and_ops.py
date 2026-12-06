@@ -40,8 +40,8 @@ deploy_mod = _load("m4289_deploy", "engine/deployment-generator/generator.py")
 report_mod = _load("m4289_report", "engine/reporting/parity_report.py")
 
 
-class TestM42M48M49CorpusFrontendAndOps(unittest.TestCase):
-    def test_m36_m42_executable_six_archetype_corpus_benchmark(self) -> None:
+class TestCorpusFrontendAndOps(unittest.TestCase):
+    def test_executable_six_archetype_corpus_benchmark(self) -> None:
         corpus = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
         fixtures = corpus["fixtures"]
         self.assertEqual(len(fixtures), 6)
@@ -124,7 +124,7 @@ class TestM42M48M49CorpusFrontendAndOps(unittest.TestCase):
 
         self.assertEqual(len(scorecard), 6)
 
-    def test_m48_streaming_sse_inertia_trusted_proxy_and_localization_parity(self) -> None:
+    def test_streaming_sse_inertia_trusted_proxy_and_localization_parity(self) -> None:
         def _start_server(mode: str) -> tuple[socketserver.ThreadingTCPServer, threading.Thread, str]:
             class Handler(http.server.BaseHTTPRequestHandler):
                 def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
@@ -203,7 +203,7 @@ class TestM42M48M49CorpusFrontendAndOps(unittest.TestCase):
             for th in (p_t, t_t, bad_t):
                 th.join(timeout=2)
 
-    def test_m49_production_ops_trace_degradation_backpressure_rotation_and_clock(self) -> None:
+    def test_production_ops_trace_degradation_backpressure_rotation_and_clock(self) -> None:
         # Prepare a Laravel-format CBC envelope signed with previous APP_KEY
         prev_bytes = os.urandom(32)
         primary_bytes = os.urandom(32)

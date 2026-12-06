@@ -27,8 +27,8 @@ scaffold_mod = _load("m53_scaffold", "engine/target-adapters/scaffold_target.py"
 complex_fx = _load("schema_complex_fx", "tests/helpers/complex_schema_fixture.py")
 
 
-class TestM53M54M55SchemaValidationAndSafeWrites(unittest.TestCase):
-    def test_m53_m55_pks_defaults_nullability_validation_and_composite_constraints(self) -> None:
+class TestSchemaValidationAndSafeWrites(unittest.TestCase):
+    def test_pks_defaults_nullability_validation_and_composite_constraints(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             audit_dir = complex_fx.write_complex_audit(ws)
@@ -106,7 +106,7 @@ class TestM53M54M55SchemaValidationAndSafeWrites(unittest.TestCase):
             self.assertEqual(by_route["POST /api/webhooks/stripe"], "unsupported")
             self.assertEqual(by_route["GET /api/legacy-export"], "intentionally_removed_with_approval")
 
-    def test_m54_never_overwrites_existing_target_files_without_approval(self) -> None:
+    def test_never_overwrites_existing_target_files_without_approval(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             audit_dir = complex_fx.write_complex_audit(ws)
@@ -135,7 +135,7 @@ class TestM53M54M55SchemaValidationAndSafeWrites(unittest.TestCase):
             self.assertEqual(len(backups), 1)
             self.assertEqual(backups[0].read_text(encoding="utf-8"), custom_routes)
 
-    def test_m64_typed_conditional_validation_and_incomplete_fk_fail_closed(self) -> None:
+    def test_typed_conditional_validation_and_incomplete_fk_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             audit_dir = ws / ".laravel-migrate" / "audit"
@@ -241,7 +241,7 @@ class TestM53M54M55SchemaValidationAndSafeWrites(unittest.TestCase):
             self.assertIn("UNSUPPORTED_INCOMPLETE_FK", rs_mig)
             self.assertNotIn('.references("accounts"', rs_mig)
 
-    def test_m67_rust_complex_schema_generation_parity_offline(self) -> None:
+    def test_rust_complex_schema_generation_parity_offline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             audit_dir = complex_fx.write_complex_audit(ws)

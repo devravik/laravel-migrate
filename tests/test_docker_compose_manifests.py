@@ -25,7 +25,7 @@ def _load(name: str, rel: str):
 deploy_mod = _load("m40_deploy", "engine/deployment-generator/generator.py")
 
 
-class TestM40ComposeStackAndNonRoot(unittest.TestCase):
+class TestComposeStackAndNonRoot(unittest.TestCase):
     def test_generated_dockerfile_and_compose_enforce_non_root_and_five_services(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
