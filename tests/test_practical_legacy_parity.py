@@ -258,6 +258,7 @@ Route::group(['prefix' => 'v1', 'as' => 'v1.'], function () {
     Route::apiResource('invoices', InvoiceController::class);
 });
 Route::post('/webhooks/stripe', [StripeWebhookController::class, 'handle']);
+Route::post('/webhooks/invoices', [StripeWebhookController::class, 'handle']);
 """,
         encoding="utf-8",
     )
@@ -431,7 +432,8 @@ class TestM74ToM78PracticalLegacyParity(unittest.TestCase):
             self.assertIn('map[string]any{"data": items}', go_handler)
             self.assertRegex(go_model, r'SecretToken\s+\*string\s+`json:"-"`')
             self.assertRegex(go_model, r"IsPaid\s+bool")
-            self.assertIn('/v1/invoices', go_routes)
+            self.assertIn('"/v1/invoices"', go_routes)
+            self.assertNotIn('"/webhooks/invoices/{id}"', go_routes)
             self.assertIn('webhooks.HandleInbound', go_routes)
             self.assertTrue((go_dir / "helpers" / "crypto_compat.go").is_file())
             self.assertTrue((go_dir / "policies" / "laravel_migrate_generated_policies.go").is_file())
@@ -450,7 +452,8 @@ class TestM74ToM78PracticalLegacyParity(unittest.TestCase):
             self.assertIn("#[serde(skip_serializing)]", rs_model)
             self.assertIn("Invalid ability provided.", rs_sanctum)
             self.assertIn("SELECT COUNT(*) FROM users WHERE id =", rs_sanctum)
-            self.assertIn('/v1/invoices', rs_routes)
+            self.assertIn('"/v1/invoices"', rs_routes)
+            self.assertNotIn('"/webhooks/invoices/{id}"', rs_routes)
             self.assertIn("webhooks::handle_inbound", rs_routes)
             self.assertTrue((rust_dir / "src" / "support" / "crypto_compat.rs").is_file())
             self.assertTrue((rust_dir / "src" / "policies" / "generated.rs").is_file())

@@ -266,12 +266,28 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                         go_mod_name = line.split()[1].strip()
                         break
                 gen_api_go = (go_app / "routes" / "laravel_migrate_generated.go").read_text(encoding="utf-8")
+                add_imps = [f'"{go_mod_name}/handlers/files"', f'"{go_mod_name}/handlers/orders"']
+                if f'"{go_mod_name}/handlers/webhooks"' not in gen_api_go:
+                    add_imps.append(f'"{go_mod_name}/handlers/webhooks"')
                 gen_api_go = gen_api_go.replace(
                     f'"{go_mod_name}/handlers/orders"',
-                    f'"{go_mod_name}/handlers/files"\n\t"{go_mod_name}/handlers/orders"\n\t"{go_mod_name}/handlers/webhooks"',
-                ).replace(
+                    "\n\t".join(add_imps),
+                )
+                extra_go_routes = [
                     'api.Get("/orders", orders.Index)',
-                    'api.Get("/orders", orders.Index)\n\tapi.Post("/files", files.Upload)\n\tapi.Get("/files/signed", files.DownloadSigned)\n\tapi.Post("/webhooks/orders", webhooks.HandleOrders)',
+                    'api.Post("/files", files.Upload)',
+                    'api.Get("/files/signed", files.DownloadSigned)',
+                ]
+                if 'api.Post("/webhooks/orders", webhooks.HandleInbound)' in gen_api_go:
+                    gen_api_go = gen_api_go.replace(
+                        'api.Post("/webhooks/orders", webhooks.HandleInbound)',
+                        'api.Post("/webhooks/orders", webhooks.HandleOrders)',
+                    )
+                else:
+                    extra_go_routes.append('api.Post("/webhooks/orders", webhooks.HandleOrders)')
+                gen_api_go = gen_api_go.replace(
+                    'api.Get("/orders", orders.Index)',
+                    "\n\t".join(extra_go_routes),
                 )
                 (go_app / "routes" / "laravel_migrate_generated.go").write_text(gen_api_go, encoding="utf-8")
 
@@ -443,16 +459,31 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                     encoding="utf-8",
                 )
                 rs_h_mod = (rust_app / "src" / "http" / "handlers" / "mod.rs").read_text(encoding="utf-8")
-                (rust_app / "src" / "http" / "handlers" / "mod.rs").write_text(
-                    rs_h_mod.rstrip() + "\npub mod files;\npub mod webhooks;\n", encoding="utf-8"
-                )
+                for mod_decl in ("pub mod files;", "pub mod webhooks;"):
+                    if mod_decl not in rs_h_mod:
+                        rs_h_mod = rs_h_mod.rstrip() + f"\n{mod_decl}\n"
+                (rust_app / "src" / "http" / "handlers" / "mod.rs").write_text(rs_h_mod, encoding="utf-8")
                 rs_api = (rust_app / "src" / "routes" / "api.rs").read_text(encoding="utf-8")
+                rs_api = rs_api.replace("use crate::http::handlers::webhooks;\n", "")
                 rs_api = rs_api.replace(
                     "use crate::http::handlers::orders;",
                     "use crate::http::handlers::{files, orders, webhooks};",
-                ).replace(
+                )
+                extra_rs_routes = [
                     'route.get("/orders", orders::index);',
-                    'route.get("/orders", orders::index);\n        route.post("/files", files::upload);\n        route.get("/files/signed", files::download_signed);\n        route.post("/webhooks/orders", webhooks::handle_orders);',
+                    'route.post("/files", files::upload);',
+                    'route.get("/files/signed", files::download_signed);',
+                ]
+                if 'route.post("/webhooks/orders", webhooks::handle_inbound);' in rs_api:
+                    rs_api = rs_api.replace(
+                        'route.post("/webhooks/orders", webhooks::handle_inbound);',
+                        'route.post("/webhooks/orders", webhooks::handle_orders);',
+                    )
+                else:
+                    extra_rs_routes.append('route.post("/webhooks/orders", webhooks::handle_orders);')
+                rs_api = rs_api.replace(
+                    'route.get("/orders", orders::index);',
+                    "\n        ".join(extra_rs_routes),
                 )
                 (rust_app / "src" / "routes" / "api.rs").write_text(rs_api, encoding="utf-8")
 

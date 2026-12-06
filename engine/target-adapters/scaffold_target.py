@@ -826,20 +826,37 @@ def _collect_model_traits(
                 uses_api_resource = True
             break
 
+    inbound_wh_uris = {
+        str(w.get("uri") or "").strip("/")
+        for w in ((inventory.get("webhooks") or {}).get("inbound_routes") or [])
+        if isinstance(w, dict) and w.get("uri")
+    }
     requires_sanctum = False
     route_mount_path = tbl
+    saw_exact_tbl = False
     for rt in inventory.get("routes") or []:
         if not isinstance(rt, dict):
             continue
         u = str(rt.get("uri") or "").strip("/")
+        clean_u = u[4:] if u.startswith("api/") else u
+        is_webhook_route = (
+            u in inbound_wh_uris
+            or clean_u in inbound_wh_uris
+            or "webhook" in str(rt.get("controller") or "").lower()
+            or "/webhooks/" in f"/{clean_u}/"
+        )
+        if is_webhook_route:
+            continue
         if u == tbl or re.search(rf"(?:^|/){re.escape(tbl)}(?:/\{{|$)", u):
             mws = [str(m).lower() for m in (rt.get("middleware") or [])]
             if any("sanctum" in m or m == "auth" or m.startswith("auth:") for m in mws):
                 requires_sanctum = True
-            # Preserve API sub-prefixes (e.g. api/v1/orders -> v1/orders)
-            clean_u = u[4:] if u.startswith("api/") else u
+            # Preserve API sub-prefixes (e.g. api/v1/orders -> v1/orders) without letting sub-paths clobber exact matches
             base_u = re.sub(r"/\{[^}]+\}.*$", "", clean_u).strip("/")
-            if base_u and base_u.endswith(tbl):
+            if base_u == tbl:
+                route_mount_path = tbl
+                saw_exact_tbl = True
+            elif not saw_exact_tbl and base_u and base_u.endswith(f"/{tbl}"):
                 route_mount_path = base_u
             rk_map = rt.get("route_key_bindings") or {}
             if isinstance(rk_map, dict) and rk_map and not route_key:
@@ -2900,7 +2917,8 @@ def _emit_go_compat_artifacts(
             clean_u = raw_u[4:] if raw_u.startswith("api/") else raw_u
             if clean_u:
                 reg_line = f'\t__GRP__.Post("/{clean_u}", webhooks.HandleInbound)'
-                if reg_line not in route_regs and reg_line not in sanctum_route_regs:
+                has_post = any(f'.Post("/{clean_u}",' in existing for existing in (*route_regs, *sanctum_route_regs))
+                if not has_post and reg_line not in route_regs and reg_line not in sanctum_route_regs:
                     route_regs.append(reg_line)
 
 
@@ -3049,7 +3067,8 @@ def _emit_rust_compat_artifacts(
             clean_u = raw_u[4:] if raw_u.startswith("api/") else raw_u
             if clean_u:
                 r_line = f'        route.post("/{clean_u}", webhooks::handle_inbound);'
-                if r_line not in r_route_regs:
+                has_post = any(f'route.post("/{clean_u}",' in existing for existing in r_route_regs)
+                if not has_post and r_line not in r_route_regs:
                     r_route_regs.append(r_line)
     return h_mod_txt
 
