@@ -11,6 +11,11 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+_ENGINE_DIR = Path(__file__).resolve().parent.parent
+if str(_ENGINE_DIR / "target-adapters") not in sys.path:
+    sys.path.insert(0, str(_ENGINE_DIR / "target-adapters"))
+from target_registry import get_target_profile  # noqa: E402
+
 
 AREA_SKILL_HINTS = {
     "application_structure": ("writing-laravel-go-apps", "writing-laravel-rust-apps"),
@@ -61,7 +66,7 @@ def parse_skill_frontmatter(skill_md: Path) -> dict[str, str]:
     }
 
 
-def extract_version_info(target_dir: Path, kind: str) -> dict[str, Any]:
+def extract_version_info(target_dir: Path, kind: str, workspace: Path | None = None) -> dict[str, Any]:
     if kind == "go":
         go_mod = target_dir / "go.mod"
         mod_text = _read_text(go_mod)
@@ -83,28 +88,43 @@ def extract_version_info(target_dir: Path, kind: str) -> dict[str, Any]:
             "framework_packages": laravel_deps,
         }
 
-    cargo_toml = target_dir / "Cargo.toml"
-    cargo_text = _read_text(cargo_toml)
-    laravel_deps = []
-    edition = None
-    try:
-        parsed = tomllib.loads(cargo_text)
-        edition = parsed.get("package", {}).get("edition")
-        deps = parsed.get("dependencies", {})
-        if isinstance(deps, dict):
-            for name, spec in deps.items():
-                if "laravel" in name.lower() or "laravel" in str(spec).lower():
-                    ver = spec if isinstance(spec, str) else spec.get("version") or spec.get("git") or str(spec)
-                    laravel_deps.append({"crate": name, "spec": str(ver)})
-    except tomllib.TOMLDecodeError:
-        pass
+    if kind == "rust":
+        cargo_toml = target_dir / "Cargo.toml"
+        cargo_text = _read_text(cargo_toml)
+        laravel_deps = []
+        edition = None
+        msrv = None
+        try:
+            parsed = tomllib.loads(cargo_text)
+            pkg = parsed.get("package", {})
+            edition = pkg.get("edition")
+            msrv = pkg.get("rust-version")
+            deps = parsed.get("dependencies", {})
+            if isinstance(deps, dict):
+                for name, spec in deps.items():
+                    if "laravel" in name.lower() or "laravel" in str(spec).lower():
+                        ver = spec if isinstance(spec, str) else spec.get("version") or spec.get("git") or str(spec)
+                        laravel_deps.append({"crate": name, "spec": str(ver)})
+        except tomllib.TOMLDecodeError:
+            pass
 
+        return {
+            "framework": "laravel-rust",
+            "language_edition": edition,
+            "language_version": msrv,
+            "manifest": "Cargo.toml" if cargo_toml.is_file() else None,
+            "has_lockfile": (target_dir / "Cargo.lock").is_file(),
+            "framework_packages": laravel_deps,
+        }
+
+    profile = get_target_profile(kind, workspace=workspace) or {"framework": f"laravel-{kind}", "manifest_files": [], "lockfiles": []}
+    manifests = [m for m in (profile.get("manifest_files") or []) if (target_dir / m).is_file()]
+    lockfiles = [lf for lf in (profile.get("lockfiles") or []) if (target_dir / lf).is_file()]
     return {
-        "framework": "laravel-rust",
-        "language_edition": edition,
-        "manifest": "Cargo.toml" if cargo_toml.is_file() else None,
-        "has_lockfile": (target_dir / "Cargo.lock").is_file(),
-        "framework_packages": laravel_deps,
+        "framework": profile.get("framework", f"laravel-{kind}"),
+        "manifest": manifests[0] if manifests else None,
+        "has_lockfile": bool(lockfiles),
+        "framework_packages": [],
     }
 
 
@@ -144,7 +164,11 @@ def discover_skills(target_dir: Path) -> dict[str, Any]:
     }
 
 
-def extract_commands_and_docs(target_dir: Path, agents_text: str) -> tuple[list[str], list[str]]:
+def extract_commands_and_docs(
+    target_dir: Path,
+    agents_text: str,
+    command_prefixes: tuple[str, ...] | list[str] | None = None,
+) -> tuple[list[str], list[str]]:
     doc_refs = sorted(
         set(
             re.findall(
@@ -154,7 +178,7 @@ def extract_commands_and_docs(target_dir: Path, agents_text: str) -> tuple[list[
         )
     )
     commands: list[str] = []
-    cmd_prefixes = ("go test", "go vet", "gofmt", "cargo test", "cargo clippy", "cargo fmt", "npm run", "laravel ")
+    cmd_prefixes = tuple(command_prefixes) if command_prefixes else ("go test", "go vet", "gofmt", "cargo test", "cargo clippy", "cargo fmt", "npm run", "laravel ")
     for line in agents_text.splitlines():
         snippets = re.findall(r"`([^`]+)`", line)
         matched = False
@@ -175,34 +199,38 @@ def discover_framework_intelligence(
     target_dir: Path,
     kind: str,
     output_dir: Path | None = None,
+    *,
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     """Discover target framework version, AGENTS.md, skills, docs, and conventions."""
     target = target_dir.resolve()
-    if kind not in ("go", "rust"):
-        raise ValueError(f"Unsupported kind '{kind}'. Expected 'go' or 'rust'.")
+    profile = get_target_profile(kind, workspace=workspace)
+    if not profile:
+        raise ValueError(f"Unsupported kind '{kind}'. Register a target profile or configure .laravel-migrate/targets/{kind}.json.")
 
-    version_info = extract_version_info(target, kind)
+    version_info = extract_version_info(target, kind, workspace=workspace)
     agents_md_path = target / "AGENTS.md"
     agents_text = _read_text(agents_md_path) if agents_md_path.is_file() else ""
     skills_index = discover_skills(target)
-    doc_refs, commands = extract_commands_and_docs(target, agents_text)
-
-    default_commands = (
-        ["gofmt -w .", "go vet ./...", "go test ./..."]
-        if kind == "go"
-        else ["cargo fmt", "cargo clippy --all-targets", "cargo test"]
+    doc_refs, commands = extract_commands_and_docs(
+        target, agents_text, command_prefixes=profile.get("command_prefixes")
     )
+
+    default_commands = list(commands) if commands else list(profile.get("default_validation_commands") or [])
     if (target / "package.json").is_file():
-        default_commands.extend(["npm run types:check", "npm run check", "npm run build"])
+        for npm_cmd in ("npm run types:check", "npm run check", "npm run build"):
+            if npm_cmd not in default_commands:
+                default_commands.append(npm_cmd)
 
     api_capabilities = {
-        "framework": f"laravel-{kind}",
+        "framework": profile.get("framework", f"laravel-{kind}"),
         "target_path": str(target),
         "agents_md_present": agents_md_path.is_file(),
         "skills_discovered": [s["name"] for s in skills_index["skills"]],
         "area_mapping": skills_index["area_mapping"],
         "detected_commands": commands,
         "baseline_validation_commands": default_commands,
+        "command_source": "agents_md" if commands else "target_profile_default",
     }
 
     doc_index = {
@@ -264,7 +292,8 @@ def discover_framework_intelligence(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Discover target Laravel Go/Rust framework intelligence.")
     parser.add_argument("--target", required=True, help="Target Go or Rust project directory.")
-    parser.add_argument("--kind", required=True, choices=["go", "rust"], help="Target framework kind.")
+    parser.add_argument("--kind", required=True, help="Target framework kind (e.g. go, rust, or custom profile).")
+    parser.add_argument("--workspace", help="Optional workspace root for custom target profiles.")
     parser.add_argument("--output", help="Directory to write framework intelligence snapshots.")
     args = parser.parse_args(argv)
 
@@ -272,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.target),
         args.kind,
         Path(args.output) if args.output else None,
+        workspace=Path(args.workspace) if args.workspace else None,
     )
     print(json.dumps(result["api_capabilities"], indent=2))
     return 0

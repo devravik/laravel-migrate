@@ -13,6 +13,11 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+_ENGINE_DIR = Path(__file__).resolve().parent.parent
+if str(_ENGINE_DIR / "target-adapters") not in sys.path:
+    sys.path.insert(0, str(_ENGINE_DIR / "target-adapters"))
+from target_registry import list_target_profiles  # noqa: E402
+
 
 IGNORED_DIRS = {
     ".git",
@@ -248,8 +253,37 @@ def detect_laravel_rust(directory: Path) -> dict[str, Any] | None:
     }
 
 
+def detect_custom_target(directory: Path, kind: str, profile: dict[str, Any]) -> dict[str, Any] | None:
+    """Detect a workspace-configured or runtime-registered custom target from its declarative profile."""
+    manifests = [m for m in (profile.get("manifest_files") or []) if (directory / m).is_file()]
+    if not manifests:
+        return None
+    marker_re = profile.get("framework_marker_regex")
+    manifest_text = _read_text(directory / manifests[0])
+    has_marker = bool(re.search(str(marker_re), manifest_text, re.IGNORECASE)) if marker_re else True
+    bootstrap_ok = any((directory / b).exists() for b in (profile.get("bootstrap_files") or []))
+    agents_ok = (directory / "AGENTS.md").is_file()
+    skills_dir = directory / ".agents" / "skills"
+    skill_names = sorted(p.name for p in skills_dir.iterdir() if p.is_dir()) if skills_dir.is_dir() else []
+    signals = [f"{manifests[0]}"]
+    if bootstrap_ok:
+        signals.append("bootstrap")
+    if agents_ok:
+        signals.append("AGENTS.md")
+    verified = has_marker and (bootstrap_ok or agents_ok or bool(skill_names))
+    return {
+        "kind": profile.get("framework", f"laravel-{kind}"),
+        "target_key": kind,
+        "path": str(directory.resolve()),
+        "name": directory.name,
+        "verified": verified,
+        "signals": signals,
+        "skills": skill_names,
+    }
+
+
 def discover_workspace(workspace: Path) -> dict[str, Any]:
-    """Discover Laravel PHP sources and verified Go/Rust targets in workspace."""
+    """Discover Laravel PHP sources and verified Go/Rust/registered targets in workspace."""
     root = workspace.resolve()
     candidates: list[Path] = [root]
     if root.is_dir():
@@ -260,7 +294,9 @@ def discover_workspace(workspace: Path) -> dict[str, Any]:
     php_sources: list[dict[str, Any]] = []
     go_targets: list[dict[str, Any]] = []
     rust_targets: list[dict[str, Any]] = []
+    custom_targets: dict[str, list[dict[str, Any]]] = {}
     unverified_candidates: list[dict[str, Any]] = []
+    custom_profiles = {k: v for k, v in list_target_profiles(root).items() if k not in ("go", "rust")}
 
     for candidate in candidates:
         php_info = detect_laravel_php(candidate)
@@ -281,18 +317,24 @@ def discover_workspace(workspace: Path) -> dict[str, Any]:
             else:
                 unverified_candidates.append(rust_info)
 
+        for ck, prof in custom_profiles.items():
+            c_info = detect_custom_target(candidate, ck, prof)
+            if c_info:
+                if c_info["verified"]:
+                    custom_targets.setdefault(ck, []).append(c_info)
+                else:
+                    unverified_candidates.append(c_info)
+
     suggested_targets: dict[str, str] = {}
     if len(php_sources) == 1:
         source_path = Path(php_sources[0]["path"])
         parent = source_path.parent
         base_name = source_path.name
-        suggested_targets = {
-            "go": str(parent / f"{base_name}-go"),
-            "rust": str(parent / f"{base_name}-rust"),
-        }
+        for tk in ("go", "rust", *custom_profiles.keys()):
+            suggested_targets[tk] = str(parent / f"{base_name}-{tk}")
 
     requires_disambiguation = len(php_sources) > 1 or len(go_targets) > 1 or len(rust_targets) > 1
-    return {
+    out = {
         "workspace_root": str(root),
         "execution_mode": (
             "app-root" if php_sources and Path(php_sources[0]["path"]) == root else "workspace-root"
@@ -300,11 +342,13 @@ def discover_workspace(workspace: Path) -> dict[str, Any]:
         "php_sources": php_sources,
         "go_targets": go_targets,
         "rust_targets": rust_targets,
+        "custom_targets": custom_targets,
         "unverified_candidates": unverified_candidates,
         "suggested_targets": suggested_targets,
         "requires_disambiguation": requires_disambiguation,
         "toolchains": inspect_toolchains(),
     }
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:

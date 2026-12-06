@@ -281,9 +281,14 @@ class TestM4ToM6Pipeline(unittest.TestCase):
             ):
                 self.assertIn(expected, feature_names)
 
-            pkgs = {p["package"]: p["classification"] for p in plan["package_compatibility"]}
-            self.assertEqual(pkgs["spatie/laravel-webhook-server"], "custom_implementation_recommended")
-            self.assertEqual(pkgs["laravel/scout"], "native_alternative_available")
+            pkgs = {p["package"]: p for p in plan["package_compatibility"]}
+            self.assertEqual(pkgs["spatie/laravel-webhook-server"]["classification"], "custom_implementation_recommended")
+            self.assertTrue(pkgs["spatie/laravel-webhook-server"]["requires_developer_decision"])
+            self.assertIn("hmac_sha256_signature_verification", pkgs["spatie/laravel-webhook-server"]["required_capabilities"])
+            # Without online discovery or curated candidates, third-party ecosystem packages stay unverified & require decision
+            self.assertEqual(pkgs["laravel/scout"]["classification"], "unsupported_or_needs_decision")
+            self.assertEqual(pkgs["laravel/scout"]["verification_status"], "unverified")
+            self.assertIn("full_text_search", pkgs["laravel/scout"]["required_capabilities"])
 
             # Verify schedule/queue/storage/broadcast-aware deployment generation
             rust_app = ws / "enterprise-rust"

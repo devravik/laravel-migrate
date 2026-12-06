@@ -664,6 +664,34 @@ def _reconcile_feature_statuses(
     return reconciled, tiers_by_feature
 
 
+def _audit_package_decisions(mig: Path, state: dict[str, Any], active_target: str | None) -> dict[str, Any]:
+    """Audit approved package decisions against current planning discovery evidence without silent passes."""
+    approval = state.get("plan_approval") or {}
+    t_key = active_target or approval.get("target")
+    records = approval.get("decision_records") or {}
+    if not t_key:
+        return {"status": "unverified", "stale_evidence": False, "unverified_or_rejected": []}
+    ev_file = mig / "plans" / str(t_key) / "package-discovery-evidence.json"
+    if not ev_file.is_file():
+        return {"status": "unverified", "stale_evidence": False, "unverified_or_rejected": []}
+    cur_sha = hashlib.sha256(ev_file.read_bytes()).hexdigest()
+    recorded_sha = approval.get("discovery_evidence_sha256")
+    stale = bool(recorded_sha and recorded_sha != cur_sha)
+    bad = [
+        {"package": pkg, "verification_status": rec.get("verification_status"), "chosen_strategy": rec.get("chosen_strategy")}
+        for pkg, rec in sorted(records.items())
+        if isinstance(rec, dict) and rec.get("verification_status") in ("unverified", "rejected")
+    ]
+    status = "unverified" if stale else ("warning" if bad else ("verified" if records or approval.get("status") == "approved" else "unverified"))
+    return {
+        "status": status,
+        "discovery_evidence_present": True,
+        "stale_evidence": stale,
+        "unverified_or_rejected": bad,
+        "recorded_decisions_count": len(records),
+    }
+
+
 def build_parity_report(
     workspace: Path,
     output_dir: Path | None = None,
@@ -956,6 +984,7 @@ def build_parity_report(
 
     dual_target = _compute_dual_target_summary(ws, mig, state, three_way)
     ledger["summary"]["dual_target_status"] = dual_target["dual_target_status"]
+    pkg_decision_audit = _audit_package_decisions(mig, state, active_target_str)
 
     vals = set(component_statuses.values())
     if "failed" in vals or switch_readiness["status"] == "failed":
@@ -981,6 +1010,7 @@ def build_parity_report(
         "cutover_checks": cutover_checks,
         "switch_readiness": switch_readiness,
         "dual_target_summary": dual_target,
+        "package_decision_audit": pkg_decision_audit,
         "evidence_tiers": evidence_tiers,
         **({"test_translation_coverage": test_cov} if test_cov is not None else {}),
         "compatibility_ledger_summary": ledger["summary"],

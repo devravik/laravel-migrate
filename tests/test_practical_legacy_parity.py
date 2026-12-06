@@ -370,10 +370,12 @@ class TestM74ToM78PracticalLegacyParity(unittest.TestCase):
             self.assertIn("client_ip", eff_inv["columns"])
             self.assertIn("tenants", db["schema_dump_tables"])
 
-            # M74: Package advisor covers expanded legacy packages
+            # M74 / M80: Capability-driven package advisor extracts capabilities without hardcoded 3P mappings
             pkg_recs = {p["package"]: p for p in res["package_recommendations"]["packages"]}
-            self.assertEqual(pkg_recs["laravel/passport"]["classification"], "native_alternative_available")
-            self.assertEqual(pkg_recs["maatwebsite/excel"]["classification"], "native_alternative_available")
+            self.assertTrue(pkg_recs["laravel/passport"]["requires_developer_decision"])
+            self.assertIn("oauth2_server", pkg_recs["laravel/passport"]["required_capabilities"])
+            self.assertEqual(pkg_recs["laravel/passport"]["verification_status"], "unverified")
+            self.assertIn("spreadsheet_xlsx_import_export", pkg_recs["maatwebsite/excel"]["required_capabilities"])
 
             # M75: parse_sql_ddl_schema handles composite FKs without KeyError and ALTER TABLE UNIQUE
             parsed_pg = db_mod.parse_sql_ddl_schema((php_dir / "database" / "schema" / "pgsql-schema.sql").read_text(encoding="utf-8"), dialect="pgsql")

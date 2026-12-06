@@ -39,11 +39,11 @@ If `<plugin-root>/engine` is not adjacent to this skill (for example when instal
    python3 <plugin-root>/engine/checkpoint-manager/state_manager.py check-drift --workspace .
    ```
 
-3. **Run deterministic Laravel source & third-party package analysis**
+3. **Run deterministic Laravel source & capability-based dependency analysis**
    ```bash
-   python3 <plugin-root>/engine/source-analysis/audit_laravel.py --source <source_path> --output .laravel-migrate/audit --check-versions
+   python3 <plugin-root>/engine/source-analysis/audit_laravel.py --source <source_path> --output .laravel-migrate/audit
    ```
-   (Omit `--check-versions` only if offline.) Produces `inventory.json`, `packages.json`, `package-recommendations.json` (Go/Rust alternatives, latest available versions from `proxy.golang.org` & `crates.io`, and custom-build/sidecar fallback strategies), `database.json` (secrets redacted), and `audit-report.md`.
+   (Add `--discover --check-versions` when online to also run live capability discovery; full package re-discovery runs again at `/laravel-migrate:plan` time.) Produces `inventory.json`, `packages.json`, `package-recommendations.json` (actual PHP source usage signals, extracted capabilities, ecosystem search queries, and verification status), `database.json` (secrets redacted), and `audit-report.md`.
 
 4. **Synthesize baseline contracts (and optional live capture against local isolated server)**
    ```bash

@@ -2530,18 +2530,32 @@ def _stream_keyset_predicate(
     return "(" + " OR ".join(or_terms) + ")", params
 
 
+STREAMING_DRIVER_REGISTRY: dict[str, Any] = {}
+
+
+def register_streaming_driver(driver_name: str, session_factory: Any) -> None:
+    """Register a custom snapshot-consistent streaming driver without editing core comparator loops."""
+    STREAMING_DRIVER_REGISTRY[driver_name.strip().lower()] = session_factory
+
+
 class _StreamSession:
     """M66: Persistent repeatable-read snapshot session per database driver for bounded-memory chunk streaming."""
 
     def __init__(self, conn_or_dsn: str | Path, driver: str) -> None:
         self.conn_or_dsn = conn_or_dsn
-        self.driver = driver
+        self.driver = driver.strip().lower()
         self._sqlite_conn: sqlite3.Connection | None = None
         self._proc: subprocess.Popen[str] | None = None
+        self._custom_ctx: Any = None
         self._mysql_cols_cache: dict[str, list[str]] = {}
         self.isolation_mode = "unknown"
 
-    def __enter__(self) -> "_StreamSession":
+    def __enter__(self) -> Any:
+        if self.driver in STREAMING_DRIVER_REGISTRY:
+            self._custom_ctx = STREAMING_DRIVER_REGISTRY[self.driver](self.conn_or_dsn)
+            entered = self._custom_ctx.__enter__()
+            self.isolation_mode = getattr(entered, "isolation_mode", f"custom_{self.driver}")
+            return entered
         if self.driver == "sqlite":
             conn = sqlite3.connect(str(self.conn_or_dsn))
             conn.row_factory = sqlite3.Row
@@ -2586,6 +2600,11 @@ class _StreamSession:
         raise ValueError(f"Unsupported driver for streaming comparison: {self.driver}")
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._custom_ctx is not None:
+            try:
+                self._custom_ctx.__exit__(exc_type, exc, tb)
+            finally:
+                self._custom_ctx = None
         if self._sqlite_conn is not None:
             try:
                 self._sqlite_conn.rollback()
@@ -2736,8 +2755,9 @@ def stream_compare_tables(
         raise ValueError("tables list cannot be empty for streaming comparison.")
     src_drv = (source_driver or driver).strip().lower()
     dst_drv = (target_driver or driver).strip().lower()
+    supported_drivers = {"sqlite", "pgsql", "mysql", *STREAMING_DRIVER_REGISTRY.keys()}
     for d in (src_drv, dst_drv):
-        if d not in ("sqlite", "pgsql", "mysql"):
+        if d not in supported_drivers:
             raise ValueError(f"Unsupported driver for streaming comparison: {d}")
 
     default_pks = list(pk_columns) if pk_columns else [pk_column]
