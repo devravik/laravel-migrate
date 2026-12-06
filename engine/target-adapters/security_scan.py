@@ -35,7 +35,7 @@ SPECULATIVE_REPO_RE = re.compile(
 )
 
 NON_CONST_SIG_CMP_RE = re.compile(
-    r'\b(?:sig|signature|expected_sig|provided_sig|hmac_header)\b\s*(?:==|!=)\s*'
+    r'\b(?:sig|signature|expected_sig|provided_sig|hmac_header)\b\s*(?:==|!=)(?!\s*["\']{2}(?:\s|$|[{);&|]))'
 )
 
 
@@ -53,11 +53,14 @@ def scan_target(
         raise ValueError(f"Unsupported kind: {kind}")
 
     multi_tenant_tables: list[str] = []
+    cors_supports_credentials = False
     if audit_inventory_json and audit_inventory_json.is_file():
         inv = json.loads(audit_inventory_json.read_text(encoding="utf-8"))
         mt = (inv.get("tenancy_and_databases") or {}).get("multi_tenancy") or {}
         if mt.get("detected"):
             multi_tenant_tables = [str(t) for t in (mt.get("tenant_scoped_tables") or [])]
+        cp = inv.get("config_policies") or {}
+        cors_supports_credentials = bool(cp.get("cors_supports_credentials") or (cp.get("cors_policy") or {}).get("supports_credentials"))
 
     root = target_dir.resolve()
     exts = set(profile.get("source_extensions") or [f".{kind}"])
@@ -111,6 +114,20 @@ def scan_target(
                         blocking.append(
                             {
                                 "rule": "non_constant_time_webhook_sig",
+                                "severity": "high",
+                                "file": rel,
+                                "line": idx,
+                                "snippet": line.strip()[:120],
+                            }
+                        )
+                    if cors_supports_credentials and re.search(
+                        r'["\']access-control-allow-origin["\']\s*,\s*["\']\*["\']',
+                        line,
+                        re.IGNORECASE,
+                    ):
+                        blocking.append(
+                            {
+                                "rule": "wildcard_cors_with_credentials",
                                 "severity": "high",
                                 "file": rel,
                                 "line": idx,

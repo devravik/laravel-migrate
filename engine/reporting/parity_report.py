@@ -538,6 +538,21 @@ def _compute_switch_readiness(
     if checks["database_parity"] == "failed":
         blockers.append("database_parity gate failed")
 
+    cors_creds_req = bool(((audit_inv or {}).get("config_policies") or {}).get("cors_supports_credentials"))
+    if cors_creds_req:
+        sec_doc = _load_optional(mig / "verification" / "security-scan.json") or {}
+        has_cors_err = any(
+            isinstance(f, dict) and f.get("rule") == "wildcard_cors_with_credentials"
+            for f in (sec_doc.get("blocking_findings") or [])
+        )
+        if has_cors_err:
+            checks["cors_credential_safety"] = "failed"
+            blockers.append("wildcard Access-Control-Allow-Origin '*' detected alongside supports_credentials=true")
+        elif sec_doc:
+            checks["cors_credential_safety"] = "verified"
+        else:
+            checks["cors_credential_safety"] = "unverified"
+
     vals = set(checks.values())
     if "failed" in vals:
         status = "failed"

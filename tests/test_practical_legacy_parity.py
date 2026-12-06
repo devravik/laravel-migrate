@@ -29,6 +29,7 @@ audit_mod = _load("m74_audit", "engine/source-analysis/audit_laravel.py")
 pkg_mod = _load("m74_pkg", "engine/source-analysis/package_advisor.py")
 db_mod = _load("m75_db", "engine/database-comparator/compare_database.py")
 scaffold_mod = _load("m76_scaffold", "engine/target-adapters/scaffold_target.py")
+sec_mod = _load("m85_sec", "engine/target-adapters/security_scan.py")
 capture_mod = _load("m77_capture", "engine/behaviour-capture/capture.py")
 runner_mod = _load("m77_runner", "engine/differential-runner/runner.py")
 state_mod = _load("m78_state", "engine/checkpoint-manager/state_manager.py")
@@ -534,6 +535,237 @@ class TestPracticalLegacyParity(unittest.TestCase):
             self.assertTrue(rep["dual_target_summary"]["both_targets_configured"])
             self.assertEqual(rep["dual_target_summary"]["dual_target_status"], "verified")
             self.assertIn("Dual-Target Summary (Go & Rust)", (mig / "reports" / "parity-report.md").read_text(encoding="utf-8"))
+
+    def test_m82_to_m85_redirects_cors_filters_restore_auth_csrf_and_iso8601_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_dir = ws / "legacy-php"
+            _write_rich_legacy_app(php_dir)
+            (php_dir / "config").mkdir(parents=True, exist_ok=True)
+            (php_dir / "config" / "cors.php").write_text(
+                """<?php
+return [
+    'paths' => ['api/*', 'sanctum/csrf-cookie'],
+    'allowed_methods' => ['*'],
+    'allowed_origins' => ['https://app.example.com'],
+    'allowed_headers' => ['*'],
+    'exposed_headers' => ['X-Request-Id'],
+    'supports_credentials' => true,
+];
+""",
+                encoding="utf-8",
+            )
+            (php_dir / "app" / "Http" / "Requests" / "StoreInvoiceRequest.php").write_text(
+                """<?php
+namespace App\\Http\\Requests;
+class StoreInvoiceRequest {
+    public function authorize(): bool { return true; }
+    protected function prepareForValidation(): void {}
+    public function rules(): array { return ['slug' => ['required', 'string', 'unique:invoices,slug']]; }
+    public function messages(): array { return ['slug.unique' => 'Invoice slug must be unique.']; }
+    public function attributes(): array { return ['slug' => 'invoice code']; }
+}
+""",
+                encoding="utf-8",
+            )
+            (php_dir / "app" / "Http" / "Controllers" / "InvoiceController.php").write_text(
+                """<?php
+namespace App\\Http\\Controllers;
+use App\\Http\\Requests\\StoreInvoiceRequest;
+use App\\Http\\Resources\\InvoiceResource;
+use App\\Models\\Invoice;
+use Illuminate\\Http\\Request;
+
+class InvoiceController extends Controller {
+    public function __construct() {
+        $this->middleware('auth:sanctum')->except(['healthPing']);
+    }
+    public function index(Request $request) {
+        $q = Invoice::query()->with(['user']);
+        if ($request->filled('is_paid')) { $q->where('is_paid', $request->boolean('is_paid')); }
+        return InvoiceResource::collection($q->orderBy('id')->simplePaginate(25));
+    }
+    public function store(StoreInvoiceRequest $request) {
+        return response()->json(Invoice::create($request->validated()), 201);
+    }
+    public function restore($id) {
+        $item = Invoice::withTrashed()->findOrFail($id);
+        $item->restore();
+        return response()->json($item);
+    }
+    public function cancel(Request $request, $id) {
+        return response()->json(['cancelled' => $id]);
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            (php_dir / "routes" / "web.php").write_text(
+                """<?php
+use Illuminate\\Support\\Facades\\Route;
+Route::view('/welcome', 'welcome')->name('welcome');
+Route::redirect('/old-home', '/welcome');
+Route::permanentRedirect('/legacy-portal', '/v1/invoices');
+Route::match(['get', 'post'], '/checkout', fn () => 'ok')->name('checkout');
+Route::fallback(fn () => response('Not Found', 404));
+""",
+                encoding="utf-8",
+            )
+            (php_dir / "routes" / "api.php").write_text(
+                """<?php
+use App\\Http\\Controllers\\InvoiceController;
+use App\\Http\\Controllers\\StripeWebhookController;
+use Illuminate\\Support\\Facades\\Route;
+
+Route::group(['prefix' => 'v1', 'as' => 'v1.'], function () {
+    Route::apiResource('invoices', InvoiceController::class);
+    Route::post('invoices/{id}/cancel', [InvoiceController::class, 'cancel'])->middleware('auth:sanctum');
+});
+Route::post('/webhooks/invoices', [StripeWebhookController::class, 'handle']);
+""",
+                encoding="utf-8",
+            )
+            (php_dir / "database" / "migrations" / "2024_07_01_000003_add_meta_to_invoices.php").write_text(
+                """<?php
+use Illuminate\\Database\\Migrations\\Migration;
+use Illuminate\\Database\\Schema\\Blueprint;
+use Illuminate\\Support\\Facades\\Schema;
+return new class extends Migration {
+    public function up(): void {
+        Schema::table('invoices', function (Blueprint $table) {
+            $table->jsonb('metadata')->nullable();
+            $table->timestampTz('published_at')->nullable();
+        });
+    }
+};
+""",
+                encoding="utf-8",
+            )
+
+            mig = ws / ".laravel-migrate"
+            audit_dir = mig / "audit"
+            res = audit_mod.audit_laravel_app(php_dir, audit_dir)
+            inv = res["inventory"]
+
+            # M82 audit assertions
+            cors_p = inv["config_policies"]["cors_policy"]
+            self.assertTrue(cors_p["supports_credentials"])
+            self.assertEqual(cors_p["allowed_origins"], ["https://app.example.com"])
+            self.assertIn("X-Request-Id", cors_p["exposed_headers"])
+            self.assertIn("app/Http/Requests/StoreInvoiceRequest.php", inv["request_metadata"])
+            self.assertEqual(
+                inv["request_metadata"]["app/Http/Requests/StoreInvoiceRequest.php"]["messages"].get("slug.unique"),
+                "Invoice slug must be unique.",
+            )
+            inv_ctrl = inv["controller_actions"]["InvoiceController"]
+            self.assertIn("is_paid", inv_ctrl["query_filters"])
+            self.assertIn("id", inv_ctrl["allowed_sorts"])
+            self.assertIn("user", inv_ctrl["eager_loads"])
+            self.assertTrue(inv_ctrl["has_restore_action"])
+            self.assertTrue(any(r.get("route_kind") == "redirect" and r.get("status_code") == 301 for r in inv["routes"]))
+            self.assertTrue(any(r.get("route_kind") == "fallback" for r in inv["routes"]))
+            self.assertIn("published_at", res["database"]["effective_schema"]["invoices"]["columns"])
+
+            # M83 Go & Rust generation assertions
+            go_dir = ws / "legacy-go"
+            (go_dir / "bootstrap").mkdir(parents=True)
+            (go_dir / "go.mod").write_text("module legacyapp\n\ngo 1.25\n\nrequire go.laravel.com v0.2.0\n", encoding="utf-8")
+            rust_dir = ws / "legacy-rust"
+            (rust_dir / "src" / "http" / "handlers").mkdir(parents=True)
+            (rust_dir / "src" / "http" / "middleware").mkdir(parents=True)
+            (rust_dir / "src" / "models").mkdir(parents=True)
+            (rust_dir / "src" / "routes").mkdir(parents=True)
+            (rust_dir / "src" / "lib.rs").write_text("pub mod http;\npub mod models;\npub mod routes;\n", encoding="utf-8")
+            (rust_dir / "Cargo.toml").write_text('[package]\nname = "legacy_rust"\nversion = "0.1.0"\n\n[dependencies]\nlaravel-rust = "0.2"\n', encoding="utf-8")
+
+            scaffold_mod.generate_from_audit(audit_dir, go_dir, "go", allow_overwrite=True)
+            scaffold_mod.generate_from_audit(audit_dir, rust_dir, "rust", allow_overwrite=True)
+
+            go_api = (go_dir / "routes" / "laravel_migrate_generated.go").read_text(encoding="utf-8")
+            go_inv = (go_dir / "handlers" / "invoices" / "invoices.go").read_text(encoding="utf-8")
+            go_web = (go_dir / "routes" / "laravel_migrate_web_generated.go").read_text(encoding="utf-8")
+            self.assertIn("https://app.example.com", go_api)
+            self.assertIn('Access-Control-Allow-Credentials", "true"', go_api)
+            self.assertNotIn('"Access-Control-Allow-Origin", "*"', go_api)
+            self.assertIn("func Restore(", go_inv)
+            self.assertIn("OrderByDesc(sortCol)", go_inv)
+            self.assertIn("/v1/invoices/{id}/cancel", go_api)
+            self.assertIn("custom.CustomPOSTV1InvoicesIDCancel", go_api)
+            self.assertTrue((go_dir / "handlers" / "auth" / "auth.go").is_file())
+            self.assertIn('WithStatus(301)', go_web)
+            self.assertIn("route.Fallback", go_web)
+
+            rs_api = (rust_dir / "src" / "routes" / "api.rs").read_text(encoding="utf-8")
+            rs_inv = (rust_dir / "src" / "http" / "handlers" / "invoices.rs").read_text(encoding="utf-8")
+            rs_web = (rust_dir / "src" / "routes" / "web.rs").read_text(encoding="utf-8")
+            self.assertIn('unique("invoices", "slug", ignore = route::<Invoice>("id"))', rs_inv)
+            self.assertIn("pub async fn restore(", rs_inv)
+            self.assertIn('col("is_paid").eq(bv)', rs_inv)
+            self.assertIn('access-control-allow-credentials", "true"', rs_api)
+            self.assertIn("https://app.example.com", rs_api)
+            self.assertNotIn('"access-control-allow-origin", "*"', rs_api)
+            self.assertTrue((rust_dir / "src" / "http" / "handlers" / "auth.rs").is_file())
+            self.assertIn("permanent_redirect", rs_web)
+            self.assertIn("route.fallback(", rs_web)
+
+            # M84: synth-three-way honors /api/v1/invoices, redirects, and login/logout handoff
+            spec = capture_mod.generate_three_way_spec_from_audit(audit_dir)
+            uris_in_handoff = [s["uri"] for s in spec["handoff_steps"]]
+            self.assertIn("/api/v1/invoices", uris_in_handoff)
+            self.assertIn("/api/login", uris_in_handoff)
+            self.assertIn("/api/logout", uris_in_handoff)
+            self.assertTrue(any(r.get("expected_status") == 301 for r in spec["requests"]))
+
+            # M84: runner datetime_iso8601 equivalence & csrf/regex session extraction
+            ev_iso_ok = runner_mod.evaluate_response(
+                {
+                    "expected_response": {
+                        "status": 200,
+                        "json_body": {"published_at": "2026-12-06T15:00:00.000000Z"},
+                        "field_policies": {"published_at": {"policy": "datetime_iso8601"}},
+                    },
+                    "capture_mode": "live_http",
+                },
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"published_at": "2026-12-06T15:00:00+00:00"}),
+            )
+            self.assertEqual(ev_iso_ok["status"], "verified", ev_iso_ok)
+            ev_iso_bad = runner_mod.evaluate_response(
+                {
+                    "expected_response": {
+                        "status": 200,
+                        "json_body": {"published_at": "2026-12-06T15:00:00Z"},
+                        "field_policies": {"published_at": {"policy": "datetime_iso8601"}},
+                    },
+                    "capture_mode": "live_http",
+                },
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"published_at": "2026-12-06T16:00:00Z"}),
+            )
+            self.assertEqual(ev_iso_bad["status"], "failed", ev_iso_bad)
+
+            with _HtmlMockServer(
+                '<html><body><form method="POST" action="/checkout"><input type="hidden" name="_token" value="CSRF_SECRET_42"></form></body></html>',
+                "/welcome",
+            ) as s_web:
+                hc = runner_mod.HttpSessionClient()
+                step_get = hc.execute(s_web.base_url, {"method": "GET", "uri": "/welcome", "extract": {"csrf": "csrf:_token", "act": "regex:action=\"([^\"]+)\""}})
+                self.assertEqual(step_get["status"], 200)
+                self.assertEqual(hc.variables.get("csrf"), "CSRF_SECRET_42")
+                self.assertEqual(hc.variables.get("act"), "/checkout")
+
+            # M85: security_scan passes origin-safe CORS & catches wildcard CORS when supports_credentials=true
+            sec_ok = sec_mod.scan_target(go_dir, "go", audit_inventory_json=audit_dir / "inventory.json")
+            self.assertTrue(sec_ok["passed"], sec_ok)
+            (go_dir / "routes" / "bad_cors.go").write_text(
+                'package routes\nfunc bad() string { return "access-control-allow-origin", "*" }\n',
+                encoding="utf-8",
+            )
+            sec_bad = sec_mod.scan_target(go_dir, "go", audit_inventory_json=audit_dir / "inventory.json")
+            self.assertFalse(sec_bad["passed"])
+            self.assertTrue(any(f["rule"] == "wildcard_cors_with_credentials" for f in sec_bad["blocking_findings"]))
 
 
 if __name__ == "__main__":

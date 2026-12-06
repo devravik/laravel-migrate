@@ -237,7 +237,11 @@ def extract_contracts_from_audit(
             cid = f"{cid_base}_{len(seen_ids)}"
         seen_ids.add(cid)
 
-        expected_status = 201 if method == "POST" and uri.startswith("/api") else 200
+        expected_status = (
+            int(route.get("status_code") or 302)
+            if route.get("route_kind") == "redirect"
+            else (201 if method == "POST" and uri.startswith("/api") else 200)
+        )
         matched_tables = [t for t in sorted(tables) if feature in t.lower() or t.lower().rstrip("s") in feature]
 
         validation_keys: list[str] = []
@@ -247,6 +251,12 @@ def extract_contracts_from_audit(
 
         mw = [str(m) for m in (route.get("middleware") or [])]
         auth_req = any("auth" in m.lower() for m in mw)
+        exp_resp: dict[str, Any] = {
+            "status": expected_status,
+            "validation_error_keys": sorted(set(validation_keys)),
+        }
+        if route.get("route_kind") == "redirect" and route.get("redirect_to") is not None:
+            exp_resp["redirect_location"] = str(route["redirect_to"])
 
         contract = ActionContract(
             contract_id=cid,
@@ -261,10 +271,7 @@ def extract_contracts_from_audit(
                 "uri": uri,
                 "headers": {"Accept": "application/json"} if "api" in str(route.get("file", "")) else {},
             },
-            expected_response={
-                "status": expected_status,
-                "validation_error_keys": sorted(set(validation_keys)),
-            },
+            expected_response=exp_resp,
             auth_required=auth_req,
             expected_db_tables=matched_tables,
             capture_mode="static_audit",
@@ -535,7 +542,20 @@ def generate_three_way_spec_from_audit(
                 forbid_cols.extend(h_cols)
         forbid_cols = sorted(set(forbid_cols))
 
-        if is_auth and method == "GET" and "{" not in uri:
+        if rt.get("route_kind") == "redirect" and rt.get("redirect_to") is not None:
+            red_status = int(rt.get("status_code") or 302)
+            key = ("GET", uri, red_status)
+            if key not in seen_req:
+                seen_req.add(key)
+                requests.append(
+                    {
+                        "name": f"redirect_{_slug_feature(uri)}",
+                        "method": "GET",
+                        "uri": uri,
+                        "expected_status": red_status,
+                    }
+                )
+        elif is_auth and method == "GET" and "{" not in uri:
             key = (method, uri, 401)
             if key not in seen_req:
                 seen_req.add(key)
@@ -546,6 +566,17 @@ def generate_three_way_spec_from_audit(
                         "uri": uri,
                         "headers": {"Accept": "application/json"},
                         "expected_status": 401,
+                    }
+                )
+            if not uri.startswith("/api") and (method, uri, 302) not in seen_req:
+                seen_req.add((method, uri, 302))
+                requests.append(
+                    {
+                        "name": f"unauth_web_redirect_{_slug_feature(uri)}_302",
+                        "method": method,
+                        "uri": uri,
+                        "headers": {"Accept": "text/html"},
+                        "expected_status": 302,
                     }
                 )
         elif method == "GET" and "{" not in uri and uri not in ("/up", "/health", "/api/health"):
@@ -593,15 +624,25 @@ def generate_three_way_spec_from_audit(
                 )
 
     # Synthesize a sample cross-backend handoff sequence for the first resource table with CRUD routes
+    sanctum_detected = bool(((inventory.get("data_compatibility") or {}).get("auth_tokens") or {}).get("sanctum_detected"))
     for tbl, tmeta in sorted(eff_tables.items()):
         if tbl in ("users", "migrations", "personal_access_tokens", "sessions", "jobs", "failed_jobs", "cache"):
             continue
-        has_crud = any(
-            isinstance(r, dict) and str(r.get("method", "")).upper() == "POST" and f"/{tbl}" in str(r.get("uri", ""))
-            for r in (inventory.get("routes") or [])
+        post_route = next(
+            (
+                r
+                for r in (inventory.get("routes") or [])
+                if isinstance(r, dict)
+                and str(r.get("method", "")).upper() == "POST"
+                and (str(r.get("uri", "")).rstrip("/").endswith(f"/{tbl}"))
+            ),
+            None,
         )
-        if not has_crud:
+        if post_route is None:
             continue
+        api_base = "/" + str(post_route.get("uri") or f"api/{tbl}").strip("/")
+        post_mws = [str(m).lower() for m in (post_route.get("middleware") or [])]
+        requires_auth_post = any("sanctum" in m or m == "auth" or m.startswith("auth:") for m in post_mws)
         cols = (tmeta.get("columns") or {}) if isinstance(tmeta, dict) else {}
         pk_set = set(tmeta.get("primary_key") or ["id"])
         sample_body: dict[str, Any] = {}
@@ -620,8 +661,19 @@ def generate_three_way_spec_from_audit(
             elif cm.get("notnull", True):
                 sample_body[cn] = f"SYNTH-{cn[:8].upper()}"
         if sample_body:
-            api_base = f"/api/{tbl}"
             forbid_c = hidden_by_table.get(tbl, [])
+            if sanctum_detected and requires_auth_post:
+                handoff_steps.append(
+                    {
+                        "name": "login_on_php",
+                        "backend": "php",
+                        "method": "POST",
+                        "uri": "/api/login",
+                        "json_body": {"email": "{{TEST_AUTH_EMAIL}}", "password": "{{TEST_AUTH_PASSWORD}}", "device_name": "parity-probe"},
+                        "expected_status": 200,
+                        "capture_token_from_json": "token",
+                    }
+                )
             handoff_steps.extend(
                 [
                     {"name": "create_on_php", "backend": "php", "method": "POST", "uri": api_base, "json_body": sample_body, "expected_status": 201, "capture_id_from_json": "id", **({"forbid_fields": forbid_c} if forbid_c else {})},
@@ -632,6 +684,13 @@ def generate_three_way_spec_from_audit(
                     {"name": "confirm_404_on_php", "backend": "php", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 404},
                 ]
             )
+            if sanctum_detected and requires_auth_post:
+                handoff_steps.extend(
+                    [
+                        {"name": "logout_on_rust", "backend": "rust", "method": "POST", "uri": "/api/logout", "expected_status": 200, "clear_bearer": True},
+                        {"name": "confirm_unauth_on_go", "backend": "go", "method": "GET", "uri": api_base, "expected_status": 401},
+                    ]
+                )
             break
 
     spec = {

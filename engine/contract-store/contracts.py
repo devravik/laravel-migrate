@@ -274,6 +274,19 @@ class HttpSessionClient:
                     if cookie.name == source_key and cookie.value is not None:
                         self.variables[var_name] = cookie.value
                         break
+            elif source_kind == "csrf":
+                field_n = re.escape(source_key or "_token")
+                m_c = (
+                    re.search(rf'<input[^>]+name=["\']{field_n}["\'][^>]+value=["\']([^"\']*)["\']', text_body, re.IGNORECASE)
+                    or re.search(rf'<input[^>]+value=["\']([^"\']*)["\'][^>]+name=["\']{field_n}["\']', text_body, re.IGNORECASE)
+                    or re.search(r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']*)["\']', text_body, re.IGNORECASE)
+                )
+                if m_c:
+                    self.variables[var_name] = m_c.group(1)
+            elif source_kind == "regex":
+                m_r = re.search(source_key, text_body, re.DOTALL)
+                if m_r:
+                    self.variables[var_name] = m_r.group(1) if m_r.groups() else m_r.group(0)
 
         return {
             "method": method,

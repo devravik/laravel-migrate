@@ -264,6 +264,28 @@ def inspect_controller_actions(source_dir: Path) -> dict[str, Any]:
         views = sorted(set(re.findall(r"\bview\s*\(\s*['\"]([^'\"]+)['\"]", text)))
         inertia_pages = sorted(set(re.findall(r"(?:Inertia::render|inertia)\s*\(\s*['\"]([^'\"]+)['\"]", text)))
         has_downloads = bool(re.search(r"(?:response\s*\(\s*\)\s*->\s*(?:download|streamDownload)|Storage::(?:disk\([^)]*\)\s*->\s*)?download)\s*\(", text))
+        query_filters = sorted(
+            {
+                m_f.group(1) or m_f.group(2)
+                for m_f in re.finditer(
+                    r"\$request->(?:query|input|string|integer|boolean|filled|has)\s*\(\s*['\"]([a-zA-Z0-9_.-]+)['\"]|AllowedFilter::(?:exact|partial|scope|callback)?\s*\(\s*['\"]([a-zA-Z0-9_.-]+)['\"]",
+                    text,
+                )
+                if (m_f.group(1) or m_f.group(2)) not in ("page", "per_page", "_token", "_method")
+            }
+        )
+        allowed_sorts = sorted(
+            {
+                m_s.group(1) or m_s.group(2)
+                for m_s in re.finditer(
+                    r"->orderBy(?:Desc)?\s*\(\s*['\"]([a-zA-Z0-9_.-]+)['\"]|AllowedSort::field\s*\(\s*['\"]([a-zA-Z0-9_.-]+)['\"]",
+                    text,
+                )
+            }
+        )
+        eager_loads: set[str] = set()
+        for ew in re.finditer(r"->(?:with|load)\s*\(\s*(\[[^\]]+\]|['\"][^'\"]+['\"])\s*\)", text):
+            eager_loads.update(re.findall(r"['\"]([a-zA-Z0-9_.-]+)['\"]", ew.group(1)))
 
         # Inline $request->validate([...]) and Validator::make(..., [...])
         extracted_inline: dict[str, str] = {}
@@ -285,8 +307,12 @@ def inspect_controller_actions(source_dir: Path) -> dict[str, Any]:
             "views": views,
             "inertia_pages": inertia_pages,
             "has_downloads": has_downloads,
+            "query_filters": query_filters,
+            "allowed_sorts": allowed_sorts,
+            "eager_loads": sorted(eager_loads),
             "has_inline_validation": bool(extracted_inline),
             "uses_soft_deletes_queries": bool(re.search(r"(?:withTrashed|onlyTrashed|restore|forceDelete)", text)),
+            "has_restore_action": bool(re.search(r"function\s+restore\s*\(|->restore\s*\(", text)),
         }
     return {"controllers": actions_by_controller, "inline_request_rules": inline_rules}
 
@@ -491,6 +517,12 @@ def inspect_routes_static(
         r"Route::view\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]",
         re.IGNORECASE,
     )
+    route_redirect_re = re.compile(
+        r"Route::(redirect|permanentRedirect)\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"](?:\s*,\s*(\d+))?",
+        re.IGNORECASE,
+    )
+    route_fallback_re = re.compile(r"Route::fallback\s*\(", re.IGNORECASE)
+    route_resources_re = re.compile(r"Route::(resources|apiResources)\s*\(\s*\[", re.IGNORECASE)
 
     discovered: list[dict[str, Any]] = []
     for route_file in route_files:
@@ -505,21 +537,33 @@ def inspect_routes_static(
         base_prefix = "/api" if is_api else ""
         groups = _extract_group_blocks(text)
 
-        call_items: list[tuple[int, int, str, str, str | None]] = []
+        call_items: list[tuple[int, int, str, str, str | None, dict[str, Any]]] = []
         for match in ROUTE_CALL_RE.finditer(text):
             m_method, raw_uri = match.groups()
             if m_method.lower() == "match":
                 continue
-            call_items.append((match.start(), match.end(), m_method.lower(), raw_uri, None))
+            call_items.append((match.start(), match.end(), m_method.lower(), raw_uri, None, {}))
         for mm in route_match_re.finditer(text):
             verbs = [v.lower() for v in re.findall(r"['\"]([a-zA-Z]+)['\"]", mm.group(1))]
             for v in verbs or ["get"]:
-                call_items.append((mm.start(), mm.end(), v, mm.group(2), None))
+                call_items.append((mm.start(), mm.end(), v, mm.group(2), None, {}))
         for vm in route_view_re.finditer(text):
-            call_items.append((vm.start(), vm.end(), "get", vm.group(1), vm.group(2)))
+            call_items.append((vm.start(), vm.end(), "get", vm.group(1), vm.group(2), {}))
+        for rm in route_redirect_re.finditer(text):
+            r_kind, r_from, r_to, r_code = rm.groups()
+            sc = 301 if r_kind.lower() == "permanentredirect" else int(r_code or 302)
+            call_items.append((rm.start(), rm.end(), "get", r_from, None, {"route_kind": "redirect", "redirect_to": r_to, "status_code": sc}))
+        for fm in route_fallback_re.finditer(text):
+            call_items.append((fm.start(), fm.end(), "any", "/{fallback}", None, {"route_kind": "fallback"}))
+        for rms in route_resources_re.finditer(text):
+            r_kind = "apiresource" if rms.group(1).lower() == "apiresources" else "resource"
+            b_open = rms.end() - 1
+            b_end = _find_matching_bracket(text, b_open, "[", "]")
+            for pair_m in re.finditer(r"['\"]([^'\"]+)['\"]\s*=>\s*([A-Za-z0-9_\\]+)::class", text[b_open + 1 : b_end - 1]):
+                call_items.append((rms.start(), b_end, r_kind, pair_m.group(1), None, {"batch_controller": pair_m.group(2).split("\\")[-1]}))
         call_items.sort(key=lambda x: x[0])
 
-        for pos, end_pos, method_l, raw_uri, static_view in call_items:
+        for pos, end_pos, method_l, raw_uri, static_view, extra_meta in call_items:
             active_prefixes = [base_prefix] if base_prefix else []
             active_mw: list[str] = ["api"] if is_api else ["web"]
             group_ctrl = ""
@@ -569,6 +613,8 @@ def inspect_routes_static(
                 controller_hint = cm_res.group(1).split("\\")[-1]
             elif cm_group_act and group_ctrl:
                 controller_hint = f"{group_ctrl}@{cm_group_act.group(1)}"
+            elif extra_meta.get("batch_controller"):
+                controller_hint = str(extra_meta["batch_controller"])
 
             view_hint = static_view
             if not view_hint:
@@ -618,6 +664,12 @@ def inspect_routes_static(
                     entry["view"] = view_hint
                 if inertia_hint:
                     entry["inertia_component"] = inertia_hint
+                if extra_meta.get("route_kind"):
+                    entry["route_kind"] = extra_meta["route_kind"]
+                if extra_meta.get("redirect_to") is not None:
+                    entry["redirect_to"] = extra_meta["redirect_to"]
+                if extra_meta.get("status_code") is not None:
+                    entry["status_code"] = extra_meta["status_code"]
                 discovered.append(entry)
     return discovered
 
@@ -726,8 +778,11 @@ def inspect_api_resources(source_dir: Path) -> list[dict[str, Any]]:
     return resources
 
 
-def inspect_requests_and_policies(source_dir: Path) -> tuple[dict[str, Any], dict[str, list[str]], dict[str, Any]]:
+def inspect_requests_and_policies(
+    source_dir: Path,
+) -> tuple[dict[str, Any], dict[str, list[str]], dict[str, Any], dict[str, Any]]:
     request_rules: dict[str, Any] = {}
+    request_metadata: dict[str, Any] = {}
     for rel in _list_php_files(source_dir, "app/Http/Requests"):
         text = _read_text(source_dir / rel)
         parsed_rules: dict[str, str] = {}
@@ -740,6 +795,25 @@ def inspect_requests_and_policies(source_dir: Path) -> tuple[dict[str, Any], dic
             parsed_rules = {k: v.strip() for k, v in RULE_ENTRY_RE.findall(text)}
         if parsed_rules:
             request_rules[rel] = parsed_rules
+        custom_messages: dict[str, str] = {}
+        msg_m = re.search(r"function\s+messages\s*\([^)]*\)[^{]*\{.*?return\s*\[", text, re.DOTALL)
+        if msg_m:
+            m_open = msg_m.end() - 1
+            m_end = _find_matching_bracket(text, m_open, "[", "]")
+            custom_messages = _parse_php_rule_array_block(text[m_open + 1 : m_end - 1])
+        custom_attrs: dict[str, str] = {}
+        attr_m = re.search(r"function\s+attributes\s*\([^)]*\)[^{]*\{.*?return\s*\[", text, re.DOTALL)
+        if attr_m:
+            a_open = attr_m.end() - 1
+            a_end = _find_matching_bracket(text, a_open, "[", "]")
+            custom_attrs = _parse_php_rule_array_block(text[a_open + 1 : a_end - 1])
+        if custom_messages or custom_attrs or "prepareForValidation" in text or "function authorize" in text:
+            request_metadata[rel] = {
+                "messages": custom_messages,
+                "attributes": custom_attrs,
+                "has_prepare_for_validation": "prepareForValidation" in text,
+                "has_authorize": "function authorize" in text,
+            }
 
     policy_abilities: dict[str, list[str]] = {}
     for rel in _list_php_files(source_dir, "app/Policies"):
@@ -801,7 +875,7 @@ def inspect_requests_and_policies(source_dir: Path) -> tuple[dict[str, Any], dic
             "has_roles": ("HasRoles" in text or "HasPermissions" in text),
         }
 
-    return request_rules, policy_abilities, model_details
+    return request_rules, policy_abilities, model_details, request_metadata
 
 
 def inspect_console_and_schedules(source_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1240,11 +1314,30 @@ def inspect_config_frontend_and_queries(
             for k, v in re.findall(r"['\"]([^'\"]+)['\"]\s*=>\s*([^,\n\]]+)", kernel_text[am.end() : a_end - 1]):
                 kernel_aliases[k] = v.strip()
 
+    def _extract_cors_list(key_name: str) -> list[str]:
+        cm = re.search(rf"['\"]{re.escape(key_name)}['\"]\s*=>\s*\[", cors_text)
+        if not cm:
+            return []
+        c_end = _find_matching_bracket(cors_text, cm.end() - 1, "[", "]")
+        return re.findall(r"['\"]([^'\"]+)['\"]", cors_text[cm.end() : c_end - 1])
+
+    cors_supports_creds = bool(re.search(r"['\"]supports_credentials['\"]\s*=>\s*true\b", cors_text, re.IGNORECASE))
+    cors_policy = {
+        "configured": bool(cors_text),
+        "supports_credentials": cors_supports_creds,
+        "paths": _extract_cors_list("paths"),
+        "allowed_origins": _extract_cors_list("allowed_origins"),
+        "allowed_methods": _extract_cors_list("allowed_methods"),
+        "allowed_headers": _extract_cors_list("allowed_headers"),
+        "exposed_headers": _extract_cors_list("exposed_headers"),
+    }
+
     config_policies = {
         "auth_guards": _extract_array_keys(auth_text, "guards"),
         "queue_connections": _extract_array_keys(queue_text, "connections"),
         "cors_configured": bool(cors_text),
-        "cors_supports_credentials": "supports_credentials" in cors_text and "true" in cors_text.lower(),
+        "cors_supports_credentials": cors_supports_creds,
+        "cors_policy": cors_policy,
         "sanctum_stateful_configured": "stateful" in sanctum_text,
         "session_configured": bool(session_text),
         "external_services": services_configured,
@@ -1646,7 +1739,7 @@ def _parse_blueprint_operations(block: str) -> list[dict[str, Any]]:
             continue
 
         col_head_m = re.search(
-            r"\$table->(foreignId|foreignUuid|foreignUlid|uuid|ulid|string|char|text|tinyText|mediumText|longText|integer|bigInteger|mediumInteger|unsignedBigInteger|unsignedInteger|unsignedMediumInteger|unsignedSmallInteger|unsignedTinyInteger|smallInteger|tinyInteger|decimal|unsignedDecimal|float|double|boolean|json|jsonb|date|dateTime|time|timestamp|year|ipAddress|macAddress|binary|enum)\s*\(",
+            r"\$table->(foreignId|foreignUuid|foreignUlid|uuid|ulid|string|char|text|tinyText|mediumText|longText|integer|bigInteger|mediumInteger|unsignedBigInteger|unsignedInteger|unsignedMediumInteger|unsignedSmallInteger|unsignedTinyInteger|smallInteger|tinyInteger|decimal|unsignedDecimal|float|double|boolean|json|jsonb|dateTimeTz|dateTime|date|timestampTz|timestamp|time|year|ipAddress|macAddress|binary|enum)\s*\(",
             stmt,
         )
         if col_head_m:
@@ -1686,7 +1779,9 @@ def _parse_blueprint_operations(block: str) -> list[dict[str, Any]]:
                 "jsonb": "JSONB",
                 "date": "DATE",
                 "dateTime": "TIMESTAMP",
+                "dateTimeTz": "TIMESTAMP",
                 "timestamp": "TIMESTAMP",
+                "timestampTz": "TIMESTAMP",
                 "time": "TIME",
                 "year": "SMALLINT",
                 "ipAddress": "VARCHAR(45)",
@@ -2653,7 +2748,7 @@ def audit_laravel_app(
     else:
         routes, route_source = static_routes, "static"
     database = inspect_database(src)
-    request_rules, policy_abilities, model_details = inspect_requests_and_policies(src)
+    request_rules, policy_abilities, model_details, request_metadata = inspect_requests_and_policies(src)
     for c_rel, c_rules in (controller_info.get("inline_request_rules") or {}).items():
         request_rules.setdefault(c_rel, c_rules)
     resource_details = inspect_api_resources(src)
@@ -2688,6 +2783,7 @@ def audit_laravel_app(
         "controller_actions": controller_info.get("controllers") or {},
         "requests": _list_php_files(src, "app/Http/Requests"),
         "request_rules": request_rules,
+        "request_metadata": request_metadata,
         "resources": [r["file"] for r in resource_details],
         "resource_details": resource_details,
         "middleware": _list_php_files(src, "app/Http/Middleware"),
