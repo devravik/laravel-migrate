@@ -2232,7 +2232,8 @@ def generate_from_audit(
 
         runtime_caps = _extract_runtime_capabilities(inventory)
         sanctum_detected_flag = bool(((inventory.get("data_compatibility") or {}).get("auth_tokens") or {}).get("sanctum_detected"))
-        route_groups_meta = _collect_custom_and_redirect_routes(inventory, res_tables, sanctum_detected=sanctum_detected_flag)
+        sanctum_effective = bool(sanctum_detected_flag or sanctum_route_regs or go_rbac_route_groups or runtime_caps["has_rbac"])
+        route_groups_meta = _collect_custom_and_redirect_routes(inventory, res_tables, sanctum_detected=sanctum_effective)
         cors_creds, cors_origins = _extract_cors_settings(inventory)
         has_api_custom = bool(route_groups_meta["api_custom"])
         has_web_routes = bool(
@@ -2253,7 +2254,7 @@ def generate_from_audit(
             mod_name=mod_name,
         )
 
-        if sanctum_detected_flag or sanctum_route_regs or go_rbac_route_groups or runtime_caps["has_rbac"]:
+        if sanctum_effective:
             _emit_sanctum_go(_write)
             _emit_go_auth_handler(eff_tables, _write)
             auth_imp = f'\t"{mod_name}/handlers/auth"'
@@ -2281,15 +2282,27 @@ def generate_from_audit(
 
         if route_regs or sanctum_route_regs or go_rbac_route_groups or has_api_custom:
             if has_api_custom:
-                cust_imp = f'\t"{mod_name}/handlers/custom"'
-                if cust_imp not in route_imports:
-                    route_imports.append(cust_imp)
+                all_existing_go = (
+                    *route_regs,
+                    *sanctum_route_regs,
+                    *(ln for grp in go_rbac_route_groups.values() for ln in grp),
+                )
+                added_custom_go = False
                 for cr in route_groups_meta["api_custom"]:
                     c_uri = cr["clean_api_uri"].strip("/")
                     fn_c = "Custom" + _pascal_case(f"{cr['method']}_{re.sub(r'[^a-zA-Z0-9]+', '_', c_uri)}")
                     m_go = {"GET": "Get", "POST": "Post", "PUT": "Put", "PATCH": "Patch", "DELETE": "Delete"}.get(cr["method"], "Get")
+                    marker = f'.{m_go}("/{c_uri}",'
+                    if any(marker in ex for ex in all_existing_go):
+                        continue
                     tgt_list = sanctum_route_regs if cr["auth"] else route_regs
-                    tgt_list.append(f'\t__GRP__.{m_go}("/{c_uri}", custom.{fn_c})')
+                    line = f'\t__GRP__.{m_go}("/{c_uri}", custom.{fn_c})'
+                    tgt_list.append(line)
+                    all_existing_go = (*all_existing_go, line)
+                    added_custom_go = True
+                cust_imp = f'\t"{mod_name}/handlers/custom"'
+                if added_custom_go and cust_imp not in route_imports:
+                    route_imports.append(cust_imp)
 
             pub_regs = [r.replace("__GRP__", "api") for r in route_regs]
             prot_regs = [r.replace("__GRP__", "authAPI") for r in sanctum_route_regs]
@@ -3100,7 +3113,8 @@ def generate_from_audit(
 
         runtime_caps_rs = _extract_runtime_capabilities(inventory)
         sanctum_detected_rs = bool(((inventory.get("data_compatibility") or {}).get("auth_tokens") or {}).get("sanctum_detected"))
-        route_groups_rs = _collect_custom_and_redirect_routes(inventory, res_tables, sanctum_detected=sanctum_detected_rs)
+        sanctum_effective_rs = bool(sanctum_detected_rs or r_sanctum_route_regs or r_rbac_route_groups or runtime_caps_rs["has_rbac"])
+        route_groups_rs = _collect_custom_and_redirect_routes(inventory, res_tables, sanctum_detected=sanctum_effective_rs)
         cors_creds_rs, cors_origins_rs = _extract_cors_settings(inventory)
         has_api_custom_rs = bool(route_groups_rs["api_custom"])
         has_web_routes_rs = bool(
@@ -3178,14 +3192,26 @@ def generate_from_audit(
 
         if r_route_regs or r_sanctum_route_regs or r_rbac_route_groups or has_api_custom_rs:
             if has_api_custom_rs:
-                if "use crate::http::handlers::custom;" not in r_route_imports:
-                    r_route_imports.append("use crate::http::handlers::custom;")
+                all_existing_rs = (
+                    *r_route_regs,
+                    *r_sanctum_route_regs,
+                    *(ln for grp in r_rbac_route_groups.values() for ln in grp),
+                )
+                added_custom_rs = False
                 for cr in route_groups_rs["api_custom"]:
                     c_uri = cr["clean_api_uri"].strip("/")
                     fn_c = re.sub(r"[^a-z0-9_]+", "_", f"custom_{cr['method'].lower()}_{c_uri}").strip("_")
                     m_rs = {"GET": "get", "POST": "post", "PUT": "put", "PATCH": "patch", "DELETE": "delete"}.get(cr["method"], "get")
+                    marker = f'route.{m_rs}("/{c_uri}",'
+                    if any(marker in ex for ex in all_existing_rs):
+                        continue
                     tgt_list = r_sanctum_route_regs if cr["auth"] else r_route_regs
-                    tgt_list.append(f'        route.{m_rs}("/{c_uri}", custom::{fn_c});')
+                    line = f'        route.{m_rs}("/{c_uri}", custom::{fn_c});'
+                    tgt_list.append(line)
+                    all_existing_rs = (*all_existing_rs, line)
+                    added_custom_rs = True
+                if added_custom_rs and "use crate::http::handlers::custom;" not in r_route_imports:
+                    r_route_imports.append("use crate::http::handlers::custom;")
 
             r_mw_import: list[str] = []
             if r_sanctum_route_regs or r_rbac_route_groups:

@@ -284,6 +284,11 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                         go_mod_name = line.split()[1].strip()
                         break
                 gen_api_go = (go_app / "routes" / "laravel_migrate_generated.go").read_text(encoding="utf-8")
+                gen_api_go = "\n".join(
+                    ln
+                    for ln in gen_api_go.splitlines()
+                    if '"/files"' not in ln and '"/files/signed"' not in ln
+                ) + "\n"
                 add_imps = [f'"{go_mod_name}/handlers/files"', f'"{go_mod_name}/handlers/orders"']
                 if f'"{go_mod_name}/handlers/webhooks"' not in gen_api_go:
                     add_imps.append(f'"{go_mod_name}/handlers/webhooks"')
@@ -307,6 +312,8 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                     'api.Get("/orders", orders.Index)',
                     "\n\t".join(extra_go_routes),
                 )
+                if "custom." not in gen_api_go:
+                    gen_api_go = gen_api_go.replace(f'\t"{go_mod_name}/handlers/custom"\n', "")
                 (go_app / "routes" / "laravel_migrate_generated.go").write_text(gen_api_go, encoding="utf-8")
 
                 # Rust native files + signed URL + HMAC webhook handlers
@@ -482,6 +489,11 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                         rs_h_mod = rs_h_mod.rstrip() + f"\n{mod_decl}\n"
                 (rust_app / "src" / "http" / "handlers" / "mod.rs").write_text(rs_h_mod, encoding="utf-8")
                 rs_api = (rust_app / "src" / "routes" / "api.rs").read_text(encoding="utf-8")
+                rs_api = "\n".join(
+                    ln
+                    for ln in rs_api.splitlines()
+                    if '"/files"' not in ln and '"/files/signed"' not in ln
+                ) + "\n"
                 rs_api = rs_api.replace("use crate::http::handlers::webhooks;\n", "")
                 rs_api = rs_api.replace(
                     "use crate::http::handlers::orders;",
@@ -503,6 +515,8 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                     'route.get("/orders", orders::index);',
                     "\n        ".join(extra_rs_routes),
                 )
+                if "custom::" not in rs_api:
+                    rs_api = rs_api.replace("use crate::http::handlers::custom;\n", "")
                 (rust_app / "src" / "routes" / "api.rs").write_text(rs_api, encoding="utf-8")
 
                 # 4. Run native Go & Rust Postgres migrations + native feature tests
