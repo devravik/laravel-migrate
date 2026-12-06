@@ -45,14 +45,32 @@ def classify_spdx(license_str: str | None) -> str:
     """Categorize an SPDX license expression into permissive/weak_copyleft/copyleft/unknown."""
     if not license_str:
         return "unknown"
-    tokens = {tok.strip() for tok in license_str.replace("(", "").replace(")", "").replace("/", " OR ").split() if tok not in {"OR", "AND", "WITH"}}
-    if tokens & PERMISSIVE_SPDX:
+    norm = str(license_str).replace("(", " ").replace(")", " ").replace("/", " OR ")
+    # Disjunctive OR branches satisfy license if any alternative is permissive;
+    # conjunctive AND branches satisfy permissive only if every required branch is permissive.
+    or_branches = [b.strip() for b in norm.split(" OR ") if b.strip()]
+    branch_cats: list[str] = []
+    for branch in or_branches:
+        tokens = {tok.strip() for tok in branch.split(" AND ") for tok in tok.split() if tok.strip() and tok.strip() not in {"AND", "WITH", "OR"}}
+        if not tokens:
+            continue
+        if any("GPL" in tok or "AGPL" in tok for tok in tokens):
+            branch_cats.append("copyleft")
+        elif tokens & WEAK_COPYLEFT_SPDX and (tokens <= (PERMISSIVE_SPDX | WEAK_COPYLEFT_SPDX)):
+            branch_cats.append("weak_copyleft")
+        elif tokens <= PERMISSIVE_SPDX:
+            branch_cats.append("permissive")
+        else:
+            branch_cats.append("custom_or_review")
+    if "permissive" in branch_cats:
         return "permissive"
-    if tokens & WEAK_COPYLEFT_SPDX:
+    if "weak_copyleft" in branch_cats:
         return "weak_copyleft"
-    if any("GPL" in tok or "AGPL" in tok for tok in tokens):
+    if "copyleft" in branch_cats:
         return "copyleft"
-    return "custom_or_review"
+    if branch_cats:
+        return branch_cats[0]
+    return "unknown"
 
 
 def verify_license(
@@ -67,7 +85,8 @@ def verify_license(
 ) -> dict[str, Any]:
     """Resolve license evidence across registry metadata, GitHub, and ClearlyDefined."""
     lic = registry_meta.get("license")
-    source = "crates.io" if lic else None
+    default_reg_src = "crates.io" if registry == "rust" else ("pkg.go.dev" if registry == "go" else registry)
+    source = default_reg_src if lic else None
     if not lic and github_meta.get("license_spdx"):
         lic = github_meta["license_spdx"]
         source = "github"

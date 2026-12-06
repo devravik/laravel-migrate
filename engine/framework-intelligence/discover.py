@@ -37,8 +37,8 @@ def _read_text(path: Path) -> str:
 
 
 def parse_skill_frontmatter(skill_md: Path) -> dict[str, str]:
-    text = _read_text(skill_md)
-    match = re.match(r"^---\s*\n(.*?)\n---\s*\n", text, re.DOTALL)
+    text = _read_text(skill_md).replace("\r\n", "\n").replace("\r", "\n")
+    match = re.match(r"^---\s*\n(.*?)\n---\s*(?:\n|$)", text, re.DOTALL)
     if not match:
         return {"name": skill_md.parent.name, "description": ""}
 
@@ -55,8 +55,12 @@ def parse_skill_frontmatter(skill_md: Path) -> dict[str, str]:
             if raw not in (">-", ">", "|", "|-", ""):
                 desc_lines.append(raw.strip("\"'"))
             capture_desc = True
-        elif capture_desc and (line.startswith("  ") or line.startswith("\t")):
-            desc_lines.append(line.strip())
+        elif capture_desc and (line.startswith("  ") or line.startswith("\t") or line.lstrip().startswith("- ")):
+            item = line.strip()
+            if item.startswith("- "):
+                item = item[2:].strip().strip("\"'")
+            if item:
+                desc_lines.append(item)
         elif re.match(r"^[a-zA-Z0-9_-]+:", line):
             capture_desc = False
 
@@ -70,19 +74,36 @@ def extract_version_info(target_dir: Path, kind: str, workspace: Path | None = N
     if kind == "go":
         go_mod = target_dir / "go.mod"
         mod_text = _read_text(go_mod)
-        go_ver_match = re.search(r"^go\s+([^\s]+)", mod_text, re.MULTILINE)
+        go_ver_match = re.search(r"^\s*go\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)", mod_text, re.MULTILINE)
+        tc_ver_match = re.search(r"^\s*toolchain\s+go([0-9]+\.[0-9]+(?:\.[0-9]+)?)", mod_text, re.MULTILINE)
+        lang_ver = go_ver_match.group(1) if go_ver_match else None
+        tc_ver = tc_ver_match.group(1) if tc_ver_match else lang_ver
         laravel_deps: list[dict[str, str]] = []
-        for line in mod_text.splitlines():
-            stripped = line.strip()
-            if "laravel" in stripped.lower() and not stripped.startswith("module "):
-                if stripped.startswith("require "):
-                    stripped = stripped[len("require "):].strip()
-                parts = stripped.split()
-                if len(parts) >= 2 and not parts[0].startswith("("):
-                    laravel_deps.append({"module": parts[0], "version": parts[1]})
+        block_kind = ""
+        for raw_line in mod_text.splitlines():
+            code_part = raw_line.split("//", 1)[0].strip()
+            if not code_part:
+                continue
+            if code_part.endswith("("):
+                head = code_part[:-1].strip()
+                block_kind = head
+                continue
+            if code_part == ")":
+                block_kind = ""
+                continue
+            if block_kind in ("replace", "exclude", "retract") or code_part.startswith(("replace ", "exclude ", "retract ", "module ", "go ", "toolchain ")):
+                continue
+            if "laravel" not in code_part.lower():
+                continue
+            if code_part.startswith("require "):
+                code_part = code_part[len("require "):].strip()
+            parts = code_part.split()
+            if len(parts) >= 2 and not parts[0].startswith("("):
+                laravel_deps.append({"module": parts[0], "version": parts[1]})
         return {
             "framework": "laravel-go",
-            "language_version": go_ver_match.group(1) if go_ver_match else None,
+            "language_version": lang_ver,
+            "toolchain_version": tc_ver,
             "manifest": "go.mod" if go_mod.is_file() else None,
             "has_lockfile": (target_dir / "go.sum").is_file(),
             "framework_packages": laravel_deps,
@@ -94,28 +115,68 @@ def extract_version_info(target_dir: Path, kind: str, workspace: Path | None = N
         laravel_deps = []
         edition = None
         msrv = None
+        tc_channel = None
+        toml_error = None
+        for rt_name in ("rust-toolchain.toml", "rust-toolchain"):
+            rt_path = target_dir / rt_name
+            if rt_path.is_file():
+                rt_text = _read_text(rt_path)
+                m = re.search(r'channel\s*=\s*["\']([^"\']+)["\']', rt_text)
+                if m:
+                    tc_channel = m.group(1)
+                    break
+                first = next((ln.strip() for ln in rt_text.splitlines() if ln.strip() and not ln.strip().startswith("#")), None)
+                if first and "[" not in first:
+                    tc_channel = first
+                    break
         try:
-            parsed = tomllib.loads(cargo_text)
-            pkg = parsed.get("package", {})
-            edition = pkg.get("edition")
-            msrv = pkg.get("rust-version")
-            deps = parsed.get("dependencies", {})
-            if isinstance(deps, dict):
+            parsed = tomllib.loads(cargo_text) if cargo_text.strip() else {}
+            pkg = parsed.get("package") or {}
+            ws_pkg = (parsed.get("workspace") or {}).get("package") or {}
+            edition = pkg.get("edition") or ws_pkg.get("edition")
+            msrv = pkg.get("rust-version") or ws_pkg.get("rust-version")
+            dep_tables: list[dict[str, Any]] = []
+            for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                if isinstance(parsed.get(key), dict):
+                    dep_tables.append(parsed[key])
+            ws_deps = (parsed.get("workspace") or {}).get("dependencies")
+            if isinstance(ws_deps, dict):
+                dep_tables.append(ws_deps)
+            target_tbl = parsed.get("target")
+            if isinstance(target_tbl, dict):
+                for cfg_tbl in target_tbl.values():
+                    if isinstance(cfg_tbl, dict):
+                        for key in ("dependencies", "dev-dependencies"):
+                            if isinstance(cfg_tbl.get(key), dict):
+                                dep_tables.append(cfg_tbl[key])
+            seen_crates: set[str] = set()
+            for deps in dep_tables:
                 for name, spec in deps.items():
+                    if name in seen_crates:
+                        continue
                     if "laravel" in name.lower() or "laravel" in str(spec).lower():
-                        ver = spec if isinstance(spec, str) else spec.get("version") or spec.get("git") or str(spec)
+                        ver = spec if isinstance(spec, str) else spec.get("version") or spec.get("git") or spec.get("path") or str(spec)
                         laravel_deps.append({"crate": name, "spec": str(ver)})
-        except tomllib.TOMLDecodeError:
-            pass
+                        seen_crates.add(name)
+        except tomllib.TOMLDecodeError as exc:
+            toml_error = str(exc)
 
-        return {
+        tc_ver = None
+        if tc_channel:
+            m_ver = re.search(r"(\d+\.\d+(?:\.\d+)?)", str(tc_channel))
+            tc_ver = m_ver.group(1) if m_ver else str(tc_channel)
+        out_rs: dict[str, Any] = {
             "framework": "laravel-rust",
             "language_edition": edition,
-            "language_version": msrv,
+            "language_version": msrv or tc_ver,
+            "toolchain_version": tc_ver or msrv,
             "manifest": "Cargo.toml" if cargo_toml.is_file() else None,
             "has_lockfile": (target_dir / "Cargo.lock").is_file(),
             "framework_packages": laravel_deps,
         }
+        if toml_error:
+            out_rs["toml_error"] = toml_error
+        return out_rs
 
     profile = get_target_profile(kind, workspace=workspace) or {"framework": f"laravel-{kind}", "manifest_files": [], "lockfiles": []}
     manifests = [m for m in (profile.get("manifest_files") or []) if (target_dir / m).is_file()]
@@ -129,14 +190,22 @@ def extract_version_info(target_dir: Path, kind: str, workspace: Path | None = N
 
 
 def discover_skills(target_dir: Path) -> dict[str, Any]:
-    skills_root = target_dir / ".agents" / "skills"
+    skill_roots = [
+        target_dir / ".agents" / "skills",
+        target_dir / ".claude" / "skills",
+        target_dir / ".gemini" / "skills",
+    ]
     discovered: list[dict[str, Any]] = []
+    seen_dirs: set[str] = set()
     area_map: dict[str, list[str]] = {area: [] for area in AREA_SKILL_HINTS}
 
-    if skills_root.is_dir():
+    for skills_root in skill_roots:
+        if not skills_root.is_dir():
+            continue
         for entry in sorted(skills_root.iterdir(), key=lambda p: p.name):
             skill_md = entry / "SKILL.md"
-            if entry.is_dir() and skill_md.is_file():
+            if entry.is_dir() and skill_md.is_file() and entry.name not in seen_dirs:
+                seen_dirs.add(entry.name)
                 meta = parse_skill_frontmatter(skill_md)
                 refs = sorted(
                     p.relative_to(entry).as_posix()
@@ -157,11 +226,31 @@ def discover_skills(target_dir: Path) -> dict[str, Any]:
                         area_map[area].append(meta["name"])
 
     return {
-        "skills_directory_present": skills_root.is_dir(),
+        "skills_directory_present": any(r.is_dir() for r in skill_roots),
         "count": len(discovered),
         "skills": discovered,
         "area_mapping": area_map,
     }
+
+
+_NEGATIVE_CMD_LINE_RE = re.compile(r"\b(?:avoid|never|do\s+not|don't|instead\s+of|deprecated)\b", re.IGNORECASE)
+_PLACEHOLDER_CMD_RE = re.compile(r"<[A-Za-z0-9_|-]+>")
+
+
+def _is_safe_validation_command(cmd: str, cmd_prefixes: tuple[str, ...]) -> bool:
+    s = " ".join(cmd.strip().split())
+    if not s or _PLACEHOLDER_CMD_RE.search(s):
+        return False
+    if not any(s.startswith(pfx) for pfx in cmd_prefixes):
+        return False
+    # Reject mutating formatter / scaffold invocations accidentally extracted from docs
+    if s.startswith("gofmt ") and "-l" not in s:
+        return False
+    if s.startswith("cargo fmt") and "--check" not in s:
+        return False
+    if s.startswith("laravel ") and ("make:" in s or "new " in s):
+        return False
+    return True
 
 
 def extract_commands_and_docs(
@@ -169,28 +258,58 @@ def extract_commands_and_docs(
     agents_text: str,
     command_prefixes: tuple[str, ...] | list[str] | None = None,
 ) -> tuple[list[str], list[str]]:
-    doc_refs = sorted(
-        set(
-            re.findall(
-                r"(?:docs/[A-Za-z0-9_./-]+\.md|\.agents/skills/[A-Za-z0-9_./-]+|https?://[^\s)\]>]+)",
-                agents_text,
-            )
+    extra_texts = [agents_text]
+    for extra_name in ("CLAUDE.md", "GEMINI.md"):
+        ep = target_dir / extra_name
+        if ep.is_file():
+            extra_texts.append(_read_text(ep))
+    combined_doc_text = "\n".join(extra_texts)
+    found_docs = set(
+        re.findall(
+            r"(?:docs/[A-Za-z0-9_./-]+\.md|\.agents/skills/[A-Za-z0-9_./-]+|https?://[^\s)\]>]+)",
+            combined_doc_text,
         )
     )
+    docs_dir = target_dir / "docs"
+    if docs_dir.is_dir():
+        for md_file in sorted(docs_dir.rglob("*.md")):
+            found_docs.add(md_file.relative_to(target_dir).as_posix())
+    doc_refs = sorted(found_docs)
+
     commands: list[str] = []
-    cmd_prefixes = tuple(command_prefixes) if command_prefixes else ("go test", "go vet", "gofmt", "cargo test", "cargo clippy", "cargo fmt", "npm run", "laravel ")
+    default_prefixes = (
+        "go test",
+        "go vet",
+        "go build",
+        "gofmt -l",
+        "golangci-lint",
+        "cargo test",
+        "cargo clippy",
+        "cargo check",
+        "cargo build",
+        "cargo fmt --check",
+        "npm run",
+        "pnpm ",
+        "yarn ",
+        "bun ",
+        "make ",
+        "laravel ",
+    )
+    cmd_prefixes = tuple(command_prefixes) if command_prefixes else default_prefixes
     for line in agents_text.splitlines():
+        if _NEGATIVE_CMD_LINE_RE.search(line):
+            continue
         snippets = re.findall(r"`([^`]+)`", line)
         matched = False
         for snip in snippets:
             s = snip.strip()
-            if any(s.startswith(pfx) for pfx in cmd_prefixes):
+            if _is_safe_validation_command(s, cmd_prefixes):
                 if s not in commands:
                     commands.append(s)
                 matched = True
         if not matched:
             stripped = line.strip().strip("`")
-            if any(stripped.startswith(pfx) for pfx in cmd_prefixes) and stripped not in commands:
+            if _is_safe_validation_command(stripped, cmd_prefixes) and stripped not in commands:
                 commands.append(stripped)
     return doc_refs, commands
 
@@ -217,13 +336,21 @@ def discover_framework_intelligence(
     )
 
     default_commands = list(commands) if commands else list(profile.get("default_validation_commands") or [])
-    if (target / "package.json").is_file():
-        for npm_cmd in ("npm run types:check", "npm run check", "npm run build"):
-            if npm_cmd not in default_commands:
-                default_commands.append(npm_cmd)
+    pkg_json_path = target / "package.json"
+    if pkg_json_path.is_file():
+        try:
+            scripts = (json.loads(_read_text(pkg_json_path))).get("scripts") or {}
+        except json.JSONDecodeError:
+            scripts = {}
+        if isinstance(scripts, dict):
+            for script_name in ("types:check", "check", "build"):
+                npm_cmd = f"npm run {script_name}"
+                if script_name in scripts and npm_cmd not in default_commands:
+                    default_commands.append(npm_cmd)
 
     api_capabilities = {
         "framework": profile.get("framework", f"laravel-{kind}"),
+        "toolchain_version": version_info.get("toolchain_version") or version_info.get("language_version"),
         "target_path": str(target),
         "agents_md_present": agents_md_path.is_file(),
         "skills_discovered": [s["name"] for s in skills_index["skills"]],

@@ -85,10 +85,19 @@ def check_php_independence(target_dir: Path) -> dict[str, Any]:
     }
 
 
-def _run_gate(cmd: list[str], cwd: Path) -> dict[str, Any]:
+def _run_gate(cmd: list[str], cwd: Path, *, timeout: int = 180) -> dict[str, Any]:
     if shutil.which(cmd[0]) is None:
         return {"command": " ".join(cmd), "status": "blocked", "reason": f"{cmd[0]} not installed"}
-    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "command": " ".join(cmd),
+            "status": "failed",
+            "exit_code": 124,
+            "stdout": (exc.stdout or "")[-2000:] if isinstance(exc.stdout, str) else "",
+            "stderr": f"Gate timed out after {timeout}s",
+        }
     return {
         "command": " ".join(cmd),
         "status": "passed" if proc.returncode == 0 else "failed",
@@ -96,6 +105,26 @@ def _run_gate(cmd: list[str], cwd: Path) -> dict[str, Any]:
         "stdout": proc.stdout[-2000:],
         "stderr": proc.stderr[-2000:],
     }
+
+
+def _is_allowed_gate_argv(argv: list[str], kind: str) -> bool:
+    if not argv:
+        return False
+    joined = " ".join(argv)
+    if re.search(r"[;&|`$><]", joined):
+        return False
+    allowed_bins = {
+        "go": {"go", "gofmt", "golangci-lint", "staticcheck"},
+        "rust": {"cargo", "rustfmt", "rustc"},
+    }.get(kind, {argv[0]})
+    allowed_bins = allowed_bins | {"npm", "pnpm", "yarn", "bun", "make", "laravel"}
+    if argv[0] not in allowed_bins:
+        return False
+    if argv[0] == "gofmt" and "-w" in argv[1:]:
+        return False
+    if argv[:2] == ["cargo", "fmt"] and "--check" not in argv[2:]:
+        return False
+    return True
 
 
 def _run_shell_or_argv_gate(cmd: list[str], cwd: Path, *, mode: str = "exit_zero") -> dict[str, Any]:
@@ -131,8 +160,16 @@ def run_native_quality_gates(
     if intel_candidate is not None and intel_candidate.is_file():
         try:
             intel = json.loads(intel_candidate.read_text(encoding="utf-8"))
-            # Only prefer commands extracted directly from target AGENTS.md when non-empty
-            discovered_cmds = [str(c) for c in (intel.get("detected_commands") or []) if str(c).strip()]
+            for raw_cmd in intel.get("detected_commands") or []:
+                s = str(raw_cmd).strip()
+                if not s:
+                    continue
+                try:
+                    argv = shlex.split(s)
+                except ValueError:
+                    continue
+                if _is_allowed_gate_argv(argv, kind):
+                    discovered_cmds.append(s)
         except (OSError, json.JSONDecodeError):
             discovered_cmds = []
 
@@ -159,9 +196,18 @@ def run_native_quality_gates(
             scripts = (json.loads(pkg_json.read_text(encoding="utf-8"))).get("scripts") or {}
         except (OSError, json.JSONDecodeError):
             scripts = {}
+        pm = (
+            "pnpm"
+            if (root / "pnpm-lock.yaml").is_file() and shutil.which("pnpm")
+            else (
+                "yarn"
+                if (root / "yarn.lock").is_file() and shutil.which("yarn")
+                else ("bun" if ((root / "bun.lock").is_file() or (root / "bun.lockb").is_file()) and shutil.which("bun") else "npm")
+            )
+        )
         for script_name in ("types:check", "check", "build"):
             if script_name in scripts:
-                gates.append(_run_gate(["npm", "run", script_name], root))
+                gates.append(_run_gate([pm, "run", script_name], root))
 
     statuses = {g["status"] for g in gates}
     if not gates:

@@ -32,11 +32,16 @@ jobs:
           "test_toolchain_*"
           test_e2e_real_laravel_migration
 
-      - name: Check Bash script syntax
-        run: bash -n scripts/*.sh
+      - name: Check Bash script syntax & CLI help contracts
+        run: |
+          bash -n scripts/*.sh
+          python3 engine/checkpoint-manager/state_manager.py --help >/dev/null
+          python3 engine/source-analysis/audit_laravel.py --help >/dev/null
+          python3 engine/migration-planner/planner.py --help >/dev/null
+          python3 engine/reporting/parity_report.py --help >/dev/null
 
       - name: Check Python script syntax
-        run: python3 -m compileall -q engine hooks tests scripts
+        run: python3 -m compileall -q engine hooks tests scripts hermes
 
   go-framework:
     runs-on: ubuntu-latest
@@ -60,6 +65,9 @@ jobs:
         with:
           go-version: "1.25"
           cache: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Install Laravel CLI for live Go scaffold compilation
         run: |
@@ -162,6 +170,9 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install PostgreSQL client & Laravel CLI
         run: |
           echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
@@ -219,6 +230,9 @@ jobs:
         with:
           go-version: "1.25"
           cache: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Install MySQL client & Laravel CLI
         run: |

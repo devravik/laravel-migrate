@@ -2,11 +2,11 @@
   "laravel-migrate-safety-guard": {
     "PreToolUse": [
       {
-        "matcher": "run_command|write_file|edit_file",
+        "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_shell_command",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./hooks/scripts/safety-guard.py --runtime antigravity",
+            "command": "sh -c 'for p in \"${ANTIGRAVITY_PLUGIN_ROOT:-}/hooks/scripts/safety-guard.py\" \"${LARAVEL_MIGRATE_ROOT:-}/hooks/scripts/safety-guard.py\" \"./hooks/scripts/safety-guard.py\" \"${HOME}/.gemini/config/plugins/laravel-migrate/hooks/scripts/safety-guard.py\" \"${HOME}/.local/share/laravel-migrate/hooks/scripts/safety-guard.py\"; do [ -f \"$p\" ] && exec python3 \"$p\" --runtime antigravity; done; echo \"{\\\"decision\\\":\\\"deny\\\",\\\"reason\\\":\\\"Blocked: laravel-migrate safety-guard.py not found (fail-closed)\\\"}\"'",
             "timeout": 10
           }
         ]

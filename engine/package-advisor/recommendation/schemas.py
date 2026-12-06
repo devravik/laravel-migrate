@@ -57,6 +57,14 @@ def build_candidate_evaluation(
     }
 
 
+def _score_candidate(cand: dict[str, Any]) -> tuple[int, int, int]:
+    st_rank = 2 if cand.get("verification_status") == "verified" else (1 if cand.get("verification_status") == "partially_verified" else 0)
+    rubric = cand.get("criteria_rubric") or {}
+    v_cnt = sum(1 for v in rubric.values() if v == "verified")
+    stars_or_dls = int(((cand.get("maintenance") or {}).get("stars") or 0) or 0)
+    return (st_rank, v_cnt, stars_or_dls)
+
+
 def choose_recommendation_order(
     *,
     package: str,
@@ -65,6 +73,7 @@ def choose_recommendation_order(
     rust_candidates: list[dict[str, Any]] | None = None,
     ecosystem_candidates: dict[str, list[dict[str, Any]]] | None = None,
     llm_rationale: dict[str, Any] | None = None,
+    primary_ecosystem: str | None = None,
 ) -> tuple[str, dict[str, Any], list[dict[str, Any]], str]:
     """Evaluate options in strict order: framework -> verified library -> stdlib -> sidecar -> boundary -> defer."""
     pref = capabilities.get("preferred_tier", "defer_or_unsupported")
@@ -74,10 +83,15 @@ def choose_recommendation_order(
     if rust_candidates is not None:
         all_by_eco.setdefault("rust", rust_candidates)
 
+    eval_ecos = [primary_ecosystem] if (primary_ecosystem and primary_ecosystem in all_by_eco) else list(all_by_eco.keys())
     verified_all: list[dict[str, Any]] = []
     top_names: list[str] = []
-    for eco in all_by_eco:
-        eco_verified = [c for c in all_by_eco[eco] if c.get("verification_status") in ("verified", "partially_verified")]
+    for eco in eval_ecos:
+        eco_verified = sorted(
+            [c for c in all_by_eco[eco] if c.get("verification_status") in ("verified", "partially_verified")],
+            key=_score_candidate,
+            reverse=True,
+        )
         verified_all.extend(eco_verified)
         if eco_verified:
             top_names.append(str(eco_verified[0]["package"]))

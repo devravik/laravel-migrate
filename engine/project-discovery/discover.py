@@ -102,10 +102,10 @@ def detect_laravel_php(directory: Path) -> dict[str, Any] | None:
         return None
 
     require = composer.get("require", {})
-    if not isinstance(require, dict) or "laravel/framework" not in require:
+    if not isinstance(require, dict) or ("laravel/framework" not in require and "laravel/lumen-framework" not in require):
         return None
 
-    signals = ["composer.json(laravel/framework)"]
+    signals = ["composer.json(laravel/framework)" if "laravel/framework" in require else "composer.json(laravel/lumen-framework)"]
     for rel in ("artisan", "bootstrap", "routes", "app", "database", "config"):
         if (directory / rel).exists():
             signals.append(rel)
@@ -114,7 +114,7 @@ def detect_laravel_php(directory: Path) -> dict[str, Any] | None:
     lock_data = _read_json(directory / "composer.lock")
     if isinstance(lock_data, dict):
         for pkg in lock_data.get("packages", []):
-            if isinstance(pkg, dict) and pkg.get("name") == "laravel/framework":
+            if isinstance(pkg, dict) and pkg.get("name") in ("laravel/framework", "laravel/lumen-framework"):
                 locked_version = pkg.get("version")
                 break
 
@@ -129,6 +129,7 @@ def detect_laravel_php(directory: Path) -> dict[str, Any] | None:
             "@inertiajs/react",
             "@inertiajs/vue3",
             "@inertiajs/svelte",
+            "@inertiajs/inertia",
             "react",
             "vue",
             "svelte",
@@ -139,13 +140,15 @@ def detect_laravel_php(directory: Path) -> dict[str, Any] | None:
                 frontend_stack.append(dep)
     if any(k.startswith("livewire/") for k in require):
         frontend_stack.append("livewire")
+    if "filament/filament" in require:
+        frontend_stack.append("filament")
 
     return {
         "kind": "laravel-php",
         "path": str(directory.resolve()),
         "name": directory.name,
         "php_constraint": require.get("php"),
-        "laravel_constraint": require.get("laravel/framework"),
+        "laravel_constraint": require.get("laravel/framework") or require.get("laravel/lumen-framework"),
         "laravel_locked_version": locked_version,
         "has_artisan": (directory / "artisan").is_file(),
         "frontend_stack": sorted(set(frontend_stack)),
@@ -160,8 +163,14 @@ def detect_laravel_go(directory: Path) -> dict[str, Any] | None:
         return None
 
     go_mod_text = _read_text(go_mod)
+    non_module_lines = "\n".join(
+        ln for ln in go_mod_text.splitlines() if not ln.strip().startswith(("module ", "//"))
+    )
     has_laravel_mod = bool(
-        re.search(r"(go\.laravel\.com|github\.com/laravel/go|laravel\.build/|\blaravel\b)", go_mod_text)
+        re.search(
+            r"(?:^|\s)(?:go\.laravel\.com(?:/[^\s]+)?|github\.com/laravel/[^\s]+|laravel\.build/[^\s]+)",
+            non_module_lines,
+        )
     )
     has_bootstrap = (directory / "bootstrap" / "app.go").is_file()
     agents_md = directory / "AGENTS.md"
@@ -209,12 +218,17 @@ def detect_laravel_rust(directory: Path) -> dict[str, Any] | None:
     has_laravel_crate = False
     try:
         parsed = tomllib.loads(cargo_text)
-        deps = parsed.get("dependencies", {})
-        if isinstance(deps, dict):
-            has_laravel_crate = any(
+        dep_tables = [parsed.get("dependencies", {})]
+        ws_deps = (parsed.get("workspace") or {}).get("dependencies")
+        if isinstance(ws_deps, dict):
+            dep_tables.append(ws_deps)
+        for deps in dep_tables:
+            if isinstance(deps, dict) and any(
                 k == "laravel" or k.startswith("laravel-") or "laravel/rust" in str(v)
                 for k, v in deps.items()
-            )
+            ):
+                has_laravel_crate = True
+                break
     except tomllib.TOMLDecodeError:
         has_laravel_crate = "laravel" in cargo_text.lower()
 
@@ -283,13 +297,27 @@ def detect_custom_target(directory: Path, kind: str, profile: dict[str, Any]) ->
 
 
 def discover_workspace(workspace: Path) -> dict[str, Any]:
-    """Discover Laravel PHP sources and verified Go/Rust/registered targets in workspace."""
+    """Discover Laravel PHP sources and verified Go/Rust/registered targets in workspace, sibling app-root, and monorepo subdirs."""
     root = workspace.resolve()
     candidates: list[Path] = [root]
+    seen_dirs: set[Path] = {root}
+
+    def _add_candidate(p: Path) -> None:
+        rp = p.resolve()
+        if rp not in seen_dirs and p.is_dir() and p.name not in IGNORED_DIRS and not p.name.startswith("."):
+            seen_dirs.add(rp)
+            candidates.append(p)
+
     if root.is_dir():
         for entry in sorted(root.iterdir(), key=lambda p: p.name):
-            if entry.is_dir() and entry.name not in IGNORED_DIRS and not entry.name.startswith("."):
-                candidates.append(entry)
+            _add_candidate(entry)
+            if entry.is_dir() and entry.name in ("apps", "services", "packages") and entry.name not in IGNORED_DIRS:
+                for sub_entry in sorted(entry.iterdir(), key=lambda p: p.name):
+                    _add_candidate(sub_entry)
+    # In app-root execution mode (root itself is a PHP app), also scan sibling directories in root.parent
+    if detect_laravel_php(root) and root.parent.is_dir():
+        for sib in sorted(root.parent.iterdir(), key=lambda p: p.name):
+            _add_candidate(sib)
 
     php_sources: list[dict[str, Any]] = []
     go_targets: list[dict[str, Any]] = []
@@ -333,7 +361,12 @@ def discover_workspace(workspace: Path) -> dict[str, Any]:
         for tk in ("go", "rust", *custom_profiles.keys()):
             suggested_targets[tk] = str(parent / f"{base_name}-{tk}")
 
-    requires_disambiguation = len(php_sources) > 1 or len(go_targets) > 1 or len(rust_targets) > 1
+    requires_disambiguation = (
+        len(php_sources) > 1
+        or len(go_targets) > 1
+        or len(rust_targets) > 1
+        or any(len(v) > 1 for v in custom_targets.values())
+    )
     out = {
         "workspace_root": str(root),
         "execution_mode": (

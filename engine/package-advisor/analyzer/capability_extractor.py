@@ -420,7 +420,11 @@ def extract_capabilities(
     matched_rule: dict[str, Any] | None = None
     best_hits = 0
     for rule in all_rules:
-        hits = sum(1 for tok in rule["match_tokens"] if tok in signal_blob)
+        hits = sum(
+            1
+            for tok in rule["match_tokens"]
+            if re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", signal_blob)
+        )
         if hits > best_hits:
             best_hits = hits
             matched_rule = rule

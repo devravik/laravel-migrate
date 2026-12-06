@@ -112,7 +112,16 @@ case "${AGENT}" in
       ln -sfn "${REPO_ROOT}/hermes" "${HOME}/.hermes/plugins/laravel-migrate"
     fi
     ;;
-  codex|cursor|opencode|universal)
+  universal)
+    dest_ws="${WORKSPACE:-${PWD}}"
+    link_skills_to_dir "${dest_ws}/.agents/skills"
+    if [ -e "${dest_ws}/AGENTS.md" ] && [ ! -L "${dest_ws}/AGENTS.md" ]; then
+      run_cmd ln -sfn "${REPO_ROOT}/rules/AGENTS.md" "${dest_ws}/AGENTS.laravel-migrate.md"
+    else
+      run_cmd ln -sfn "${REPO_ROOT}/rules/AGENTS.md" "${dest_ws}/AGENTS.md"
+    fi
+    ;;
+  codex|cursor|opencode)
     if [ -n "${WORKSPACE}" ]; then
       link_skills_to_dir "${WORKSPACE}/.agents/skills"
     else

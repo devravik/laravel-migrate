@@ -17,19 +17,19 @@ Validate that the migrated target application compiles cleanly, passes native ch
 - **Database safety**: Execute verification only against isolated test databases or cloned baselines-never against production.
 - **Honest status reporting**: Classify every feature and gate strictly as `verified`, `partially_verified`, `unverified`, `blocked`, or `failed`. Never skip a failed check silently.
 
-## Verification Gates
+## Verification Gates (Scope All Outputs to `--target <go|rust>`)
 
 1. **Native Build, Format, Lint, Tests, Security Scan & PHP Independence**
    ```bash
-   python3 <plugin-root>/engine/target-adapters/adapter.py run-gates --target <target_path> --kind <go|rust> --output .laravel-migrate/verification/native-gates.json
-   python3 <plugin-root>/engine/target-adapters/security_scan.py --target <target_path> --kind <go|rust> --output .laravel-migrate/verification/security-scan.json
+   python3 <plugin-root>/engine/target-adapters/adapter.py run-gates --workspace . --target <target_path> --kind <go|rust> --output .laravel-migrate/verification/<go|rust>/native-gates.json
+   python3 <plugin-root>/engine/target-adapters/security_scan.py --target <target_path> --kind <go|rust> --output .laravel-migrate/verification/<go|rust>/security-scan.json
    python3 <plugin-root>/engine/target-adapters/adapter.py check-php-independence --target <target_path>
    ```
 
 2. **Behavioural Contract, 3-Way Runtime & Shadow Replay** (against isolated local target server / CLI)
    - Replay captured HTTP, workflow, and CLI contracts:
      ```bash
-     python3 <plugin-root>/engine/differential-runner/runner.py --contracts-dir .laravel-migrate/contracts --target-url <target_url> --output .laravel-migrate/verification/differential-results.json
+     python3 <plugin-root>/engine/differential-runner/runner.py --contracts-dir .laravel-migrate/contracts --target-url <target_url> --output .laravel-migrate/verification/<go|rust>/differential-results.json
      ```
    - Synthesize & run live 3-way (`PHP == Go == Rust` + mid-session switching) or read-only shadow replay when PHP and target runtimes run side-by-side:
      ```bash
@@ -40,28 +40,32 @@ Validate that the migrated target application compiles cleanly, passes native ch
 3. **Database Migration History, Fresh-DB Schema, Streaming & Delta Parity** (isolated clones only)
    - Verify historical PHP migrations are replicated in chronological order and match applied `migrations` table rows:
      ```bash
-     python3 <plugin-root>/scripts/compare-database.py compare-migrations --source-dir <source_path> --target-dir <target_path> --output .laravel-migrate/verification/migration-history.json
-     python3 <plugin-root>/scripts/compare-database.py compare-applied-migrations --source <src_before.json> --target <tgt_before.json> --source-dir <source_path> --output .laravel-migrate/verification/applied-migrations.json
+     python3 <plugin-root>/scripts/compare-database.py compare-migrations --source-dir <source_path> --target-dir <target_path> --output .laravel-migrate/verification/<go|rust>/migration-history.json
+     python3 <plugin-root>/scripts/compare-database.py compare-applied-migrations --source <src_before.json> --target <tgt_before.json> --source-dir <source_path> --output .laravel-migrate/verification/<go|rust>/applied-migrations.json
      ```
-   - Capture baseline & post-action snapshots with `scripts/snapshot-database.sh` or `scripts/capture-database.py` (including running target `laravel migrate` on an isolated fresh test DB and comparing via `compare-schemas`). For large tables, run bounded-memory keyset streaming comparison (`compare-database.py compare-stream`).
-   - Compare schemas and transitions in one step:
+   - Capture JSON snapshots (`scripts/capture-database.py snapshot-sqlite|snapshot-pgsql|snapshot-mysql` or `scripts/snapshot-database.sh sqlite|pgsql-json|mysql-json` — or DDL SQL via `pgsql`/`mysql`) and compare schemas/transitions:
      ```bash
      python3 <plugin-root>/scripts/compare-database.py compare-all \
        --source-before <src_before.json> --source-after <src_after.json> \
        --target-before <tgt_before.json> --target-after <tgt_after.json> \
-       --output .laravel-migrate/verification/database-parity.json
+       --output .laravel-migrate/verification/<go|rust>/database-parity.json
      ```
+   - For large tables, run bounded-memory keyset streaming comparison (`compare-database.py compare-stream`).
 
 4. **State Compatibility Boundaries, Coexistence & Deployment Readiness**
-   - Execute or verify state compatibility probes (`state.database_records`, `state.sessions_and_auth`, `state.queues_and_events`, `state.crypt_encrypted_fields`, etc.) via `state_manager.py run-state-probe` / `verify-state`, and optionally verify dual-traffic coexistence & rollback (`generator.py coexist-verify`).
-   - Verify static & runtime deployment artifacts and gateway switcher configs:
+   - Register trusted probe manifest and run state compatibility probes (`state.database_records`, `state.sessions_and_auth`, `state.queues_and_events`, etc.):
      ```bash
-     python3 <plugin-root>/engine/deployment-generator/generator.py verify --target <target_path> --audit-inventory .laravel-migrate/audit/inventory.json --output .laravel-migrate/verification/deployment-check.json
+     python3 <plugin-root>/engine/checkpoint-manager/state_manager.py register-probe-manifest --workspace . --file <test-manifest.json>
+     python3 <plugin-root>/engine/checkpoint-manager/state_manager.py run-state-probe --workspace . --target <go|rust> --boundary-id state.sessions_and_auth -- <go test -json ./...|cargo test|php artisan test>
+     ```
+   - Record verified state boundary & verify deployment artifacts + gateway switcher:
+     ```bash
+     python3 <plugin-root>/engine/deployment-generator/generator.py verify --target <target_path> --kind <go|rust> --audit-inventory .laravel-migrate/audit/inventory.json --output .laravel-migrate/verification/<go|rust>/deployment-check.json
      ```
      Inspect `<target_path>/deployment/cutover-checklist.md` and `rollback.md` before any cutover window.
 
 5. **Aggregate Final Parity Report, Compatibility Ledger & Switch Readiness**
    ```bash
-   python3 <plugin-root>/engine/reporting/parity_report.py --workspace . --update-state
+   python3 <plugin-root>/engine/reporting/parity_report.py --workspace . --target <go|rust> --update-state
    ```
    Review `.laravel-migrate/reports/parity-report.md` (`compatibility-ledger.json`, `switch_readiness`, and `dual_target_summary`) and require explicit developer approval before any production cutover or deployment.

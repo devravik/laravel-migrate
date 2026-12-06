@@ -44,13 +44,23 @@ REQUIRED_DEPLOYMENT_FILES = (
 SECRET_KEY_RE = re.compile(r"(KEY|SECRET|PASSWORD|PASS|TOKEN|CREDENTIAL|PRIVATE)", re.IGNORECASE)
 
 
-def _detect_toolchain_and_assets(target_dir: Path, kind: str) -> dict[str, Any]:
+def _detect_toolchain_and_assets(target_dir: Path, kind: str, workspace: Path | None = None) -> dict[str, Any]:
     """Inspect target manifests & framework intelligence cleanly instead of silently assuming fallback defaults."""
     go_version = "1.25"
     rust_version = "1.85"
     go_source = "fallback_default"
     rust_source = "fallback_default"
-    fi_ver_file = target_dir.parent / ".laravel-migrate" / "framework-intelligence" / kind / "version.json"
+    fi_candidates = []
+    if workspace is not None:
+        fi_candidates.append(workspace / ".laravel-migrate" / "framework-intelligence" / kind / "version.json")
+    fi_candidates.append(target_dir.parent / ".laravel-migrate" / "framework-intelligence" / kind / "version.json")
+    if target_dir.parent.is_dir():
+        for child in sorted(target_dir.parent.iterdir()):
+            if child.is_dir():
+                c_ver = child / ".laravel-migrate" / "framework-intelligence" / kind / "version.json"
+                if c_ver.is_file():
+                    fi_candidates.append(c_ver)
+    fi_ver_file = next((p for p in fi_candidates if p.is_file()), fi_candidates[0])
     fi_lang_ver = None
     if fi_ver_file.is_file():
         try:

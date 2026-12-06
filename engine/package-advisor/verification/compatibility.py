@@ -60,8 +60,10 @@ def check_toolchain_compatibility(
     tgt_t = _ver_tuple(target_toolchain_version)
     if req_t is None or tgt_t is None:
         return {"status": "unverified", "required_toolchain": req, "target_toolchain": target_toolchain_version}
-    # Pad tuples cleanly to 2 components minimum
-    ok = tgt_t[:2] >= req_t[:2] if len(req_t) == 2 else tgt_t >= req_t
+    # Pad tuples to 3 components so (1, 25) == (1, 25, 0)
+    req_pad = (req_t + (0, 0, 0))[:3]
+    tgt_pad = (tgt_t + (0, 0, 0))[:3]
+    ok = tgt_pad >= req_pad
     return {
         "status": "compatible" if ok else "incompatible",
         "required_toolchain": req,
@@ -113,7 +115,11 @@ def evaluate_mandatory_criteria(
 
     # 5. license
     lic_cat = license_info.get("category", "unknown")
-    lic_status = "verified" if lic_cat in {"permissive", "weak_copyleft"} else ("warning" if lic_cat in {"copyleft", "custom_or_review"} else "unverified")
+    lic_status = (
+        "verified"
+        if lic_cat in {"permissive", "weak_copyleft"}
+        else ("failed" if lic_cat == "copyleft" else ("warning" if lic_cat == "custom_or_review" else "unverified"))
+    )
 
     # 6. stability
     ver_str = str(registry_meta.get("latest_version") or "")
@@ -157,7 +163,7 @@ def evaluate_mandatory_criteria(
         "migration_cost": mig_status,
     }
 
-    if any(rubric[k] == "failed" for k in ("maintenance", "compatibility", "security")):
+    if any(rubric[k] == "failed" for k in ("feature_compatibility", "maintenance", "compatibility", "security", "license")):
         overall = "rejected"
     elif rubric["maintenance"] == "verified" and rubric["security"] == "verified" and rubric["compatibility"] == "verified":
         overall = "verified"
