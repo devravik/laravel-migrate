@@ -651,6 +651,22 @@ class TestPlannerAdaptersAndDeploymentPipeline(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            (mig / "generated" / "go").mkdir(parents=True, exist_ok=True)
+            (mig / "generated" / "go" / "route-mapping.json").write_text(
+                json.dumps(
+                    {
+                        "routes": [
+                            {"method": "GET", "uri": "/api/orders", "status": "implemented"},
+                            {"method": "POST", "uri": "/api/orders", "status": "implemented"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            dep_p = mig / "verification" / "deployment-check.json"
+            dep_cur = json.loads(dep_p.read_text(encoding="utf-8")) if dep_p.is_file() else {"status": "verified"}
+            dep_cur["gateway_switcher"] = {"configured": True}
+            dep_p.write_text(json.dumps(dep_cur), encoding="utf-8")
             rep_full = report_mod.build_parity_report(ws)
             self.assertEqual(rep_full["gates"]["state_compatibility"], "verified")
             self.assertEqual(rep_full["gates"]["compatibility_ledger"], "verified")
