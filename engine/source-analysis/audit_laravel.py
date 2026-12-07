@@ -4066,7 +4066,8 @@ def _parse_blueprint_operations(
 
             enum_sql = f"VARCHAR({str_len_default})"
             if lar_type in ("enum", "set") and extra:
-                arr_inner = _unwrap_php_array_literal(extra)
+                enum_expr = re.sub(r"^\s*allowed\s*:\s*", "", extra.strip())
+                arr_inner = _unwrap_php_array_literal(enum_expr)
                 if arr_inner is not None:
                     enum_vals = re.findall(r"['\"]([^'\"]+)['\"]", arr_inner)
                     if enum_vals:

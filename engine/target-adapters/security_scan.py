@@ -352,6 +352,10 @@ def _has_real_token_format(line: str) -> bool:
     return False
 
 
+_CI_FIXTURE_PASSWORDS = frozenset({"password", "secret", "postgres", "mysql", "laravel", "test", "testing", "root", "changeme"})
+_CI_LOCAL_HOSTS = ("127.0.0.1", "localhost", "postgres", "mysql", "mariadb", "redis")
+
+
 def _check_secrets_and_dsns(
     rel: str,
     clean_lines: list[str],
@@ -360,17 +364,30 @@ def _check_secrets_and_dsns(
     category: str,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
+    rel_norm = rel.replace("\\", "/")
+    fname_lower = Path(rel).name.lower()
+    clean_blob = "\n".join(clean_lines)
+    is_local_dev_env = (
+        category == "env"
+        and not any(tok in fname_lower for tok in ("prod", "production", "staging", "live"))
+        and bool(re.search(r"^\s*APP_ENV\s*=\s*(?:local|development|dev|testing)\b", clean_blob, re.IGNORECASE | re.MULTILINE))
+    )
+    is_ci_workflow = rel_norm.startswith(".github/workflows/")
     for idx, line in enumerate(clean_lines, start=1):
         flagged = False
         if _has_real_token_format(line):
             flagged = True
         if not flagged and not is_example:
             for dsn_m in DSN_CREDENTIALS_RE.finditer(line):
-                user_part, pass_part = dsn_m.group(1), dsn_m.group(2)
+                user_part, pass_part, host_part = dsn_m.group(1), dsn_m.group(2), dsn_m.group(3)
                 if any(tok in user_part + pass_part for tok in ("${", "$(", "{", "}", "%s", "%v", "<", ">")):
                     continue
                 if re.fullmatch(r"[*xX]+", pass_part):
                     continue
+                if is_ci_workflow and pass_part.lower() in _CI_FIXTURE_PASSWORDS:
+                    host_only = host_part.split("/", 1)[0].split(":", 1)[0].lower()
+                    if host_only in _CI_LOCAL_HOSTS:
+                        continue
                 flagged = True
                 break
         if not flagged and not is_example:
@@ -378,7 +395,13 @@ def _check_secrets_and_dsns(
                 m_env = ENV_YAML_SECRET_RE.search(line)
                 if m_env:
                     val = m_env.group(1) or m_env.group(2) or m_env.group(3) or ""
-                    if not _is_safe_secret_value(val):
+                    key_m = re.match(r"^\s*(?:-\s*|ENV\s+|ARG\s+)?([A-Za-z0-9_]+)", line)
+                    key_upper = key_m.group(1).upper() if key_m else ""
+                    if is_local_dev_env and key_upper == "APP_KEY" and val.strip().startswith("base64:"):
+                        val = ""
+                    elif is_ci_workflow and val.strip().lower() in _CI_FIXTURE_PASSWORDS:
+                        val = ""
+                    if val and not _is_safe_secret_value(val):
                         flagged = True
             if not flagged:
                 sec_m = HARDCODED_SECRET_RE.search(line)

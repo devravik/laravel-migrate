@@ -649,13 +649,14 @@ class TestOfflineLegacyCutoverParity(unittest.TestCase):
             for fn in ("func Index(", "func Show(", "func Store(", "func Update(", "func Destroy("):
                 self.assertIn(fn, go_orders_h)
             self.assertIn('WhereNull("deleted_at")', go_orders_h)
-            self.assertIn('.Where("tenant_id", "=", tid)', go_orders_h)
+            self.assertIn('.Where("tenant_id", "=", tenantID)', go_orders_h)
+            self.assertIn("verifyTenantMembership(r)", go_orders_h)
             self.assertIn(".Paginate(r, r.Page(perPage))", go_orders_h)
             self.assertIn('db.Values{"deleted_at": time.Now().UTC()}', go_orders_h)
             self.assertIn("model.Unique[models.Order]().Ignore(&item)", go_orders_h)
 
             go_routes = (go_dir / "routes" / "laravel_migrate_generated.go").read_text(encoding="utf-8")
-            self.assertIn('route.Get("/health"', go_routes)
+            self.assertIn('api.Get("/health"', go_routes)
             self.assertIn("authAPI :=", go_routes)
             self.assertIn("middleware.RequireSanctumBearer()", go_routes)
             self.assertIn('authAPI.Put("/orders/{id}"', go_routes)

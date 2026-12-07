@@ -406,6 +406,16 @@ class TestSecurityScannerAndHermes(unittest.TestCase):
                 "const apiUrl = 'https://example.com/api';\n",
                 encoding="utf-8",
             )
+            (app / ".github" / "workflows").mkdir(parents=True)
+            (app / ".github" / "workflows" / "ci.yml").write_text(
+                "services:\n  postgres:\n    env:\n      POSTGRES_PASSWORD: password\n"
+                "env:\n  DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/laravel\n",
+                encoding="utf-8",
+            )
+            (app / ".env").write_text(
+                "APP_ENV=local\nAPP_KEY=base64:luT4RWjvb08ZvI6OBPr/dEglfZrRCkE7wguw+NK9YOs=\n",
+                encoding="utf-8",
+            )
             clean_res = sec_mod.scan_target(app, "go")
             self.assertTrue(clean_res["passed"], clean_res)
 
