@@ -32,6 +32,7 @@ def _load_module(name: str, rel_path: str):
 contracts_mod = _load_module("contract_store_replay", "engine/contract-store/contracts.py")
 capture_mod = _load_module("behaviour_capture_replay", "engine/behaviour-capture/capture.py")
 runner_mod = _load_module("diff_runner_replay", "engine/differential-runner/runner.py")
+report_mod = _load_module("parity_report_replay", "engine/reporting/parity_report.py")
 
 
 class _MockParityHandler(BaseHTTPRequestHandler):
@@ -402,6 +403,116 @@ class TestReplayStreamingWsAndPerfParity(unittest.TestCase):
         )
         self.assertFalse(gate_fail["passed"])
         self.assertEqual(len(gate_fail["violations"]), 2)
+
+    def test_cookie_attributes_har_vcr_proxy_shadow_5xx_and_strict_ledger(self) -> None:
+        # Multi-cookie comma split with Expires=Day, DD Mon YYYY + Max-Age/Path/Domain/Partitioned
+        parsed_cookies = contracts_mod.parse_set_cookie_attributes(
+            [
+                "laravel_session=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Max-Age=7200; Path=/; HttpOnly; SameSite=Lax, XSRF-TOKEN=xyz; Path=/; Secure; Partitioned"
+            ]
+        )
+        self.assertEqual(parsed_cookies["laravel_session"]["max_age"], 7200)
+        self.assertEqual(parsed_cookies["laravel_session"]["path"], "/")
+        self.assertTrue(parsed_cookies["laravel_session"]["httponly"])
+        self.assertTrue(parsed_cookies["XSRF-TOKEN"]["partitioned"])
+        self.assertEqual(
+            contracts_mod.parse_content_disposition_filename("attachment; filename*=UTF-8''invoice%202026.pdf"),
+            "invoice 2026.pdf",
+        )
+
+        # Template interpolation keeps {{id}} distinct from {id}
+        self.assertEqual(runner_mod._resolve_template_vars("/api/orders/{{id}}", {"id": 42}), "/api/orders/42")
+
+        # Outbound VCR proxy records & serves recorded responses
+        vcr_url, stop_vcr, recorded = runner_mod.run_outbound_vcr_proxy(
+            [{"method": "POST", "path": "/v1/charges", "status": 200, "body": '{"id":"ch_123"}'}]
+        )
+        try:
+            cli = contracts_mod.HttpSessionClient()
+            r = cli.execute(vcr_url, {"method": "POST", "uri": "/v1/charges", "json_body": {"amount": 100}})
+            self.assertEqual(r["status"], 200)
+            self.assertEqual(r["json"]["id"], "ch_123")
+            self.assertEqual(len(recorded), 1)
+        finally:
+            stop_vcr()
+
+        # Shadow replay fails when both backends return 5xx
+        class _Err500(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"message":"Server Error"}')
+
+            def log_message(self, *args) -> None:
+                return
+
+        srv_a = ThreadingHTTPServer(("127.0.0.1", 0), _Err500)
+        srv_b = ThreadingHTTPServer(("127.0.0.1", 0), _Err500)
+        ta = threading.Thread(target=srv_a.serve_forever, daemon=True)
+        tb = threading.Thread(target=srv_b.serve_forever, daemon=True)
+        ta.start()
+        tb.start()
+        try:
+            sh = runner_mod.shadow_replay(
+                f"http://127.0.0.1:{srv_a.server_address[1]}",
+                f"http://127.0.0.1:{srv_b.server_address[1]}",
+                ["/api/broken"],
+            )
+            self.assertEqual(sh["overall_status"], "failed")
+        finally:
+            srv_a.shutdown()
+            srv_b.shutdown()
+            srv_a.server_close()
+            srv_b.server_close()
+            ta.join(timeout=2)
+            tb.join(timeout=2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            # HAR import redacts Authorization, Cookie, and sensitive JSON fields
+            har_file = ws / "prod.har"
+            har_file.write_text(
+                json.dumps(
+                    {
+                        "log": {
+                            "entries": [
+                                {
+                                    "request": {
+                                        "method": "POST",
+                                        "url": "https://app.example.com/api/login?api_key=secret123",
+                                        "headers": [{"name": "Authorization", "value": "Bearer live_tok"}],
+                                        "postData": {"text": '{"email":"a@b.com","password":"RealPass123"}'},
+                                    },
+                                    "response": {"status": 200},
+                                }
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cdir = ws / "contracts"
+            imported = capture_mod.import_har_contracts(har_file, cdir)
+            self.assertEqual(len(imported), 1)
+            saved_c = json.loads((cdir / f"{imported[0]['contract_id']}.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_c["request"]["headers"]["Authorization"], "<redacted>")
+            self.assertEqual(saved_c["request"]["query"]["api_key"], "<redacted>")
+            self.assertEqual(saved_c["request"]["json_body"]["password"], "<redacted>")
+
+            # Static sibling /api/orders/export must NOT mark /api/orders/{order} verified
+            by_route = {("GET", "/api/orders/export"): [{"contract_id": "exp.1", "status": "verified"}]}
+            self.assertEqual(report_mod._match_route_contracts(by_route, "GET", "/api/orders/{order}"), [])
+
+            # Empty plan/ledger never reports verified
+            (ws / ".laravel-migrate" / "verification").mkdir(parents=True)
+            (ws / ".laravel-migrate" / "verification" / "security-scan.json").write_text(
+                json.dumps({"framework": "laravel-go", "status": "verified", "passed": True}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(report_mod._resolve_ver_json(ws / ".laravel-migrate", "security-scan.json", "rust"))
+            ledger_empty = report_mod.build_compatibility_ledger(ws)
+            self.assertEqual(ledger_empty["summary"]["ledger_gate_status"], "unverified")
 
 
 if __name__ == "__main__":

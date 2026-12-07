@@ -533,6 +533,20 @@ class TestPracticalLegacyParity(unittest.TestCase):
             (mig / "generated" / "go" / "route-mapping.json").write_text(json.dumps(rm), encoding="utf-8")
             (mig / "generated" / "rust" / "route-mapping.json").write_text(json.dumps(rm), encoding="utf-8")
 
+            # Unapproved / unverified dual target must NOT claim verified
+            rep_partial = report_mod.build_parity_report(ws)
+            self.assertTrue(rep_partial["dual_target_summary"]["both_targets_configured"])
+            self.assertEqual(rep_partial["dual_target_summary"]["dual_target_status"], "partially_verified")
+
+            # Approve both plans and record scoped native-gates & security-scan per target
+            state_mod.approve_plan(ws, "go")
+            state_mod.approve_plan(ws, "rust")
+            for tk in ("go", "rust"):
+                t_ver = mig / "verification" / tk
+                t_ver.mkdir(parents=True, exist_ok=True)
+                (t_ver / "native-gates.json").write_text(json.dumps({"overall_status": "passed"}), encoding="utf-8")
+                (t_ver / "security-scan.json").write_text(json.dumps({"status": "verified", "passed": True}), encoding="utf-8")
+
             rep = report_mod.build_parity_report(ws)
             self.assertTrue(rep["dual_target_summary"]["both_targets_configured"])
             self.assertEqual(rep["dual_target_summary"]["dual_target_status"], "verified")

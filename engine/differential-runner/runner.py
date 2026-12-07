@@ -8,36 +8,52 @@ import base64
 import csv
 import hashlib
 import hmac
+import http.server
 import io
 import json
 import math
+import os
 import re
+import shutil
 import socket
+import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 ENGINE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ENGINE_DIR / "contract-store"))
 sys.path.insert(0, str(ENGINE_DIR / "behaviour-capture"))
 
 from capture import _extract_side_effects, infer_json_schema  # noqa: E402
-from contracts import HttpSessionClient, load_contracts, parse_set_cookie_attributes  # noqa: E402
+from contracts import (  # noqa: E402
+    HttpSessionClient,
+    load_contracts,
+    parse_content_disposition_filename,
+    parse_set_cookie_attributes,
+)
 
 DECIMAL_STR_RE = re.compile(r"^-?\d+\.\d+$")
 
 
 def _extract_html_signature(html_text: str) -> dict[str, Any]:
-    """Extract normalized HTML/Blade signature stripping ephemeral CSRF tokens and Vite asset hashes."""
+    """Extract normalized HTML/Blade signature stripping ephemeral CSRF tokens, nonces, and Vite/Mix hashes."""
     cleaned = re.sub(
         r'(<input[^>]+name=["\']_token["\'][^>]+value=["\'])[^"\']*(["\'])',
         r"\1__CSRF_TOKEN__\2",
         html_text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r'(<input[^>]+value=["\'])[^"\']*(["\'][^>]+name=["\']_token["\'])',
+        r"\1__CSRF_TOKEN__\2",
+        cleaned,
         flags=re.IGNORECASE,
     )
     cleaned = re.sub(
@@ -46,7 +62,17 @@ def _extract_html_signature(html_text: str) -> dict[str, Any]:
         cleaned,
         flags=re.IGNORECASE,
     )
-    cleaned = re.sub(r"(/build/assets/[A-Za-z0-9_.-]+?)-[A-Za-z0-9_-]{6,16}\.(js|css)", r"\1.__HASH__.\2", cleaned)
+    cleaned = re.sub(
+        r'(<meta[^>]+content=["\'])[^"\']*(["\'][^>]+name=["\']csrf-token["\'])',
+        r"\1__CSRF_TOKEN__\2",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r'(\bnonce=["\'])[^"\']*(["\'])', r"\1__CSP_NONCE__\2", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(/build/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+?)-[A-Za-z0-9_-]{6,16}\.(js|css)", r"\1.__HASH__.\2", cleaned)
+    cleaned = re.sub(r"(\.(?:js|css))\?id=[0-9a-fA-F]{6,32}", r"\1?id=__MIX_HASH__", cleaned)
+    cleaned = re.sub(r'(wire:snapshot=["\'])[^"\']*(["\'])', r"\1__WIRE_SNAPSHOT__\2", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r'(data-page=["\'])[^"\']*(["\'])', r"\1__INERTIA_PAGE__\2", cleaned, flags=re.IGNORECASE)
     title_m = re.search(r"<title[^>]*>(.*?)</title>", cleaned, re.IGNORECASE | re.DOTALL)
     title = re.sub(r"\s+", " ", title_m.group(1)).strip() if title_m else ""
     forms: list[dict[str, str]] = []
@@ -297,6 +323,8 @@ def evaluate_response(
             for req_act in exp_html["form_actions"]:
                 if _normalize_redirect_location(str(req_act)) not in act_actions:
                     mismatches.append(f"HTML missing form action {req_act!r} (got {act_actions})")
+        if exp_html.get("normalized_html") is not None and sig["normalized_html"] != str(exp_html["normalized_html"]):
+            mismatches.append("HTML normalized DOM structure mismatch")
 
     expected_ct = expected_resp.get("content_type_prefix")
     if expected_ct:
@@ -323,7 +351,7 @@ def evaluate_response(
             mismatches.append(f"header '{hdr_k}' mismatch: expected {hdr_v!r}, got {act_v!r}")
 
     exp_cookies = expected_resp.get("expected_cookie_attributes") or {}
-    if exp_cookies:
+    if exp_cookies or expected_resp.get("strict_cookies"):
         raw_cookies = actual_set_cookies if actual_set_cookies is not None else (
             [lowered_headers["set-cookie"]] if lowered_headers.get("set-cookie") else []
         )
@@ -337,6 +365,10 @@ def evaluate_response(
                     mismatches.append(
                         f"cookie '{c_name}' flag '{flag_k}' mismatch: expected {exp_flag_v!r}, got {act_cookies[c_name].get(flag_k)!r}"
                     )
+        if expected_resp.get("strict_cookies"):
+            extra_cookies = sorted(set(act_cookies.keys()) - set(exp_cookies.keys()))
+            if extra_cookies:
+                mismatches.append(f"unexpected Set-Cookie headers: {extra_cookies}")
 
     parsed_actual: Any = None
     needs_json = (
@@ -348,6 +380,7 @@ def evaluate_response(
         or bool(expected_resp.get("pagination_keys"))
         or bool(expected_resp.get("sorted_by"))
         or bool(expected_resp.get("side_effects"))
+        or bool(expected_resp.get("forbid_fields"))
     )
     if needs_json:
         try:
@@ -357,6 +390,10 @@ def evaluate_response(
                 mismatches.append("expected JSON response body, got non-JSON payload")
 
     if parsed_actual is not None:
+        forbid_fields = {str(x) for x in (expected_resp.get("forbid_fields") or [])}
+        if forbid_fields:
+            mismatches.extend(_check_forbidden_json_fields(parsed_actual, forbid_fields))
+
         if expected_resp.get("json_schema") is not None:
             actual_schema = infer_json_schema(parsed_actual)
             mismatches.extend(compare_schema(expected_resp["json_schema"], actual_schema))
@@ -423,6 +460,10 @@ def evaluate_response(
             mismatches.append(
                 f"content-disposition mismatch: expected {exp_dl['content_disposition']!r}, got {lowered_headers.get('content-disposition')!r}"
             )
+        if exp_dl.get("filename"):
+            act_fn = parse_content_disposition_filename(lowered_headers.get("content-disposition"))
+            if act_fn != exp_dl["filename"]:
+                mismatches.append(f"download filename mismatch: expected {exp_dl['filename']!r}, got {act_fn!r}")
         act_len = actual_byte_length if actual_byte_length is not None else len(actual_body.encode("utf-8", errors="replace"))
         if exp_dl.get("byte_length") is not None:
             exp_len = int(exp_dl["byte_length"])
@@ -719,28 +760,40 @@ def shadow_replay(
     timeout: float = 10.0,
     volatile_fields: list[str] | None = None,
     output_path: Path | None = None,
+    share_cookies: bool = False,
+    sample_params: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Replay read-only GET/HEAD routes against both PHP baseline and Go/Rust target."""
-    vfields = volatile_fields or ["id", "uuid", "created_at", "updated_at", "timestamp", "token"]
-    src_client = HttpSessionClient()
-    tgt_client = HttpSessionClient()
+    vfields = volatile_fields or ["created_at", "updated_at", "timestamp"]
+    shared_src = HttpSessionClient() if share_cookies else None
+    shared_tgt = HttpSessionClient() if share_cookies else None
+    param_map = dict(sample_params or {})
     results: list[dict[str, Any]] = []
 
     for idx, entry in enumerate(routes, start=1):
         if isinstance(entry, str):
             method = "GET"
-            uri = entry
+            raw_uri = entry
             req_extra: dict[str, Any] = {}
+            field_policies: dict[str, Any] = {}
         elif isinstance(entry, dict):
             method = str(entry.get("method", "GET")).upper()
-            uri = str(entry.get("uri", "/"))
+            raw_uri = str(entry.get("uri", "/"))
             req_extra = {k: v for k, v in entry.items() if k in ("headers", "query")}
+            field_policies = dict(entry.get("field_policies") or {})
         else:
             continue
 
         if method not in ("GET", "HEAD"):
             continue
 
+        uri = re.sub(
+            r"\{([A-Za-z0-9_]+)\}",
+            lambda m: str(param_map.get(m.group(1), "1")),
+            raw_uri,
+        )
+        src_client = shared_src or HttpSessionClient()
+        tgt_client = shared_tgt or HttpSessionClient()
         step_spec = {"method": method, "uri": uri, **req_extra}
         cid = f"shadow.{idx}.v1"
         try:
@@ -775,19 +828,55 @@ def shadow_replay(
             )
             continue
 
+        if int(src_res["status"]) >= 500 and int(tgt_res["status"]) >= 500:
+            results.append(
+                {
+                    "contract_id": cid,
+                    "method": method,
+                    "uri": uri,
+                    "status": "failed",
+                    "actual_status": int(tgt_res["status"]),
+                    "expected_status": int(src_res["status"]),
+                    "mismatches": [f"both source and target returned 5xx ({src_res['status']})"],
+                    "source_ms": src_ms,
+                    "target_ms": tgt_ms,
+                }
+            )
+            continue
+
+        src_hdrs = {k.lower(): v for k, v in (src_res.get("headers") or {}).items()}
+        src_ct = src_hdrs.get("content-type", "").split(";")[0].strip().lower()
+        exp_resp: dict[str, Any] = {
+            "status": int(src_res["status"]),
+            "content_type_prefix": src_ct,
+            "redirect_location": src_hdrs.get("location"),
+            "json_schema": infer_json_schema(src_res["json"]) if src_res["json"] is not None else None,
+            "json_body": src_res["json"],
+            "volatile_fields": vfields,
+            "field_policies": field_policies,
+        }
+        src_cookies = parse_set_cookie_attributes(src_res.get("set_cookies") or [])
+        if src_cookies:
+            exp_resp["expected_cookie_attributes"] = {
+                cn: {k: v for k, v in fl.items() if k in ("httponly", "samesite", "path")}
+                for cn, fl in src_cookies.items()
+            }
+        if "text/html" in src_ct:
+            p_sig = _extract_html_signature(str(src_res.get("body") or ""))
+            exp_resp["expected_html"] = {"title": p_sig["title"], "normalized_html": p_sig["normalized_html"]}
+        elif src_res["json"] is None and int(src_res.get("byte_length") or 0) > 0 and not src_ct.startswith("text/"):
+            exp_resp["expected_download"] = {
+                "byte_length": int(src_res["byte_length"]),
+                "sha256": src_res["raw_sha256"],
+                **({"filename": src_res["download_filename"]} if src_res.get("download_filename") else {}),
+            }
+
         transient_contract = {
             "contract_id": cid,
             "feature": "shadow",
             "method": method,
             "uri": uri,
-            "expected_response": {
-                "status": int(src_res["status"]),
-                "content_type_prefix": src_res["headers"].get("content-type", "").split(";")[0].strip(),
-                "redirect_location": src_res["headers"].get("location"),
-                "json_schema": infer_json_schema(src_res["json"]) if src_res["json"] is not None else None,
-                "json_body": src_res["json"],
-                "volatile_fields": vfields,
-            },
+            "expected_response": exp_resp,
             "capture_mode": "shadow_replay",
         }
         ev = evaluate_response(
@@ -1539,7 +1628,9 @@ def verify_websocket_handshake_and_broadcast_parity(
         "Sec-WebSocket-Version: 13\r\n\r\n"
     ).encode("ascii")
     try:
-        with socket.create_connection((host, port), timeout=timeout) as sock:
+        raw_sock = socket.create_connection((host, port), timeout=timeout)
+        sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=host) if parsed.scheme == "wss" else raw_sock
+        with sock:
             sock.sendall(raw_req)
             resp_raw = sock.recv(4096).decode("utf-8", errors="replace")
     except OSError as exc:
@@ -1588,6 +1679,102 @@ def verify_outbound_vcr_cassette_parity(
     return {"passed": len(diffs) == 0, "status": "verified" if not diffs else "failed", "mismatches": diffs}
 
 
+def run_outbound_vcr_proxy(
+    cassettes: list[dict[str, Any]],
+    host: str = "127.0.0.1",
+    port: int = 0,
+) -> tuple[str, Callable[[], None], list[dict[str, Any]]]:
+    """Start a lightweight HTTP VCR replay proxy returning recorded third-party responses and logging calls."""
+    recorded_calls: list[dict[str, Any]] = []
+    cassette_map = {
+        (str(c.get("method") or "GET").upper(), str(c.get("path") or c.get("url") or "/")): c
+        for c in cassettes
+        if isinstance(c, dict)
+    }
+
+    class _VcrHandler(http.server.BaseHTTPRequestHandler):
+        def _handle(self, method: str) -> None:
+            ln = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(ln).decode("utf-8", errors="replace") if ln > 0 else ""
+            path_only = self.path.split("?", 1)[0]
+            recorded_calls.append({"method": method, "url": self.path, "path": path_only, "body": body})
+            match = cassette_map.get((method, self.path)) or cassette_map.get((method, path_only))
+            if not match:
+                self.send_response(404)
+                self.end_headers()
+                return
+            status = int(match.get("status") or 200)
+            resp_body = str(match.get("body") or "")
+            self.send_response(status)
+            for hk, hv in (match.get("headers") or {"Content-Type": "application/json"}).items():
+                self.send_header(str(hk), str(hv))
+            self.end_headers()
+            self.wfile.write(resp_body.encode("utf-8"))
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._handle("GET")
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._handle("POST")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer((host, port), _VcrHandler)
+    actual_port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def _stop() -> None:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    return f"http://{host}:{actual_port}", _stop, recorded_calls
+
+
+def verify_playwright_browser_parity(
+    php_url: str,
+    target_url: str,
+    routes: list[str],
+    *,
+    script_path: Path | None = None,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Run headless Playwright browser parity check when playwright/node is installed, else report blocked cleanly."""
+    pw_bin = shutil.which("playwright")
+    if not pw_bin:
+        return {
+            "passed": False,
+            "status": "blocked",
+            "reason": "playwright binary not installed in PATH",
+            "routes": list(routes),
+        }
+    if script_path is None or not script_path.is_file():
+        return {
+            "passed": False,
+            "status": "blocked",
+            "reason": "playwright parity script path missing",
+            "routes": list(routes),
+        }
+    proc = subprocess.run(
+        [pw_bin, "test", str(script_path)],
+        env={**dict(os.environ), "PHP_BASE_URL": php_url, "TARGET_BASE_URL": target_url, "PARITY_ROUTES": json.dumps(routes)},
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    ok = proc.returncode == 0
+    return {
+        "passed": ok,
+        "status": "verified" if ok else "failed",
+        "exit_code": proc.returncode,
+        "stdout": proc.stdout[-2000:],
+        "stderr": proc.stderr[-2000:],
+    }
+
+
 def verify_latency_and_query_budget_gates(
     php_latencies_ms: list[float],
     target_latencies_ms: list[float],
@@ -1632,6 +1819,8 @@ def _resolve_template_vars(value: Any, ctx_vars: dict[str, Any]) -> Any:
     if isinstance(value, str):
         out = value
         for k, v in ctx_vars.items():
+            out = out.replace("{{" + str(k) + "}}", str(v))
+        for k, v in ctx_vars.items():
             out = out.replace("{" + str(k) + "}", str(v))
         return out
     if isinstance(value, dict):
@@ -1675,6 +1864,7 @@ def compare_three_way_runtimes(
     session_handoff_steps: list[dict[str, Any]] | None = None,
     timeout: float = 10.0,
     output_path: Path | None = None,
+    db_reset_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Compare live PHP, Go, and Rust runtimes side-by-side plus mid-session backend switching."""
     backends = {
@@ -1691,7 +1881,7 @@ def compare_three_way_runtimes(
         req_payload = {
             "method": str(spec.get("method") or "GET").upper(),
             "uri": str(spec.get("uri") or "/"),
-            "headers": dict(spec.get("headers") or {"Accept": "application/json"}),
+            **({"headers": dict(spec["headers"])} if "headers" in spec else {}),
             **({"query": spec["query"]} if "query" in spec else {}),
             **({"json_body": spec["json_body"]} if "json_body" in spec else {}),
             **({"form_body": spec["form_body"]} if "form_body" in spec else {}),
@@ -1699,6 +1889,7 @@ def compare_three_way_runtimes(
             **({"files": spec["files"]} if "files" in spec else {}),
             **({"hmac": spec["hmac"]} if "hmac" in spec else {}),
             **({"body": spec["body"]} if "body" in spec else {}),
+            **({"body_base64": spec["body_base64"]} if "body_base64" in spec else {}),
         }
         volatile = set(spec.get("volatile_fields") or ("created_at", "updated_at", "timestamp", "request_id"))
         field_policies = dict(spec.get("field_policies") or {})
@@ -1709,6 +1900,8 @@ def compare_three_way_runtimes(
         per_backend: dict[str, dict[str, Any]] = {}
         conn_errors: dict[str, str] = {}
         for bk, b_url in backends.items():
+            if db_reset_fn is not None:
+                db_reset_fn(bk)
             cli = HttpSessionClient()
             try:
                 per_backend[bk] = cli.execute(b_url, req_payload, timeout=timeout)
@@ -1721,6 +1914,8 @@ def compare_three_way_runtimes(
         exp_status = spec.get("expected_status")
         if exp_status is not None and php_res.get("status") != int(exp_status):
             req_diffs.append(f"{req_name}: php status {php_res.get('status')} != expected {exp_status}")
+        if php_res.get("status") == 204 and int(php_res.get("byte_length") or 0) > 0:
+            req_diffs.append(f"{req_name} [php]: 204 response must have empty body")
 
         php_json = php_res.get("json")
         if forbid_fields and php_json is not None:
@@ -1732,43 +1927,72 @@ def compare_three_way_runtimes(
         php_is_html = "text/html" in php_ct
         php_is_inertia = php_hdrs.get("x-inertia", "").lower() == "true"
 
+        php_exp_resp: dict[str, Any] = {
+            "status": int(php_res["status"]) if php_res.get("status") is not None else 0,
+            "content_type_prefix": php_ct,
+            "required_headers": list(spec.get("required_headers") or []),
+            "volatile_fields": sorted(volatile),
+            "field_policies": field_policies,
+            **({"forbid_fields": sorted(forbid_fields)} if forbid_fields else {}),
+            **({"pagination_keys": spec["pagination_keys"]} if spec.get("pagination_keys") else {}),
+            **({"sorted_by": spec["sorted_by"]} if spec.get("sorted_by") else {}),
+            **({"side_effects": _extract_side_effects(php_hdrs, php_json)} if spec.get("check_side_effects") else {}),
+        }
+        if 300 <= int(php_res.get("status") or 0) < 400 and php_hdrs.get("location") is not None:
+            php_exp_resp["redirect_location"] = php_hdrs.get("location")
+        php_cookies = parse_set_cookie_attributes(php_res.get("set_cookies") or [])
+        if php_cookies:
+            php_exp_resp["expected_cookie_attributes"] = {
+                cn: {k: v for k, v in fl.items() if k in ("httponly", "samesite", "path")}
+                for cn, fl in php_cookies.items()
+            }
+        if spec.get("check_cache_headers"):
+            exp_hdrs = {}
+            for ch in ("vary", "allow", "etag", "last-modified"):
+                if ch in php_hdrs:
+                    exp_hdrs[ch] = php_hdrs[ch]
+            if exp_hdrs:
+                php_exp_resp["expected_headers"] = exp_hdrs
+        if php_res.get("status") == 422 and isinstance(php_json, dict) and isinstance(php_json.get("errors"), dict):
+            php_exp_resp["validation_error_keys"] = sorted(php_json["errors"].keys())
+            php_exp_resp["require_validation_envelope"] = True
+        if php_json is not None:
+            php_exp_resp["json_body"] = _normalize_backend_origin(php_json, backends["php"])
+        elif not php_is_html and int(php_res.get("byte_length") or 0) > 0 and not php_ct.startswith("text/"):
+            php_exp_resp["expected_download"] = {
+                "byte_length": int(php_res["byte_length"]),
+                "sha256": php_res.get("raw_sha256"),
+            }
+
         for bk in ("go", "rust"):
             if bk in conn_errors:
                 req_diffs.append(f"{req_name} [{bk}]: connection blocked ({conn_errors[bk]})")
                 continue
             t_res = per_backend[bk]
             t_hdrs = {k.lower(): v for k, v in (t_res.get("headers") or {}).items()}
-            if t_res.get("status") != php_res.get("status"):
-                req_diffs.append(
-                    f"{req_name} [{bk}]: status {t_res.get('status')} != php {php_res.get('status')} (body={t_res.get('body', '')[:160]})"
-                )
             t_ct = t_hdrs.get("content-type", "").split(";")[0].strip().lower()
-            if php_ct and t_ct and php_ct != t_ct:
+            if bool(php_ct) != bool(t_ct):
                 req_diffs.append(f"{req_name} [{bk}]: content-type {t_ct!r} != php {php_ct!r}")
-            if t_res.get("status") == 204 and int(t_res.get("byte_length") or 0) > 0:
-                req_diffs.append(f"{req_name} [{bk}]: 204 response must have empty body")
-            if 300 <= int(php_res.get("status") or 0) < 400:
-                p_loc = _normalize_redirect_location(php_hdrs.get("location"))
-                t_loc = _normalize_redirect_location(t_hdrs.get("location"))
-                if p_loc != t_loc:
-                    req_diffs.append(f"{req_name} [{bk}]: redirect location {t_loc!r} != php {p_loc!r}")
             if php_is_inertia and t_hdrs.get("x-inertia", "").lower() != "true":
                 req_diffs.append(f"{req_name} [{bk}]: missing X-Inertia: true response header")
-            for req_h in spec.get("required_headers") or []:
-                if str(req_h).lower() not in t_hdrs:
-                    req_diffs.append(f"{req_name} [{bk}]: missing required header {req_h}")
-            t_json = t_res.get("json")
-            if forbid_fields and t_json is not None:
-                for leak in _check_forbidden_json_fields(t_json, forbid_fields):
-                    req_diffs.append(f"{req_name} [{bk}]: {leak}")
-            if php_json is not None and t_json is not None:
-                norm_exp = _normalize_backend_origin(_strip_volatile(php_json, volatile, protected_paths=protected_p), backends["php"])
-                norm_act = _normalize_backend_origin(_strip_volatile(t_json, volatile, protected_paths=protected_p), backends[bk])
-                for diff_msg in _diff_laravel_values(norm_exp, norm_act, field_policies=field_policies):
-                    req_diffs.append(f"{req_name} [{bk}]: {diff_msg}")
-            elif (php_json is None) != (t_json is None):
-                req_diffs.append(f"{req_name} [{bk}]: JSON presence mismatch against php")
-            elif php_is_html:
+
+            t_body_norm = str(t_res.get("body", ""))
+            if t_res.get("json") is not None:
+                norm_t_json = _normalize_backend_origin(t_res["json"], backends[bk])
+                t_body_norm = json.dumps(norm_t_json)
+            ev = evaluate_response(
+                {"contract_id": req_name, "feature": "three_way", "method": req_payload["method"], "uri": req_payload["uri"], "expected_response": php_exp_resp, "capture_mode": "three_way"},
+                int(t_res["status"]) if t_res.get("status") is not None else 0,
+                t_hdrs,
+                t_body_norm,
+                actual_set_cookies=t_res.get("set_cookies"),
+                actual_byte_length=t_res.get("byte_length"),
+                actual_sha256=t_res.get("raw_sha256"),
+            )
+            for mm in ev.get("mismatches") or []:
+                req_diffs.append(f"{req_name} [{bk}]: {mm}")
+
+            if php_is_html:
                 p_sig = _extract_html_signature(_normalize_backend_origin(str(php_res.get("body", "")), backends["php"]))
                 t_sig = _extract_html_signature(_normalize_backend_origin(str(t_res.get("body", "")), backends[bk]))
                 if p_sig["title"] != t_sig["title"]:
@@ -1779,7 +2003,7 @@ def compare_three_way_runtimes(
                     req_diffs.append(f"{req_name} [{bk}]: HTML forms {t_forms!r} != php {p_forms!r}")
                 if not spec.get("ignore_raw_body") and p_sig["text"] != t_sig["text"]:
                     req_diffs.append(f"{req_name} [{bk}]: normalized HTML text mismatch against php")
-            elif str(php_res.get("body", "")) != str(t_res.get("body", "")) and not spec.get("ignore_raw_body"):
+            elif php_json is None and "expected_download" not in php_exp_resp and str(php_res.get("body", "")) != str(t_res.get("body", "")) and not spec.get("ignore_raw_body"):
                 req_diffs.append(f"{req_name} [{bk}]: raw response body mismatch against php")
 
         mismatches.extend(req_diffs)
@@ -1824,7 +2048,19 @@ def compare_three_way_runtimes(
         try:
             res = handoff_client.execute(backends[bk], req_payload, timeout=timeout)
         except urllib.error.URLError as exc:
-            mismatches.append(f"{step_name} [{bk}]: connection blocked ({exc})")
+            err_msg = f"{step_name} [{bk}]: connection blocked ({exc})"
+            mismatches.append(err_msg)
+            handoff_results.append(
+                {
+                    "name": step_name,
+                    "backend": bk,
+                    "method": req_payload["method"],
+                    "uri": req_payload["uri"],
+                    "status": None,
+                    "passed": False,
+                    "mismatches": [err_msg],
+                }
+            )
             continue
         for v_k, v_val in handoff_client.variables.items():
             handoff_vars[v_k] = v_val
@@ -1905,12 +2141,62 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rust-url", help="Live Rust URL for 3-way comparison.")
     parser.add_argument("--handoff-file", help="Optional JSON file with requests and handoff steps for --three-way.")
     parser.add_argument("--routes-file", help="JSON list of routes or audit inventory.json for shadow replay.")
+    parser.add_argument("--ws-url", help="Verify WebSocket RFC 6455 handshake on ws:// or wss:// URL.")
+    parser.add_argument("--streaming-spec", help="JSON spec for verify_streaming_inertia_proxy_parity.")
+    parser.add_argument("--livewire-spec", help="JSON spec with php/target Livewire payloads.")
+    parser.add_argument("--vcr-spec", help="JSON spec with php/target outbound VCR calls.")
+    parser.add_argument("--budget-spec", help="JSON spec with latency/query budget metrics.")
+    parser.add_argument("--browser-spec", help="JSON spec for Playwright browser parity verification.")
     parser.add_argument("--target-url", help="Base HTTP URL of running target app.")
     parser.add_argument("--target-cwd", help="Working directory for CLI contract replay.")
     parser.add_argument("--output", help="Optional path for verification JSON output.")
     args = parser.parse_args(argv)
 
-    if args.three_way:
+    if args.ws_url:
+        res = verify_websocket_handshake_and_broadcast_parity(args.ws_url)
+        res["overall_status"] = res["status"]
+    elif args.streaming_spec:
+        sp = json.loads(Path(args.streaming_spec).read_text(encoding="utf-8"))
+        res = verify_streaming_inertia_proxy_parity(
+            sp["php_url"],
+            sp["target_url"],
+            sse_uri=sp.get("sse_uri"),
+            inertia_uri=sp.get("inertia_uri"),
+            inertia_mismatch_version=sp.get("inertia_mismatch_version"),
+            proxy_uri=sp.get("proxy_uri"),
+            localized_uri=sp.get("localized_uri"),
+            locale_header=sp.get("locale_header", "es"),
+        )
+        res["overall_status"] = res["status"]
+    elif args.livewire_spec:
+        lp = json.loads(Path(args.livewire_spec).read_text(encoding="utf-8"))
+        res = verify_livewire_snapshot_parity(lp["php"], lp["target"])
+        res["overall_status"] = res["status"]
+    elif args.vcr_spec:
+        vp = json.loads(Path(args.vcr_spec).read_text(encoding="utf-8"))
+        res = verify_outbound_vcr_cassette_parity(vp.get("php_calls") or [], vp.get("target_calls") or [])
+        res["overall_status"] = res["status"]
+    elif args.budget_spec:
+        bp = json.loads(Path(args.budget_spec).read_text(encoding="utf-8"))
+        res = verify_latency_and_query_budget_gates(
+            bp.get("php_latencies_ms") or [],
+            bp.get("target_latencies_ms") or [],
+            max_p95_ratio=float(bp.get("max_p95_ratio", 2.0)),
+            php_query_counts=bp.get("php_query_counts"),
+            target_query_counts=bp.get("target_query_counts"),
+            max_query_ratio=float(bp.get("max_query_ratio", 1.5)),
+        )
+        res["overall_status"] = res["status"]
+    elif args.browser_spec:
+        brp = json.loads(Path(args.browser_spec).read_text(encoding="utf-8"))
+        res = verify_playwright_browser_parity(
+            brp["php_url"],
+            brp["target_url"],
+            list(brp.get("routes") or []),
+            script_path=Path(brp["script_path"]) if brp.get("script_path") else None,
+        )
+        res["overall_status"] = res["status"]
+    elif args.three_way:
         if not (args.php_url and args.go_url and args.rust_url and args.handoff_file):
             parser.error("--three-way requires --php-url, --go-url, --rust-url, and --handoff-file")
         spec = json.loads(Path(args.handoff_file).read_text(encoding="utf-8"))

@@ -59,12 +59,47 @@ def _slug_feature(uri: str) -> str:
     return re.sub(r"[^a-z0-9_]+", "_", (parts[0] if parts else "root").lower()).strip("_") or "root"
 
 
-def _extract_validation_fields(source_dir: Path, request_files: list[str]) -> dict[str, list[str]]:
+def _extract_validation_fields(
+    source_dir: Path,
+    request_files: list[str],
+    inventory: dict[str, Any] | None = None,
+) -> dict[str, list[str]]:
     fields_by_feature: dict[str, list[str]] = {}
+    if isinstance(inventory, dict):
+        req_rules = inventory.get("request_rules") or {}
+        if isinstance(req_rules, dict):
+            for req_rel, r_map in req_rules.items():
+                if not isinstance(r_map, dict):
+                    continue
+                stem = Path(str(req_rel)).stem.lower()
+                keys = sorted({str(k).split(".")[0] for k in r_map.keys() if str(k).strip()})
+                if keys:
+                    fields_by_feature[stem] = sorted(set(fields_by_feature.get(stem, [])) | set(keys))
+        req_meta = inventory.get("request_metadata") or {}
+        if isinstance(req_meta, dict):
+            for req_rel, meta in req_meta.items():
+                if not isinstance(meta, dict):
+                    continue
+                stem = Path(str(req_rel)).stem.lower()
+                r_keys = list((meta.get("rules") or {}).keys()) if isinstance(meta.get("rules"), dict) else []
+                if r_keys:
+                    clean_keys = sorted({str(k).split(".")[0] for k in r_keys if str(k).strip()})
+                    fields_by_feature[stem] = sorted(set(fields_by_feature.get(stem, [])) | set(clean_keys))
     for rel in request_files:
-        text = (source_dir / rel).read_text(encoding="utf-8", errors="replace")
         stem = Path(rel).stem.lower()
-        keys = sorted(set(RULE_KEY_RE.findall(text)))
+        if stem in fields_by_feature:
+            continue
+        fpath = source_dir / rel
+        if not fpath.is_file():
+            continue
+        text = fpath.read_text(encoding="utf-8", errors="replace")
+        m_rules = re.search(r"function\s+rules\s*\([^)]*\)[^{]*\{(.*)", text, re.DOTALL)
+        scan_slice = m_rules.group(1) if m_rules else text
+        # Stop before messages() / attributes() if present in the same class
+        m_next = re.search(r"\bfunction\s+(?:messages|attributes|withValidator|passedValidation)\s*\(", scan_slice)
+        if m_next:
+            scan_slice = scan_slice[: m_next.start()]
+        keys = sorted({k for k in RULE_KEY_RE.findall(scan_slice) if "." not in k})
         if keys:
             fields_by_feature[stem] = keys
     return fields_by_feature
@@ -190,17 +225,59 @@ def _build_expected_response(
     }
 
 
+SENSITIVE_HEADER_KEYS = frozenset(
+    {"authorization", "cookie", "x-webhook-signature", "stripe-signature", "x-api-key", "proxy-authorization"}
+)
+SENSITIVE_BODY_KEYS = frozenset(
+    {
+        "password",
+        "password_confirmation",
+        "current_password",
+        "secret",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "token",
+        "client_secret",
+        "private_key",
+        "ssn",
+        "credit_card",
+        "card_number",
+        "cvv",
+    }
+)
+
+
 def _redact_headers(headers: dict[str, str]) -> dict[str, str]:
     redacted: dict[str, str] = {}
     for k, v in headers.items():
         if (
-            k.lower() in ("authorization", "cookie", "x-webhook-signature", "stripe-signature")
+            k.lower() in SENSITIVE_HEADER_KEYS
             and not re.search(r"\{\{[^}]+\}\}", str(v))
         ):
             redacted[k] = "<redacted>"
         else:
             redacted[k] = v
     return redacted
+
+
+def _redact_payload(value: Any) -> Any:
+    """Recursively redact sensitive PII, credential, and API-key fields while preserving template tokens."""
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            kl = str(k).lower()
+            if (kl in SENSITIVE_BODY_KEYS or any(tok in kl for tok in ("secret", "password", "api_key", "token"))) and not (
+                isinstance(v, str) and re.search(r"\{\{[^}]+\}\}", v)
+            ):
+                out[k] = "<redacted>"
+            else:
+                out[k] = _redact_payload(v)
+        return out
+    if isinstance(value, list):
+        return [_redact_payload(item) for item in value]
+    return value
 
 
 def _sanitize_hmac(hmac_cfg: Any) -> dict[str, Any] | None:
@@ -222,11 +299,12 @@ def extract_contracts_from_audit(
     db_info = json.loads((audit_dir / "database.json").read_text(encoding="utf-8"))
 
     routes: list[dict[str, Any]] = inventory.get("routes", [])
-    requests_meta = _extract_validation_fields(source_dir, inventory.get("requests", []))
+    requests_meta = _extract_validation_fields(source_dir, inventory.get("requests", []), inventory=inventory)
     tables = set(db_info.get("created_tables", []))
 
     created: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    _non_create_post_suffixes = ("/login", "/logout", "/refresh", "/search", "/export", "/import", "/restore", "/cancel", "/verify", "/auth")
     for idx, route in enumerate(routes):
         method = str(route.get("method", "get")).upper()
         uri = str(route.get("uri", "/"))
@@ -237,10 +315,17 @@ def extract_contracts_from_audit(
             cid = f"{cid_base}_{len(seen_ids)}"
         seen_ids.add(cid)
 
+        uri_l = uri.rstrip("/").lower()
+        is_non_create_post = (
+            uri_l.endswith(_non_create_post_suffixes)
+            or "webhook" in uri_l
+            or "broadcasting/auth" in uri_l
+            or "{" in uri_l
+        )
         expected_status = (
             int(route.get("status_code") or 302)
             if route.get("route_kind") == "redirect"
-            else (201 if method == "POST" and uri.startswith("/api") else 200)
+            else (201 if method == "POST" and uri.startswith("/api") and not is_non_create_post else 200)
         )
         matched_tables = [t for t in sorted(tables) if feature in t.lower() or t.lower().rstrip("s") in feature]
 
@@ -249,8 +334,9 @@ def extract_contracts_from_audit(
             if feature.rstrip("s") in req_name:
                 validation_keys.extend(keys)
 
-        mw = [str(m) for m in (route.get("middleware") or [])]
-        auth_req = any("auth" in m.lower() for m in mw)
+        mw = [str(m).lower() for m in (route.get("middleware") or [])]
+        auth_req = any("auth" in m or "sanctum" in m for m in mw)
+        resolved_uri = re.sub(r"\{[^}]+\}", "1", uri)
         exp_resp: dict[str, Any] = {
             "status": expected_status,
             "validation_error_keys": sorted(set(validation_keys)),
@@ -268,8 +354,9 @@ def extract_contracts_from_audit(
             expected_status=expected_status,
             request={
                 "method": method,
-                "uri": uri,
-                "headers": {"Accept": "application/json"} if "api" in str(route.get("file", "")) else {},
+                "uri": resolved_uri,
+                "uri_template": uri,
+                "headers": {"Accept": "application/json"} if ("api" in str(route.get("file", "")) or uri.startswith("/api")) else {},
             },
             expected_response=exp_resp,
             auth_required=auth_req,
@@ -291,6 +378,7 @@ def extract_contracts_from_audit(
         cmd_name = str(cmd_meta.get("name") or f"command_{idx}")
         safe_cmd = re.sub(r"[^a-z0-9_]+", "_", cmd_name.lower()).strip("_") or f"cmd_{idx}"
         cid = f"console.{safe_cmd}.{idx}.cli.v1"
+        target_cmd = ["{{TARGET_CONSOLE_BIN}}", cmd_name]
         contract = ActionContract(
             contract_id=cid,
             feature="console",
@@ -301,7 +389,7 @@ def extract_contracts_from_audit(
             expected_status=0,
             cli={
                 "source_command": ["php", "artisan", cmd_name],
-                "target_command": ["laravel", cmd_name],
+                "target_command": target_cmd,
                 "expected_exit_code": 0,
             },
             capture_mode="static_audit",
@@ -326,6 +414,15 @@ def extract_contracts_from_audit(
             channel_val = resolved_ch
         safe_ch = re.sub(r"[^a-z0-9_]+", "_", ch_str.lower()).strip("_") or f"channel_{idx}"
         cid = f"broadcasting.auth.{safe_ch}.{idx}.v1"
+        is_presence = channel_val.startswith("presence-")
+        exp_bc: dict[str, Any] = {
+            "status": 200,
+            "json_schema": {
+                "auth": "string",
+                **({"channel_data": "string"} if is_presence else {}),
+            },
+            "field_regex": {"auth": r"^[^:]+:[0-9a-fA-F]{64}$"},
+        }
         contract = ActionContract(
             contract_id=cid,
             feature="broadcasting",
@@ -337,9 +434,10 @@ def extract_contracts_from_audit(
             request={
                 "method": "POST",
                 "uri": "/broadcasting/auth",
+                "headers": {"Accept": "application/json", "Authorization": "Bearer {{TEST_AUTH_TOKEN}}"},
                 "form_body": {"channel_name": channel_val, "socket_id": "1234.5678"},
             },
-            expected_response={"status": 200},
+            expected_response=exp_bc,
             auth_required=True,
             capture_mode="static_audit",
             notes=f"Synthesized from Broadcast::channel('{ch_name}').",
@@ -382,8 +480,8 @@ def capture_http_scenario(
             "uri": uri,
             "headers": _redact_headers(exec_res["request_headers"]),
             "query": scenario.get("query") or {},
-            "json_body": scenario.get("json_body"),
-            "form_body": scenario.get("form_body"),
+            "json_body": _redact_payload(scenario.get("json_body")),
+            "form_body": _redact_payload(scenario.get("form_body")),
             **({"body": scenario["body"]} if "body" in scenario and scenario["body"] is not None else {}),
             **({"multipart_files": scenario.get("multipart_files") or scenario.get("files")} if (scenario.get("multipart_files") or scenario.get("files")) else {}),
             **({"hmac": _sanitize_hmac(scenario.get("hmac"))} if scenario.get("hmac") else {}),
@@ -514,6 +612,43 @@ def capture_cli_scenario(
     return {"contract_id": cid, "exit_code": proc.returncode, "path": str(out_path)}
 
 
+def _synthesize_sample_value(col_name: str, col_meta: dict[str, Any], rule_str: str) -> Any:
+    """Generate a rule-valid synthetic value for a database column and Laravel rule string."""
+    rl = rule_str.lower()
+    if rl:
+        m_in = re.search(r"\bin:([^|]+)", rule_str, re.IGNORECASE)
+        if m_in:
+            opts = [o.strip() for o in m_in.group(1).split(",") if o.strip()]
+            if opts:
+                return opts[0]
+        if "email" in rl:
+            return "parity@example.com"
+        if "uuid" in rl:
+            return "11111111-1111-4111-8111-111111111111"
+        if "url" in rl:
+            return "https://example.com/resource"
+        if "boolean" in rl:
+            return True
+        if "integer" in rl or "numeric" in rl:
+            m_min = re.search(r"\bmin:(\d+)", rl)
+            return max(1, int(m_min.group(1))) if m_min else 1
+        m_min_s = re.search(r"\bmin:(\d+)", rl)
+        if m_min_s:
+            min_len = int(m_min_s.group(1))
+            base = f"SYNTH-{col_name[:8].upper()}"
+            return base if len(base) >= min_len else base + ("X" * (min_len - len(base)))
+    ctype = str(col_meta.get("type") or "").upper()
+    if "INT" in ctype:
+        return 1
+    if "BOOL" in ctype:
+        return True
+    if "DECIMAL" in ctype or "NUMERIC" in ctype:
+        return "19.90"
+    if "UUID" in ctype:
+        return "11111111-1111-4111-8111-111111111111"
+    return f"SYNTH-{col_name[:8].upper()}"
+
+
 def generate_three_way_spec_from_audit(
     audit_dir: Path,
     output_path: Path | None = None,
@@ -577,6 +712,20 @@ def generate_three_way_spec_from_audit(
                         "expected_status": 401,
                     }
                 )
+            auth_key = (method, uri, 200)
+            if auth_key not in seen_req:
+                seen_req.add(auth_key)
+                auth_item: dict[str, Any] = {
+                    "name": f"auth_{_slug_feature(uri)}_200",
+                    "method": "GET",
+                    "uri": uri,
+                    "headers": {"Accept": "application/json", "Authorization": "Bearer {{TEST_AUTH_TOKEN}}"},
+                    "volatile_fields": ["created_at", "updated_at", "deleted_at", "version"],
+                    "expected_status": 200,
+                }
+                if forbid_cols:
+                    auth_item["forbid_fields"] = forbid_cols
+                requests.append(auth_item)
             if not uri.startswith("/api") and (method, uri, 302) not in seen_req:
                 seen_req.add((method, uri, 302))
                 requests.append(
@@ -606,14 +755,17 @@ def generate_three_way_spec_from_audit(
         elif method == "GET" and "{" in uri:
             missing_uri = re.sub(r"\{[^}]+\}", "999999999", uri)
             key = ("GET", missing_uri, 404)
-            if key not in seen_req and not is_auth:
+            if key not in seen_req:
                 seen_req.add(key)
+                hdrs_404 = {"Accept": "application/json"}
+                if is_auth:
+                    hdrs_404["Authorization"] = "Bearer {{TEST_AUTH_TOKEN}}"
                 requests.append(
                     {
                         "name": f"missing_{_slug_feature(uri)}_404",
                         "method": "GET",
                         "uri": missing_uri,
-                        "headers": {"Accept": "application/json"},
+                        "headers": hdrs_404,
                         "expected_status": 404,
                     }
                 )
@@ -632,7 +784,8 @@ def generate_three_way_spec_from_audit(
                     }
                 )
 
-    # Synthesize a sample cross-backend handoff sequence for the first resource table with CRUD routes
+    # Synthesize a sample cross-backend handoff sequence for resource tables (including nested routes)
+    req_rules_map = inventory.get("request_rules") or {}
     sanctum_detected = bool(((inventory.get("data_compatibility") or {}).get("auth_tokens") or {}).get("sanctum_detected"))
     for tbl, tmeta in sorted(eff_tables.items()):
         if tbl in ("users", "migrations", "personal_access_tokens", "sessions", "jobs", "failed_jobs", "cache"):
@@ -643,32 +796,36 @@ def generate_three_way_spec_from_audit(
                 for r in (inventory.get("routes") or [])
                 if isinstance(r, dict)
                 and str(r.get("method", "")).upper() == "POST"
-                and (str(r.get("uri", "")).rstrip("/").endswith(f"/{tbl}"))
+                and (str(r.get("uri", "")).strip("/").split("/")[-1:] == [tbl])
             ),
             None,
         )
         if post_route is None:
             continue
-        api_base = "/" + str(post_route.get("uri") or f"api/{tbl}").strip("/")
+        raw_api_base = "/" + str(post_route.get("uri") or f"api/{tbl}").strip("/")
+        api_base = re.sub(r"\{[^}]+\}", "1", raw_api_base)
         post_mws = [str(m).lower() for m in (post_route.get("middleware") or [])]
         requires_auth_post = any("sanctum" in m or m == "auth" or m.startswith("auth:") for m in post_mws)
         cols = (tmeta.get("columns") or {}) if isinstance(tmeta, dict) else {}
         pk_set = set(tmeta.get("primary_key") or ["id"])
+        tbl_rules: dict[str, str] = {}
+        singular_tbl = tbl.rstrip("s")
+        for req_rel, r_dict in req_rules_map.items():
+            if isinstance(r_dict, dict) and singular_tbl in str(req_rel).lower():
+                for rk, rv in r_dict.items():
+                    tbl_rules[str(rk)] = str(rv)
         sample_body: dict[str, Any] = {}
         for cn, cm in cols.items():
             if cn in pk_set or cn in ("created_at", "updated_at", "deleted_at"):
                 continue
             if cm.get("stored_as") or cm.get("virtual_as"):
                 continue
-            ctype = str(cm.get("type") or "").upper()
-            if "INT" in ctype:
-                sample_body[cn] = 1
-            elif "BOOL" in ctype:
-                sample_body[cn] = True
-            elif "DECIMAL" in ctype or "NUMERIC" in ctype:
-                sample_body[cn] = "19.90"
-            elif cm.get("notnull", True):
-                sample_body[cn] = f"SYNTH-{cn[:8].upper()}"
+            r_str = tbl_rules.get(cn, "")
+            if cm.get("notnull", True) or cn in tbl_rules:
+                val = _synthesize_sample_value(cn, cm if isinstance(cm, dict) else {}, r_str)
+                sample_body[cn] = val
+                if "confirmed" in r_str.lower():
+                    sample_body[f"{cn}_confirmation"] = val
         if sample_body:
             forbid_c = hidden_by_table.get(tbl, [])
             if sanctum_detected and requires_auth_post and not any(s.get("name") == "login_on_php" for s in handoff_steps):
@@ -715,6 +872,111 @@ def generate_three_way_spec_from_audit(
     return spec
 
 
+def import_har_contracts(har_path: Path, contracts_dir: Path) -> list[dict[str, Any]]:
+    """Import HTTP Archive (.har) traffic into sanitized ActionContracts with PII/secret redaction."""
+    import urllib.parse
+
+    har_data = json.loads(har_path.read_text(encoding="utf-8"))
+    entries = ((har_data.get("log") or {}).get("entries") or []) if isinstance(har_data, dict) else []
+    created: list[dict[str, Any]] = []
+    for idx, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            continue
+        req = entry.get("request") or {}
+        resp = entry.get("response") or {}
+        method = str(req.get("method") or "GET").upper()
+        parsed_u = urllib.parse.urlparse(str(req.get("url") or "/"))
+        uri = parsed_u.path or "/"
+        query_map = {
+            str(k): ("<redacted>" if any(s in str(k).lower() for s in ("token", "secret", "key", "password")) else v[0])
+            for k, v in urllib.parse.parse_qs(parsed_u.query).items()
+            if v
+        }
+        req_hdrs = {
+            str(h.get("name")): str(h.get("value") or "")
+            for h in (req.get("headers") or [])
+            if isinstance(h, dict) and h.get("name")
+        }
+        post_data = req.get("postData") or {}
+        json_body = None
+        if isinstance(post_data, dict) and post_data.get("text"):
+            try:
+                json_body = _redact_payload(json.loads(str(post_data["text"])))
+            except json.JSONDecodeError:
+                json_body = None
+        status = int(resp.get("status") or 200)
+        feature = _slug_feature(uri)
+        cid = f"{feature}.{method.lower()}.har.{idx}.v1"
+        contract = ActionContract(
+            contract_id=cid,
+            feature=feature,
+            method=method,
+            uri=uri,
+            kind="http",
+            expected_status=status,
+            request={
+                "method": method,
+                "uri": uri,
+                "headers": _redact_headers(req_hdrs),
+                "query": query_map,
+                "json_body": json_body,
+            },
+            expected_response={"status": status},
+            auth_required=any(h.lower() in ("authorization", "cookie") for h in req_hdrs),
+            capture_mode="har_import",
+            notes=f"Imported from HAR entry {idx}.",
+        )
+        save_contract(contracts_dir, contract)
+        created.append({"contract_id": cid, "feature": feature, "method": method, "uri": uri, "status": status})
+    write_contract_index(contracts_dir)
+    return created
+
+
+def import_access_log_contracts(log_path: Path, contracts_dir: Path) -> list[dict[str, Any]]:
+    """Import Nginx/Apache/JSON access logs into sanitized read-only replay contracts."""
+    line_re = re.compile(r'"(GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE)\s+([^\s"]+)\s+HTTP/[^"]+"\s+(\d{3})')
+    created: list[dict[str, Any]] = []
+    for idx, raw_line in enumerate(log_path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        method = "GET"
+        raw_uri = "/"
+        status = 200
+        if line.startswith("{"):
+            try:
+                rec = json.loads(line)
+                method = str(rec.get("method") or "GET").upper()
+                raw_uri = str(rec.get("uri") or rec.get("path") or "/")
+                status = int(rec.get("status") or 200)
+            except (json.JSONDecodeError, ValueError):
+                continue
+        else:
+            m = line_re.search(line)
+            if not m:
+                continue
+            method, raw_uri, status = m.group(1).upper(), m.group(2), int(m.group(3))
+        path_only = raw_uri.split("?", 1)[0] or "/"
+        feature = _slug_feature(path_only)
+        cid = f"{feature}.{method.lower()}.log.{idx}.v1"
+        contract = ActionContract(
+            contract_id=cid,
+            feature=feature,
+            method=method,
+            uri=path_only,
+            kind="http",
+            expected_status=status,
+            request={"method": method, "uri": path_only, "headers": {}},
+            expected_response={"status": status},
+            capture_mode="access_log",
+            notes=f"Imported from access log line {idx}.",
+        )
+        save_contract(contracts_dir, contract)
+        created.append({"contract_id": cid, "feature": feature, "method": method, "uri": path_only, "status": status})
+    write_contract_index(contracts_dir)
+    return created
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Capture Laravel PHP behavioural contracts.")
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -740,7 +1002,23 @@ def main(argv: list[str] | None = None) -> int:
     p_synth.add_argument("--audit-dir", required=True)
     p_synth.add_argument("--output", required=True)
 
+    p_har = sub.add_parser("from-har", help="Import sanitized contracts from a HAR capture file.")
+    p_har.add_argument("--har", required=True)
+    p_har.add_argument("--output", required=True)
+
+    p_log = sub.add_parser("from-access-log", help="Import sanitized contracts from an HTTP access log.")
+    p_log.add_argument("--log", required=True)
+    p_log.add_argument("--output", required=True)
+
     args = parser.parse_args(argv)
+    if args.mode == "from-har":
+        res = import_har_contracts(Path(args.har), Path(args.output))
+        print(json.dumps({"captured": len(res), "contracts": res}, indent=2))
+        return 0
+    if args.mode == "from-access-log":
+        res = import_access_log_contracts(Path(args.log), Path(args.output))
+        print(json.dumps({"captured": len(res), "contracts": res}, indent=2))
+        return 0
     if args.mode == "synth-three-way":
         res = generate_three_way_spec_from_audit(Path(args.audit_dir), Path(args.output))
         print(json.dumps({"requests": len(res["requests"]), "handoff_steps": len(res["handoff_steps"]), "output": args.output}, indent=2))
