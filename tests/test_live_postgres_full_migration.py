@@ -214,7 +214,9 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                     '\t\treturn web.JSON(map[string]string{"message": "Invalid signature"}).WithStatus(403)\n'
                     '\t}\n'
                     '\tfull, ok := resolveSafeDownloadPath(rel)\n'
-                    '\tif !ok { return web.JSON(map[string]string{"message": "Not found"}).WithStatus(404) }\n'
+                    '\tif !ok {\n'
+                    '\t\treturn web.JSON(map[string]string{"message": "Not found"}).WithStatus(404)\n'
+                    '\t}\n'
                     '\tdata, err := os.ReadFile(full)\n'
                     '\tif err != nil {\n'
                     '\t\treturn web.JSON(map[string]string{"message": "Not found"}).WithStatus(404)\n'
@@ -225,17 +227,29 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                     'func resolveSafeDownloadPath(rel string) (string, bool) {\n'
                     '\tcleaned := filepath.Clean("/" + strings.TrimSpace(rel))\n'
                     '\ttrimmed := strings.TrimPrefix(cleaned, "/")\n'
-                    '\tif trimmed == "" || trimmed == "." || strings.Contains(trimmed, "..") { return "", false }\n'
+                    '\tif trimmed == "" || trimmed == "." || strings.Contains(trimmed, "..") {\n'
+                    '\t\treturn "", false\n'
+                    '\t}\n'
                     '\troot, err := filepath.Abs(filepath.Join("storage", "app"))\n'
-                    '\tif err != nil { return "", false }\n'
+                    '\tif err != nil {\n'
+                    '\t\treturn "", false\n'
+                    '\t}\n'
                     '\tevalRoot, err := filepath.EvalSymlinks(root)\n'
-                    '\tif err != nil { return "", false }\n'
+                    '\tif err != nil {\n'
+                    '\t\treturn "", false\n'
+                    '\t}\n'
                     '\tfull, err := filepath.EvalSymlinks(filepath.Join(root, trimmed))\n'
-                    '\tif err != nil { return "", false }\n'
+                    '\tif err != nil {\n'
+                    '\t\treturn "", false\n'
+                    '\t}\n'
                     '\trelCheck, err := filepath.Rel(evalRoot, full)\n'
-                    '\tif err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) { return "", false }\n'
+                    '\tif err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {\n'
+                    '\t\treturn "", false\n'
+                    '\t}\n'
                     '\tinfo, err := os.Stat(full)\n'
-                    '\tif err != nil || info.IsDir() { return "", false }\n'
+                    '\tif err != nil || info.IsDir() {\n'
+                    '\t\treturn "", false\n'
+                    '\t}\n'
                     '\treturn full, true\n'
                     '}\n',
                     encoding="utf-8",
@@ -681,9 +695,17 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                 _wait_ready(f"{rust_url}/api/orders")
 
                 # Native quality gates, PHP independence & security scan on Go target
-                rc_gates = adapter_mod.main(
-                    ["run-gates", "--target", str(go_app), "--kind", "go", "--output", str(mig / "verification" / "native-gates.json")]
-                )
+                prev_db_url = os.environ.get("DATABASE_URL")
+                os.environ["DATABASE_URL"] = go_dsn
+                try:
+                    rc_gates = adapter_mod.main(
+                        ["run-gates", "--target", str(go_app), "--kind", "go", "--output", str(mig / "verification" / "native-gates.json")]
+                    )
+                finally:
+                    if prev_db_url is None:
+                        os.environ.pop("DATABASE_URL", None)
+                    else:
+                        os.environ["DATABASE_URL"] = prev_db_url
                 self.assertEqual(rc_gates, 0)
                 self.assertTrue(adapter_mod.check_php_independence(go_app)["independent"])
                 self.assertTrue(adapter_mod.check_php_independence(rust_app)["independent"])
