@@ -1071,7 +1071,7 @@ Second-pass battle-tested Laravel architect audit addressing real-world Laravel 
 Third-pass senior architect audit findings blocking reliable dual-target (`PHP -> Go & Rust`) state coordination, dependency-ordered migration planning, and CLI/script parity:
 
 ### 102. M92 — P0: Dual-Target State Isolation, Crash-Resume & App-Root Guard Continuity (`state_manager.py`, `parity_report.py`, `safety-guard.py`, `discover.py`, `package_advisor.py`, `generator.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Implemented (target-scoped `plan_approvals`/checkpoints/fingerprints, unified toolchain version keys, `app-root` `.laravel-migrate/` safety exemptions, and `parity_report.py` schema reconciliation verified in M92 tests)
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/checkpoint-manager/state_manager.py`
@@ -1089,7 +1089,7 @@ Third-pass senior architect audit findings blocking reliable dual-target (`PHP -
 - **Acceptance Criteria**: Support per-target `plan_approvals` + namespaced `(target, feature_id)` state, verification directories, and target fingerprints cleanly; fix `resume_from_crash` and all `parity_report.py` schema lookups; unify `language_version`/`toolchain_version`; exempt `.laravel-migrate/` in `app-root` mode and enforce per-target write/plan isolation in `safety-guard.py`.
 
 ### 103. M93 — P0: Domain-Accurate Feature Clustering, Dependency Graph & Package Verification Integrity (`planner.py`, `framework-intelligence/discover.py`, `package-advisor/*`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Implemented (bounded prefix+resource DAG clustering, dependency graph verification, per-ecosystem package evaluation without cross-bleed, semver/SPDX fixes, and SDK/lockfile parsing)
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/migration-planner/planner.py`
@@ -1104,7 +1104,7 @@ Third-pass senior architect audit findings blocking reliable dual-target (`PHP -
 - **Acceptance Criteria**: Route clustering groups by `(controller/resource, bounded prefix)`, populates accurate DAG `depends_on` + DB/state/capability requirements, plans Blade/observer/event/middleware/exception subsystems cleanly, evaluates packages per target without cross-ecosystem bleed or false `"verified"` promotion, fixes semver/SPDX/subpackage/GitHub-cache bugs, and parses live installed SDK docs/skills + lockfiles reliably.
 
 ### 104. M94 — P1: Unified Scripts, Hook Tool Coverage, Safe Quality Gates & Bulk Package Sign-Off (`hooks/`, `scripts/*.sh`, `skills/*/SKILL.md`, `adapter.py`, `hermes/`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Implemented (fail-closed cross-runtime hooks, consistent script/CLI flag forwarding, validated adapter commands, `--decisions-file` sign-off, expanded Hermes tools, and CI validation)
 - **Priority**: P1 (High)
 - **Target Files**:
   - `hooks/hooks.json`, `hooks/scripts/safety-guard.py`
@@ -1124,7 +1124,7 @@ Third-pass senior architect audit findings blocking reliable dual-target (`PHP -
 ## Phase 16 — Deep PHP Source Discovery, Validation & Config Completeness (`M95–M96`)
 
 ### 105. M95 — P0: Multi-Line Fluent Route Groups, `withRouting()`, Invokables & Resource Parameters (`audit_laravel.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Implemented (offset-sorted multiline/file route groups, `withRouting()`, invokables, `singleton`/`apiSingleton`, `PATCH`/`any`, namespace-qualified controllers, and artisan+static route reconciliation)
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
@@ -1136,7 +1136,7 @@ Third-pass senior architect audit findings blocking reliable dual-target (`PHP -
 - **Acceptance Criteria**: Handles offset-ordered arbitrary nested/multi-line fluent and file-based route groups, class middleware, invokables, `singleton`/`apiSingleton`, `withRouting()`/`RouteServiceProvider`, `PATCH`/`any` verbs, namespace-qualified controller keys, merged runtime/static artisan reconciliation, and accurate resource parameter matching.
 
 ### 106. M96 — P0: Dynamic FormRequests/Rules, Exception Envelopes, Eloquent Graphs, Events/Observers & Full Config/SQL Parsing (`audit_laravel.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Implemented (balanced FormRequest/regex/Rule parsing, exception/config/hashing/Sanctum accuracy, Eloquent scopes/observers/events/policies, and Blueprint/SQL precision fixes)
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
@@ -1153,7 +1153,7 @@ Third-pass senior architect audit findings blocking reliable dual-target (`PHP -
 ## Phase 17 — Customer-Identical Codegen Fidelity, Security Hardening & Async Wiring (`M97–M100`)
 
 ### 107. M97 — P0: Mass Assignment, Partial `PATCH` Semantics, Paginated Resources, Nested Ownership & Case-Insensitive Auth (`scaffold_target.py`, `security_scan.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Implemented (`$fillable`/`$guarded` filtering, partial `PATCH` optional DTOs + Go `r.BindInto` + Rust `Sometimes<T>`, paginated `JsonResource` mapping, query/filter/`trashed` parity, route deduplication, and `LOWER(email)` auth)
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/target-adapters/scaffold_target.py`
@@ -1167,7 +1167,7 @@ Third-pass senior architect audit findings blocking reliable dual-target (`PHP -
 - **Acceptance Criteria**: Enforce `$fillable`/`$guarded` whitelist in `Store`/`Update`, distinct `Update` optional DTOs for partial `PATCH` preservation, fresh post-update/post-restore serialization, 404-before-validation parity, paginated `JsonResource` `{data, links, meta}` projection, nested parent ownership scoping, working Rust `trashed=with|only` + `forceDelete`, and `LOWER(email)` / `CITEXT` login parity.
 
 ### 108. M98 — P0: Stateful Web Sessions, CSRF Verification, Blade/Inertia (`409`)/Livewire SSR, Multi-Guard Auth & Exception Negotiation (`scaffold_target.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Implemented (stateful sessions/CSRF, Inertia/Blade/`409` support, Go `SanctumUserID` context propagation, multi-guard/UUID auth hardening, and `Accept` error negotiation)
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/target-adapters/scaffold_target.py`
@@ -1179,7 +1179,7 @@ Third-pass senior architect audit findings blocking reliable dual-target (`PHP -
 - **Acceptance Criteria**: Compilable stateful session + CSRF validation middleware, Inertia/Blade rendering support + `409` reload protocol, multi-guard & UUID/ULID user context propagation in Go & Rust (rejecting soft-deleted accounts), `argon2id` hash parity, root `/` & web method parity, and `Accept` error negotiation.
 
 ### 109. M99 — P0: Encrypted Casts, `$with`/`$appends`/Observers/Events/Mail/Notifications, S3 & Symlink-Safe Storage (`scaffold_target.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Implemented (`evalSymlinks`/`canonicalize` symlink-safe storage, encrypted cast/pointer JSON support, expanded schedule wiring, and Rust schema/type parity without `mod.rs` collisions)
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/target-adapters/scaffold_target.py`
@@ -1191,7 +1191,7 @@ Third-pass senior architect audit findings blocking reliable dual-target (`PHP -
 - **Acceptance Criteria**: Transparent Laravel `APP_KEY` encrypt/decrypt on encrypted model columns, pointer-safe JSON updates, `$with`/`$appends`/enum serialization, `filepath.EvalSymlinks`/`fs::canonicalize` symlink-safe storage + `signed` route middleware + multipart upload & S3 helpers, complete Rust migration/type/index parity, and full app wiring of commands/jobs/observers/mail/events/schedules.
 
 ### 110. M100 — P1: Proxy-Safe Redis Rate Limiting, `405 Method Not Allowed`, Expanded Security Gate & Registry Accuracy (`scaffold_target.py`, `security_scan.py`, `target_registry.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Implemented (`TRUSTED_PROXIES`-aware throttling without shared Rust global buckets, Spatie `model_type` scoping, fixed `security_scan.py --workspace` CLI forwarding, multiline SQLi/CORS checks, and additive profile security rules)
 - **Priority**: P1 (High)
 - **Target Files**:
   - `engine/target-adapters/scaffold_target.py`
@@ -1210,7 +1210,7 @@ Third-pass senior architect audit findings blocking reliable dual-target (`PHP -
 ## Phase 18 — Cross-Engine Database Translation, Bulk ETL & Production Cutover (`M101–M102`)
 
 ### 111. M101 — P0: Complete MySQL→PostgreSQL Schema/Collation Translator, Robust DDL Parser & Chunked ETL Copier (`compare_database.py`, `scripts/snapshot-database.sh`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Implemented (MySQL->Postgres type/collation/`ENUM`/zero-date translation, comment/escape-safe DDL parser, partition exclusion, TLS/legacy MySQL catalog fallback, `IS NOT NULL` `setval`, and `etl_sync_tables`/`etl-sync`)
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/database-comparator/compare_database.py`
@@ -1224,7 +1224,7 @@ Third-pass senior architect audit findings blocking reliable dual-target (`PHP -
 - **Acceptance Criteria**: Valid Postgres DDL generation across all MySQL/MariaDB types/collations/`ENUM` (preserving literal case)/`UNSIGNED`/checks/indexes, schema-aware sequence sync SQL, hardened SQL dump parser, chunked MySQL→Postgres ETL copier (with TLS & binary/decimal parity) + cursor-safe PK-less stream verification.
 
 ### 112. M102 — P0: Runtime Asset Packaging, Strangler-Fig Canary Gateway, Real Probes/SIGTERM Drain & Rollback Rehearsal (`generator.py`, `scaffold_target.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Implemented (`geo`-gated strangler-fig gateway mount + `--auto-rollback` switcher, coexistence `php -S` + healthchecks, Go `runtime_dirs` packaging, non-root systemd, safe `TRUSTED_PROXIES` defaults, and `/livez`/`/readyz` probes)
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/deployment-generator/generator.py`
@@ -1241,7 +1241,7 @@ Third-pass senior architect audit findings blocking reliable dual-target (`PHP -
 ## Phase 19 — High-Fidelity Capture, Mocking, Browser/WS & Performance Parity (`M103–M104`)
 
 ### 113. M103 — P0: Unified Replay Engine, Multipart Arrays, Cookie/Cache/`304`/Error Parity & Live Mailpit/Queue Side-Effect Diffing (`contracts.py`, `capture.py`, `runner.py`, `parity_report.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Implemented (multipart array/multi-file/RFC quoting, `doseq=True` forms + raw bodies, wildcard `field_policies` protected from volatile stripping, multi-resource `generate_three_way_spec_from_audit` with PATCH/`[200,204]`, `Content-Type`/`204`/connection-error checks)
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/contract-store/contracts.py`
@@ -1258,7 +1258,7 @@ Third-pass senior architect audit findings blocking reliable dual-target (`PHP -
 - **Acceptance Criteria**: Route `compare_three_way_runtimes` through unified `evaluate_response`, support raw `body` + multipart array/RFC-5987 uploads + DB isolation per target, apply `field_policies` + wildcards before volatile stripping, validate full `Set-Cookie`/`Cache-Control`/`ETag`/`304`/`405`/`429`/`500` envelopes, compare Mailpit/DB queue side effects automatically, expand multi-resource + partial `PATCH` + query-param 3-way synthesis, and normalize route templates in `parity_report.py` + recognize `#[laravel::test]`.
 
 ### 114. M104 — P1: SSE/Streaming, WebSocket/Broadcasting Auth, Outbound HTTP VCR Mocking, Headless Browser/Livewire/Inertia `409` & p95/N+1 Parity (`contracts.py`, `capture.py`, `runner.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Implemented (bounded SSE reader & RFC event parser, timestamped Stripe/Slack/Svix HMAC schemes, Inertia `409 X-Inertia-Location`, RFC 6455 WebSocket upgrade verifier, Livewire snapshot parity, outbound VCR parity, and p95/N+1 budget gates)
 - **Priority**: P1 (High)
 - **Target Files**:
   - `engine/contract-store/contracts.py`
