@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Callable
 
@@ -93,9 +94,10 @@ def _evaluate_candidate(
             query_clearlydefined=query_extended_apis,
             http_get=http_get,
         )
+        osv_pkg = str(reg_meta.get("module") or reg_meta.get("package") or pkg)
         sec_info = verify_security_osv(
             registry,
-            pkg,
+            osv_pkg,
             reg_meta.get("latest_version"),
             online=query_extended_apis,
             http_post=http_post,
@@ -173,7 +175,17 @@ def evaluate_single_package(
     ts = discovery_ts or utc_now_iso()
     usage = scan_package_usage(pkg, corpus, lock_meta)
 
-    if section_name == "require_dev" and pkg not in CORE_FRAMEWORK_RULES and not usage.get("imported_symbols"):
+    prod_syms = (
+        usage.get("production_imported_symbols")
+        if "production_imported_symbols" in usage
+        else usage.get("imported_symbols")
+    )
+    prod_obs = (
+        usage.get("production_observed")
+        if "production_observed" in usage
+        else usage.get("observed_in_source")
+    )
+    if section_name == "require_dev" and pkg not in CORE_FRAMEWORK_RULES and not prod_syms and not prod_obs:
         return {
             "package": pkg,
             "section": section_name,
@@ -200,7 +212,7 @@ def evaluate_single_package(
             "unresolved_questions": [],
         }
 
-    if pkg.startswith("ext-"):
+    if pkg.startswith(("ext-", "lib-")) or pkg == "composer-runtime-api":
         return {
             "package": pkg,
             "section": section_name,
@@ -208,8 +220,8 @@ def evaluate_single_package(
             "locked": locked,
             "classification": "runtime_extension",
             "requires_developer_decision": False,
-            "summary": "PHP C extension; verify native Go/Rust stdlib or crate coverage only if explicitly invoked.",
-            "detected_functionality": [f"PHP runtime extension `{pkg}`"],
+            "summary": "PHP runtime or library constraint; verify native Go/Rust stdlib or system library coverage only if explicitly invoked.",
+            "detected_functionality": [f"PHP runtime dependency `{pkg}`"],
             "required_capabilities": [pkg],
             "recommended_approach": {
                 "tier": "native_stdlib_implementation",
@@ -285,12 +297,17 @@ def evaluate_single_package(
     pkg_cand_input = (candidate_specs or {}).get(pkg) or {}
 
     active_ecosystems = list(ecosystems or list_registered_ecosystems())
+    disc_ecos = (
+        [primary_ecosystem]
+        if (primary_ecosystem and primary_ecosystem in active_ecosystems)
+        else active_ecosystems
+    )
     raw_by_eco: dict[str, list[dict[str, Any]]] = {
         eco: list(pkg_cand_input.get(eco) or []) for eco in active_ecosystems
     }
 
     if discover:
-        for eco in active_ecosystems:
+        for eco in disc_ecos:
             seen_eco = {str(c.get("package")) for c in raw_by_eco[eco]}
             eco_queries = list(caps["capability_search_queries"].get(eco) or [])
             for q in eco_queries[:2]:
@@ -300,8 +317,8 @@ def evaluate_single_package(
                         raw_by_eco[eco].append(found)
 
     toolchains = target_toolchains or {}
-    eval_by_eco: dict[str, list[dict[str, Any]]] = {}
-    for eco in active_ecosystems:
+    eval_by_eco: dict[str, list[dict[str, Any]]] = {eco: [] for eco in active_ecosystems}
+    for eco in disc_ecos:
         eval_by_eco[eco] = [
             _evaluate_candidate(
                 registry=eco,
@@ -339,18 +356,28 @@ def evaluate_single_package(
 
     check_ecos = [primary_ecosystem] if (primary_ecosystem and primary_ecosystem in eval_by_eco) else list(eval_by_eco.keys())
     has_verified_candidate = any(
-        c.get("verification_status") in ("verified", "partially_verified")
+        c.get("verification_status") == "verified"
         for eco in check_ecos
         for c in eval_by_eco.get(eco, [])
     )
-    overall_verification = (
-        "verified"
-        if has_verified_candidate
-        else ("partially_verified" if classification == "custom_implementation_recommended" else "unverified")
+    has_partial_candidate = any(
+        c.get("verification_status") == "partially_verified"
+        for eco in check_ecos
+        for c in eval_by_eco.get(eco, [])
     )
+    if has_verified_candidate:
+        overall_verification = "verified"
+    elif has_partial_candidate or classification == "custom_implementation_recommended":
+        overall_verification = "partially_verified"
+    else:
+        overall_verification = "unverified"
 
     unresolved: list[str] = []
-    if not has_verified_candidate and any(caps["capability_search_queries"].values()):
+    if not has_verified_candidate and has_partial_candidate:
+        unresolved.append(
+            "Candidate metadata is only partially verified (missing license, security, adoption, integration, or feature verification); complete verification before approval."
+        )
+    elif not has_verified_candidate and any(caps["capability_search_queries"].values()):
         unresolved.append(
             "Ecosystem candidates not yet verified online; inspect capability_search_queries during planning with --discover or verified LLM candidate specs."
         )
@@ -384,6 +411,94 @@ def evaluate_single_package(
         "discovery_timestamp": ts,
         "unresolved_questions": unresolved,
     }
+
+
+def _inspect_npm_and_repositories(
+    packages_json: dict[str, Any],
+    source_dir: Path | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Inspect npm frontend/SSR dependencies and custom Composer repositories."""
+    npm_entries: list[dict[str, Any]] = []
+    npm_raw: dict[str, Any] = dict(packages_json.get("npm") or {})
+    if not npm_raw and source_dir is not None:
+        pkg_json_path = source_dir / "package.json"
+        if pkg_json_path.is_file():
+            try:
+                pkg_data = json.loads(pkg_json_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(pkg_data, dict):
+                    npm_raw = {
+                        "dependencies": pkg_data.get("dependencies") or {},
+                        "devDependencies": pkg_data.get("devDependencies") or {},
+                    }
+            except OSError:
+                npm_raw = {}
+            except ValueError:
+                npm_raw = {}
+
+    sec_maps: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(npm_raw.get("dependencies"), dict) or isinstance(npm_raw.get("devDependencies"), dict):
+        if isinstance(npm_raw.get("dependencies"), dict):
+            sec_maps.append(("dependencies", npm_raw["dependencies"]))
+        if isinstance(npm_raw.get("devDependencies"), dict):
+            sec_maps.append(("devDependencies", npm_raw["devDependencies"]))
+    elif npm_raw:
+        sec_maps.append(("dependencies", npm_raw))
+
+    server_coupled_markers = ("inertia", "ziggy", "echo", "reverb", "pusher", "ssr", "vite-plugin")
+    for sec_name, deps in sec_maps:
+        for pkg_name, ver in sorted(deps.items()):
+            low = str(pkg_name).lower()
+            coupled = any(m in low for m in server_coupled_markers)
+            npm_entries.append(
+                {
+                    "package": pkg_name,
+                    "section": sec_name,
+                    "constraint": str(ver or ""),
+                    "migration_impact": "server_protocol_coupled" if coupled else "frontend_asset_build",
+                }
+            )
+
+    custom_repos: list[dict[str, Any]] = []
+    comp_data: dict[str, Any] = dict(packages_json.get("composer") or {})
+    repos_raw = comp_data.get("repositories")
+    autoload_info: dict[str, Any] = dict(comp_data.get("autoload") or {})
+    if source_dir is not None:
+        comp_path = source_dir / "composer.json"
+        if comp_path.is_file():
+            try:
+                disk_comp = json.loads(comp_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(disk_comp, dict):
+                    if repos_raw is None:
+                        repos_raw = disk_comp.get("repositories")
+                    if not autoload_info and isinstance(disk_comp.get("autoload"), dict):
+                        autoload_info = dict(disk_comp.get("autoload") or {})
+            except (OSError, ValueError):
+                pass
+
+    if isinstance(repos_raw, list):
+        for r in repos_raw:
+            if isinstance(r, dict):
+                custom_repos.append(
+                    {
+                        "type": str(r.get("type") or "unknown"),
+                        "url": r.get("url"),
+                        "name": r.get("name"),
+                        "review_note": "Custom Composer repository requires inspecting private/local package parity manually.",
+                    }
+                )
+    elif isinstance(repos_raw, dict):
+        for r_name, r in repos_raw.items():
+            if isinstance(r, dict):
+                custom_repos.append(
+                    {
+                        "type": str(r.get("type") or "unknown"),
+                        "url": r.get("url"),
+                        "name": r_name,
+                        "review_note": "Custom Composer repository requires inspecting private/local package parity manually.",
+                    }
+                )
+
+    return npm_entries, custom_repos
 
 
 def assess_packages(
@@ -439,6 +554,7 @@ def assess_packages(
             )
             assessments.append(entry)
 
+    npm_entries, custom_repos = _inspect_npm_and_repositories(packages_json, source_dir)
     decisions_needed = [a["package"] for a in assessments if a["requires_developer_decision"]]
     return {
         "schema_version": 2,
@@ -450,4 +566,6 @@ def assess_packages(
         "decisions_required_count": len(decisions_needed),
         "decisions_required_packages": decisions_needed,
         "packages": assessments,
+        "npm_packages": npm_entries,
+        "custom_repositories": custom_repos,
     }

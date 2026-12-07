@@ -2,13 +2,46 @@
 
 from __future__ import annotations
 
+import re
 import urllib.parse
 from typing import Any
 
 from discovery.http_client import HttpGetFn, get_json
 
-PERMISSIVE_SPDX = {"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Unlicense", "Zlib", "BSL-1.0"}
-WEAK_COPYLEFT_SPDX = {"MPL-2.0", "LGPL-2.1", "LGPL-3.0", "LGPL-2.1-only", "LGPL-3.0-only"}
+PERMISSIVE_SPDX = {
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "CC0-1.0",
+    "Unlicense",
+    "Zlib",
+    "BSL-1.0",
+}
+WEAK_COPYLEFT_SPDX = {
+    "MPL-1.1",
+    "MPL-2.0",
+    "LGPL-2.0",
+    "LGPL-2.0-only",
+    "LGPL-2.0-or-later",
+    "LGPL-2.1",
+    "LGPL-2.1-only",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later",
+}
+
+_STRICTNESS_RANK = {
+    "permissive": 0,
+    "weak_copyleft": 1,
+    "custom_or_review": 2,
+    "unknown": 2,
+    "copyleft": 3,
+}
 
 
 def fetch_clearlydefined_license(
@@ -41,36 +74,87 @@ def fetch_clearlydefined_license(
     return {"status": "unverified", "license": None, "source": "clearlydefined"}
 
 
+def _classify_single_spdx_id(lic_id: str) -> str:
+    """Classify a single base SPDX identifier (weak-copyleft checked before general GPL)."""
+    cleaned = lic_id.strip()
+    if not cleaned:
+        return "unknown"
+    upper = cleaned.upper()
+    if cleaned in WEAK_COPYLEFT_SPDX or upper.startswith("LGPL"):
+        return "weak_copyleft"
+    if cleaned in PERMISSIVE_SPDX:
+        return "permissive"
+    if "AGPL" in upper or "GPL" in upper:
+        return "copyleft"
+    return "custom_or_review"
+
+
+def _tokenize_spdx(expr: str) -> list[str]:
+    """Tokenize an SPDX license expression preserving parentheses and boolean operators."""
+    return re.findall(r"\(|\)|/|[^\s()/]+", expr)
+
+
 def classify_spdx(license_str: str | None) -> str:
     """Categorize an SPDX license expression into permissive/weak_copyleft/copyleft/unknown."""
-    if not license_str:
+    if not license_str or not str(license_str).strip():
         return "unknown"
-    norm = str(license_str).replace("(", " ").replace(")", " ").replace("/", " OR ")
-    # Disjunctive OR branches satisfy license if any alternative is permissive;
-    # conjunctive AND branches satisfy permissive only if every required branch is permissive.
-    or_branches = [b.strip() for b in norm.split(" OR ") if b.strip()]
-    branch_cats: list[str] = []
-    for branch in or_branches:
-        tokens = {tok.strip() for tok in branch.split(" AND ") for tok in tok.split() if tok.strip() and tok.strip() not in {"AND", "WITH", "OR"}}
-        if not tokens:
-            continue
-        if any("GPL" in tok or "AGPL" in tok for tok in tokens):
-            branch_cats.append("copyleft")
-        elif tokens & WEAK_COPYLEFT_SPDX and (tokens <= (PERMISSIVE_SPDX | WEAK_COPYLEFT_SPDX)):
-            branch_cats.append("weak_copyleft")
-        elif tokens <= PERMISSIVE_SPDX:
-            branch_cats.append("permissive")
-        else:
-            branch_cats.append("custom_or_review")
-    if "permissive" in branch_cats:
+    tokens = _tokenize_spdx(str(license_str).strip())
+    if not tokens:
+        return "unknown"
+
+    pos = 0
+
+    def _peek() -> str | None:
+        return tokens[pos] if pos < len(tokens) else None
+
+    def _parse_or() -> str:
+        vals = [_parse_and()]
+        while (_peek() or "") in ("OR", "/"):
+            pos_inc()
+            vals.append(_parse_and())
+        return min(vals, key=lambda c: _STRICTNESS_RANK.get(c, 2))
+
+    def _parse_and() -> str:
+        vals = [_parse_atom()]
+        while (_peek() or "") == "AND":
+            pos_inc()
+            vals.append(_parse_atom())
+        # Conjunction requires satisfying every branch, so strictest category wins.
+        if "copyleft" in vals:
+            return "copyleft"
+        if "custom_or_review" in vals or "unknown" in vals:
+            return "custom_or_review"
+        if "weak_copyleft" in vals:
+            return "weak_copyleft"
         return "permissive"
-    if "weak_copyleft" in branch_cats:
-        return "weak_copyleft"
-    if "copyleft" in branch_cats:
-        return "copyleft"
-    if branch_cats:
-        return branch_cats[0]
-    return "unknown"
+
+    def _parse_atom() -> str:
+        tok = _peek()
+        if tok is None:
+            return "unknown"
+        if tok == "(":
+            pos_inc()
+            inner = _parse_or()
+            if _peek() == ")":
+                pos_inc()
+            return inner
+        if tok in ("AND", "OR", "/", ")", "WITH"):
+            pos_inc()
+            return "unknown"
+        pos_inc()
+        base_cat = _classify_single_spdx_id(tok)
+        if _peek() == "WITH":
+            pos_inc()
+            if _peek() not in (None, "(", ")", "AND", "OR", "/"):
+                pos_inc()
+        return base_cat
+
+    def pos_inc() -> None:
+        nonlocal pos
+        pos += 1
+
+    result = _parse_or()
+    return result or "unknown"
 
 
 def verify_license(

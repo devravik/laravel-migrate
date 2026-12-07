@@ -1159,6 +1159,312 @@ class TestPlannerAdaptersAndDeploymentPipeline(unittest.TestCase):
         self.assertEqual(runner_mod.classify_php_password_hash("$2y$12$abcdefghij")["normalized_prefix_for_go_rust"], "$2b$")
         self.assertEqual(runner_mod.classify_php_password_hash("$argon2id$v=19$m=65536")["algorithm"], "argon2id")
 
+    def test_topological_plan_sorting_db_objects_go_paths_and_cycle_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_app = ws / "shop-php"
+            for rel in (
+                "routes",
+                "config",
+                "app/Models",
+                "app/Console/Commands",
+                "app/Mail",
+                "resources/views/mail",
+                "database/migrations",
+            ):
+                (php_app / rel).mkdir(parents=True, exist_ok=True)
+            (php_app / "composer.json").write_text(
+                json.dumps({"require": {"laravel/framework": "^12.0"}}), encoding="utf-8"
+            )
+            (php_app / "routes" / "web.php").write_text(
+                "<?php\n"
+                "Route::get('/', fn() => 'ok');\n"
+                "Route::get('/categories', [CategoryController::class, 'index']);\n"
+                "Route::get('/statuses', [StatusController::class, 'index']);\n"
+                "Route::post('/orders', [OrderController::class, 'store']);\n",
+                encoding="utf-8",
+            )
+            (php_app / "routes" / "console.php").write_text(
+                "<?php\nSchedule::command('orders:sync')->daily();\n", encoding="utf-8"
+            )
+            (php_app / "app" / "Console" / "Commands" / "SyncOrders.php").write_text(
+                "<?php class SyncOrders { protected $signature = 'orders:sync'; }\n", encoding="utf-8"
+            )
+            (php_app / "app" / "Mail" / "OrderMail.php").write_text("<?php class OrderMail {}\n", encoding="utf-8")
+            (php_app / "resources" / "views" / "mail" / "order.blade.php").write_text("<p>Order</p>\n", encoding="utf-8")
+            (php_app / "config" / "filesystems.php").write_text(
+                "<?php return ['disks' => ['local' => [], 's3' => []]];\n", encoding="utf-8"
+            )
+            (php_app / "database" / "migrations" / "2024_01_01_000001_create_categories_table.php").write_text(
+                "<?php Schema::create('categories', function ($t) { $t->id(); $t->string('name'); });\n",
+                encoding="utf-8",
+            )
+            (php_app / "database" / "migrations" / "2024_01_01_000002_create_orders_table.php").write_text(
+                "<?php Schema::create('orders', function ($t) { $t->id(); $t->foreignId('category_id')->constrained('categories'); });\n",
+                encoding="utf-8",
+            )
+
+            mig = ws / ".laravel-migrate"
+            audit_mod.audit_laravel_app(php_app, mig / "audit")
+            fi_dir = mig / "framework-intelligence" / "go"
+            fi_dir.mkdir(parents=True)
+            (fi_dir / "version.json").write_text(json.dumps({"framework": "laravel-go", "toolchain_version": "1.25"}), encoding="utf-8")
+            (fi_dir / "skills-index.json").write_text(
+                json.dumps({"skills": [{"name": "writing-laravel-go-apps"}, {"name": "database-and-models"}]}),
+                encoding="utf-8",
+            )
+
+            plan = planner_mod.generate_migration_plan(
+                mig / "audit", fi_dir, mig / "contracts", "go", mig / "plans" / "go"
+            )
+            priorities = [f["priority"] for f in plan["features"]]
+            self.assertEqual(priorities, list(range(1, len(plan["features"]) + 1)))
+
+            by_name = {f["feature"]: f for f in plan["features"]}
+            # Topological order: categories precedes orders (FK), console precedes scheduler, blade_views precedes notifications_mail
+            self.assertLess(by_name["categories"]["priority"], by_name["orders"]["priority"])
+            self.assertIn("categories", by_name["orders"]["depends_on"])
+            self.assertIn("console", by_name["scheduler"]["depends_on"])
+            self.assertLess(by_name["console"]["priority"], by_name["scheduler"]["priority"])
+            self.assertIn("blade_views", by_name["notifications_mail"]["depends_on"])
+            self.assertLess(by_name["blade_views"]["priority"], by_name["notifications_mail"]["priority"])
+
+            # Singularization, no bogus models/root.go, Go middleware/handlers/storage_compat paths, target_artifacts
+            self.assertIn("models/category.go", by_name["categories"]["target_artifacts"])
+            self.assertIn("models/status.go", by_name["statuses"]["target_artifacts"])
+            self.assertNotIn("models/root.go", by_name["root"]["target_artifacts"])
+            self.assertEqual(by_name["categories"]["target_artifacts"], by_name["categories"]["target_layout_hints"])
+            self.assertIn("handlers/storage_compat/storage_compat.go", by_name["storage"]["target_artifacts"])
+            for f in plan["features"]:
+                for p in f["target_artifacts"]:
+                    self.assertNotIn("http/middleware", p)
+                    self.assertNotIn("http/handlers", p)
+
+            # DB objects populated and state boundaries scoped specifically
+            self.assertIn("orders", by_name["orders"]["required_database_objects"])
+            self.assertIn("categories", by_name["categories"]["required_database_objects"])
+            self.assertEqual(by_name["root"]["required_state_boundaries"], [])
+            self.assertEqual(by_name["statuses"]["required_state_boundaries"], [])
+            self.assertIn("state.database_records", by_name["orders"]["required_state_boundaries"])
+
+            # Mutual FK cycle produces diagnostics file + cycle_resolutions and breaks soft cycle cleanly
+            db_path = mig / "audit" / "database.json"
+            db_data = json.loads(db_path.read_text(encoding="utf-8"))
+            db_data["effective_schema"]["categories"]["foreign_keys"] = [
+                {"columns": ["featured_order_id"], "table": "orders", "references": ["id"]}
+            ]
+            db_path.write_text(json.dumps(db_data), encoding="utf-8")
+
+            cycle_plan = planner_mod.generate_migration_plan(
+                mig / "audit", fi_dir, mig / "contracts", "go", mig / "plans" / "go-cycle"
+            )
+            self.assertTrue(cycle_plan["dependency_cycles"])
+            self.assertTrue(cycle_plan["dependency_cycle_resolutions"])
+            self.assertTrue((mig / "plans" / "go-cycle" / "dependency-diagnostics.json").is_file())
+            self.assertTrue(cycle_plan["feature_dependency_graph"]["valid"])
+
+            with self.assertRaises(ValueError):
+                planner_mod.generate_migration_plan(
+                    mig / "audit",
+                    fi_dir,
+                    mig / "contracts",
+                    "go",
+                    mig / "plans" / "go-strict",
+                    strict_cycles=True,
+                )
+            self.assertTrue((mig / "plans" / "go-strict" / "dependency-diagnostics.json").is_file())
+
+    def test_custom_business_logic_hybrid_blade_livewire_framework_intel_and_custom_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_app = ws / "rich-php"
+            for rel in (
+                "routes",
+                "app/Http/Controllers",
+                "app/Http/Requests",
+                "app/Models",
+                "app/Services",
+                "app/Actions",
+                "app/Rules",
+                "app/Exceptions",
+                "app/Livewire",
+                "resources/views/layouts",
+                "resources/views/components",
+                "resources/views/orders",
+                "database/migrations",
+            ):
+                (php_app / rel).mkdir(parents=True, exist_ok=True)
+            (php_app / "composer.json").write_text(
+                json.dumps(
+                    {
+                        "require": {
+                            "laravel/framework": "^12.0",
+                            "livewire/livewire": "^3.0",
+                            "spatie/laravel-query-builder": "^6.0",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (php_app / "routes" / "web.php").write_text(
+                "<?php\nRoute::post('/orders', [OrderController::class, 'store']);\n", encoding="utf-8"
+            )
+            (php_app / "app" / "Http" / "Controllers" / "OrderController.php").write_text(
+                "<?php\nclass OrderController {\n"
+                "  public function store(StoreOrderRequest $r) {\n"
+                "    return DB::transaction(fn() => view('orders.show'));\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Http" / "Requests" / "StoreOrderRequest.php").write_text(
+                "<?php\nclass StoreOrderRequest {\n"
+                "  protected $stopOnFirstFailure = true;\n"
+                "  protected function prepareForValidation() {}\n"
+                "  public function rules() { return ['sku' => 'required|string']; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Models" / "Order.php").write_text(
+                "<?php\nclass Order extends Model {\n"
+                "  use SoftDeletes;\n"
+                "  protected $connection = 'reporting';\n"
+                "  protected static function booted() {}\n"
+                "  public function scopePaid($q) { return $q; }\n"
+                "  public function items() { return $this->hasMany(OrderItem::class); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Services" / "OrderPricingService.php").write_text("<?php\n", encoding="utf-8")
+            (php_app / "app" / "Rules" / "ValidOrderSku.php").write_text("<?php\n", encoding="utf-8")
+            (php_app / "app" / "Exceptions" / "OrderRejectedException.php").write_text("<?php\n", encoding="utf-8")
+            (php_app / "app" / "Livewire" / "OrderBoard.php").write_text("<?php\nclass OrderBoard {}\n", encoding="utf-8")
+            (php_app / "resources" / "views" / "layouts" / "app.blade.php").write_text(
+                "<html><x-alert />@livewire('order-board')</html>\n", encoding="utf-8"
+            )
+            (php_app / "resources" / "views" / "orders" / "show.blade.php").write_text(
+                "@csrf <form>@method('PUT')</form>\n", encoding="utf-8"
+            )
+            (php_app / "database" / "migrations" / "2024_01_01_000001_create_orders_table.php").write_text(
+                "<?php\nSchema::create('orders', function ($t) { $t->id(); $t->softDeletes(); });\n"
+                "DB::statement('CREATE VIEW order_summary_view AS SELECT id FROM orders');\n",
+                encoding="utf-8",
+            )
+
+            mig = ws / ".laravel-migrate"
+            audit_mod.audit_laravel_app(php_app, mig / "audit")
+            # Simulate inventory emitting "views", "rules", "exceptions", "modular_files"
+            inv_p = mig / "audit" / "inventory.json"
+            inv = json.loads(inv_p.read_text(encoding="utf-8"))
+            inv["views"] = list(inv.get("blade_views") or [])
+            inv["rules"] = ["app/Rules/ValidOrderSku.php"]
+            inv["exceptions"] = ["app/Exceptions/OrderRejectedException.php"]
+            inv["modular_files"] = ["Modules/Orders/Domain/OrderCalculator.php"]
+            inv_p.write_text(json.dumps(inv, indent=2), encoding="utf-8")
+
+            # Custom non-Go/non-Rust target profile in .laravel-migrate/targets/ts.json
+            (mig / "targets").mkdir(parents=True, exist_ok=True)
+            (mig / "targets" / "ts.json").write_text(
+                json.dumps(
+                    {
+                        "kind": "ts",
+                        "framework": "laravel-ts",
+                        "source_extensions": [".ts"],
+                        "bootstrap_files": ["src/app.ts"],
+                        "native_skills": ["writing-ts-apps"],
+                        "layout_globs": {
+                            "handlers": ["app/handlers/**/*.ts"],
+                            "models": ["app/models/**/*.ts"],
+                            "middleware": ["app/middleware/**/*.ts"],
+                            "migrations": ["migrations/**/*"],
+                            "tests": ["tests/**/*.test.ts"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            fi_dir = mig / "framework-intelligence" / "ts"
+            fi_dir.mkdir(parents=True)
+            (fi_dir / "version.json").write_text(json.dumps({"framework": "laravel-ts", "toolchain_version": "5.8"}), encoding="utf-8")
+            (fi_dir / "agents-instructions.md").write_text("# TypeScript Target Rules\n- Use strict DTOs.\n", encoding="utf-8")
+            (fi_dir / "api-capabilities.json").write_text(
+                json.dumps({"framework": "laravel-ts", "baseline_validation_commands": ["pnpm test"]}), encoding="utf-8"
+            )
+            (fi_dir / "documentation-index.json").write_text(
+                json.dumps({"referenced_docs": ["docs/database.md", "docs/validation.md"], "skill_supporting_files": {}}),
+                encoding="utf-8",
+            )
+            (fi_dir / "skills-index.json").write_text(
+                json.dumps(
+                    {
+                        "skills": [
+                            {
+                                "name": "writing-ts-apps",
+                                "description": "TS conventions",
+                                "headings": ["Handlers", "Controllers"],
+                                "summary": "Write clean TS handlers.",
+                            },
+                            {
+                                "name": "database-and-models",
+                                "description": "ORM and migrations",
+                                "headings": ["Transactions", "Scopes"],
+                                "summary": "Port Eloquent scopes and transactions.",
+                            },
+                        ],
+                        "area_mapping": {
+                            "application_structure": ["writing-ts-apps"],
+                            "database_and_models": ["database-and-models"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            plan = planner_mod.generate_migration_plan(
+                mig / "audit",
+                fi_dir,
+                mig / "contracts",
+                "ts",
+                mig / "plans" / "ts",
+                workspace=ws,
+            )
+            by_name = {f["feature"]: f for f in plan["features"]}
+
+            # blade_views is NOT dropped even when Livewire is detected, and both emit ui_decomposition
+            self.assertIn("frontend_livewire", by_name)
+            self.assertIn("blade_views", by_name)
+            self.assertIn("exceptions_and_validation_rules", by_name)
+            self.assertTrue(by_name["frontend_livewire"]["ui_decomposition"]["decomposition_guidance"])
+            self.assertIn("x-alert", by_name["blade_views"]["ui_decomposition"]["blade_component_tags"])
+
+            # Custom profile uses .ts paths and custom skill, never Rust .rs paths
+            self.assertEqual(plan["framework"], "laravel-ts")
+            self.assertIn("app/handlers/orders.ts", by_name["orders"]["target_artifacts"])
+            self.assertIn("app/models/order.ts", by_name["orders"]["target_artifacts"])
+            self.assertNotIn("writing-laravel-ts-apps", by_name["orders"]["native_guidance"]["skills"])
+
+            # Rich business logic, request metadata, locks, package usages, quirk policy, and FI injection
+            orders_f = by_name["orders"]
+            self.assertIn("app/Services/OrderPricingService.php", orders_f["business_logic"]["services_and_actions"])
+            self.assertIn("Modules/Orders/Domain/OrderCalculator.php", orders_f["business_logic"]["services_and_actions"])
+            self.assertTrue(orders_f["business_logic"]["locks_and_transactions"])
+            self.assertIn("app/Http/Requests/StoreOrderRequest.php", orders_f["request_metadata"])
+            self.assertEqual(orders_f["quirk_policy"]["mode"], "preserve_legacy_unless_approved")
+            self.assertIn("eloquent_boot_hooks_or_global_scopes", orders_f["quirk_policy"]["detected_quirks"])
+            self.assertIn("explicit_transactions_or_locks", orders_f["quirk_policy"]["detected_quirks"])
+            self.assertEqual(orders_f["intentional_divergence"], [])
+            self.assertTrue(orders_f["native_guidance"]["agents_highlights"])
+            self.assertTrue(orders_f["native_guidance"]["skill_details"])
+            self.assertIn("docs/database.md", orders_f["native_guidance"]["documentation_references"])
+
+            md_text = (mig / "plans" / "ts" / "migration-plan.md").read_text(encoding="utf-8")
+            self.assertIn("## Framework Intelligence Context", md_text)
+            self.assertIn("**Depends on**:", md_text)
+            self.assertIn("**Required DB objects**:", md_text)
+            self.assertIn("**Required state boundaries**:", md_text)
+            self.assertIn("**Native skills**:", md_text)
+
 
 if __name__ == "__main__":
     unittest.main()

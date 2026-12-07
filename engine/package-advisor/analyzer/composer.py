@@ -119,6 +119,24 @@ CORE_FRAMEWORK_RULES: dict[str, dict[str, Any]] = {
         "summary": "PHP long-running worker server (Swoole/RoadRunner/FrankenPHP); compiled Go/Rust binary is natively persistent.",
         "fallback_strategies": ["Ensure stateless request isolation and connection pooling in compiled binary."],
     },
+    "laravel/jetstream": {
+        "classification": "native_builtin",
+        "requires_developer_decision": True,
+        "recommended_tier": "existing_target_framework_capability",
+        "summary": "Laravel Jetstream auth scaffolding, team/API token flows, and Livewire/Inertia UI; implement natively with target auth/session/token guards preserving teams and personal_access_tokens schemas.",
+        "go_builtin": {"package": "go.laravel.com", "purpose": "Native auth, session, and token scaffolding"},
+        "rust_builtin": {"package": "laravel-rust", "purpose": "Native auth, session, and token scaffolding"},
+        "fallback_strategies": [
+            "Implement login, 2FA, team membership, and API token guards natively using target auth-and-authorization skill.",
+        ],
+    },
+    "laravel/folio": {
+        "classification": "native_builtin",
+        "requires_developer_decision": True,
+        "recommended_tier": "existing_target_framework_capability",
+        "summary": "Laravel Folio file-based page routing; convert page paths and route model bindings into explicit Go/Rust controller/template routes.",
+        "fallback_strategies": ["Register explicit target routes mirroring resources/views/pages/* directory hierarchy."],
+    },
 }
 
 # Conventional PHP root namespaces derived from Composer package names when composer.lock
@@ -151,6 +169,10 @@ _COMMON_VENDOR_NAMESPACES: dict[str, list[str]] = {
     "maatwebsite/excel": ["Maatwebsite\\Excel"],
     "predis/predis": ["Predis"],
     "sentry/sentry-laravel": ["Sentry\\Laravel", "Sentry"],
+    "tymon/jwt-auth": ["Tymon\\JWTAuth"],
+    "php-open-source-saver/jwt-auth": ["PHPOpenSourceSaver\\JWTAuth"],
+    "yajra/laravel-datatables": ["Yajra\\DataTables"],
+    "yajra/laravel-datatables-oracle": ["Yajra\\DataTables"],
 }
 
 
@@ -176,17 +198,24 @@ def extract_composer_lock_metadata(source_dir: Path | None) -> dict[str, dict[st
                 continue
             autoload = entry.get("autoload") or {}
             psr4 = autoload.get("psr-4") or {}
-            namespaces = [
-                str(ns).strip("\\")
-                for ns in psr4.keys()
-                if str(ns).strip("\\") and str(ns).strip("\\").lower() not in _GENERIC_APP_NAMESPACES
-            ]
+            psr0 = autoload.get("psr-0") or {}
+            classmap = autoload.get("classmap") or []
+            files_list = autoload.get("files") or []
+            namespaces: list[str] = []
+            for ns_map in (psr4, psr0):
+                if isinstance(ns_map, dict):
+                    for ns in ns_map.keys():
+                        cleaned_ns = str(ns).strip("\\")
+                        if cleaned_ns and cleaned_ns.lower() not in _GENERIC_APP_NAMESPACES and cleaned_ns not in namespaces:
+                            namespaces.append(cleaned_ns)
             meta[str(entry["name"])] = {
                 "version": entry.get("version"),
                 "description": str(entry.get("description") or ""),
                 "keywords": [str(k) for k in (entry.get("keywords") or [])],
                 "homepage": entry.get("homepage") or ((entry.get("source") or {}).get("url")),
                 "namespaces": namespaces,
+                "autoload_classmap": [str(c) for c in classmap] if isinstance(classmap, list) else [],
+                "autoload_files": [str(f) for f in files_list] if isinstance(files_list, list) else [],
                 "dev": bucket == "packages-dev",
             }
     return meta

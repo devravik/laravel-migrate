@@ -163,9 +163,18 @@ def evaluate_mandatory_criteria(
         "migration_cost": mig_status,
     }
 
-    if any(rubric[k] == "failed" for k in ("feature_compatibility", "maintenance", "compatibility", "security", "license")):
+    if rubric["feature_compatibility"] == "gaps_detected" or any(
+        rubric[k] == "failed"
+        for k in ("feature_compatibility", "maintenance", "compatibility", "security", "license")
+    ):
         overall = "rejected"
-    elif rubric["maintenance"] == "verified" and rubric["security"] == "verified" and rubric["compatibility"] == "verified":
+    elif (
+        all(
+            rubric[k] == "verified"
+            for k in ("maintenance", "compatibility", "security", "license", "documentation", "adoption", "integration")
+        )
+        and rubric["feature_compatibility"] in ("verified", "needs_verification")
+    ):
         overall = "verified"
     else:
         overall = "partially_verified"

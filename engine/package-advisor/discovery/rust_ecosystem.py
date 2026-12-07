@@ -98,6 +98,20 @@ def fetch_rust_crate_metadata(
             d_code, _ = fn(f"{docs_base}/{crate_name}/{ver}/", {"Accept": "text/html"}, timeout)
             docs_verified = 200 <= d_code < 300
 
+    dependency_count: int | None = None
+    if ver:
+        dep_code, dep_json = get_json(
+            f"{api_base}/crates/{crate_name}/{ver}/dependencies",
+            http_get=http_get,
+            timeout=timeout,
+        )
+        if 200 <= dep_code < 300 and isinstance(dep_json, dict) and isinstance(dep_json.get("dependencies"), list):
+            dependency_count = sum(
+                1
+                for dep in dep_json["dependencies"]
+                if isinstance(dep, dict) and dep.get("kind") in (None, "normal")
+            )
+
     return {
         "package": crate_name,
         "registry": "rust",
@@ -109,6 +123,7 @@ def fetch_rust_crate_metadata(
         "required_toolchain": matched.get("rust_version"),
         "downloads": crate.get("downloads"),
         "recent_downloads": crate.get("recent_downloads"),
+        "dependency_count": dependency_count,
         "repository_url": crate.get("repository"),
         "docs_url": docs_url,
         "docs_verified": docs_verified,
