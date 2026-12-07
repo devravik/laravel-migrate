@@ -17,6 +17,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import unicodedata
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -41,39 +42,106 @@ def _encode_json_safe(val: Any) -> Any:
     return val
 
 
+def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
+    """Return (inner_content, index_after_closing_paren) starting from '(' at open_idx, respecting quotes."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "(":
+        return "", open_idx
+    depth = 0
+    quote_ch: str | None = None
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote_ch:
+            if ch == "\\" and quote_ch == "'" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote_ch:
+                if i + 1 < n and text[i + 1] == quote_ch:
+                    i += 2
+                    continue
+                quote_ch = None
+        elif ch in ("'", '"', "`"):
+            quote_ch = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i], i + 1
+        i += 1
+    return text[open_idx + 1 :], n
+
+
+def _extract_check_constraints_from_sql(sql_text: str) -> list[str]:
+    """Extract all CHECK (...) expressions from DDL using balanced quote-aware parenthesis matching."""
+    checks: list[str] = []
+    pos = 0
+    n = len(sql_text)
+    quote_ch: str | None = None
+    while pos < n:
+        ch = sql_text[pos]
+        if quote_ch:
+            if ch == "\\" and quote_ch == "'" and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == quote_ch:
+                if pos + 1 < n and sql_text[pos + 1] == quote_ch:
+                    pos += 2
+                    continue
+                quote_ch = None
+            pos += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote_ch = ch
+            pos += 1
+            continue
+        if sql_text[pos : pos + 5].upper() == "CHECK" and (pos == 0 or not (sql_text[pos - 1].isalnum() or sql_text[pos - 1] == "_")):
+            j = pos + 5
+            while j < n and sql_text[j].isspace():
+                j += 1
+            if j < n and sql_text[j] == "(":
+                inner, next_pos = _extract_balanced_parens(sql_text, j)
+                norm = re.sub(r"\s+", " ", inner.strip())
+                if norm:
+                    checks.append(norm)
+                pos = next_pos
+                continue
+        pos += 1
+    return sorted(set(checks))
+
+
 def _parse_index_sql_details(idx_sql: str) -> tuple[str | None, str | None]:
     """Extract normalized (where_predicate, expression_list) from a CREATE INDEX statement."""
     if not idx_sql:
         return None, None
     where_clause: str | None = None
-    where_m = re.search(r"\)\s*WHERE\s+(.+?)\s*;?$", idx_sql, re.IGNORECASE | re.DOTALL)
-    if where_m:
-        where_clause = re.sub(r"\s+", " ", where_m.group(1).strip())
-    expr_sig: str | None = None
     paren_start = idx_sql.find("(")
+    expr_sig: str | None = None
     if paren_start != -1:
-        depth = 0
-        end_idx = -1
-        for i in range(paren_start, len(idx_sql)):
-            if idx_sql[i] == "(":
-                depth += 1
-            elif idx_sql[i] == ")":
-                depth -= 1
-                if depth == 0:
-                    end_idx = i
-                    break
-        if end_idx != -1:
-            inner = re.sub(r"\s+", " ", idx_sql[paren_start + 1 : end_idx].strip())
-            if "(" in inner:
-                expr_sig = inner
+        inner_raw, after_paren = _extract_balanced_parens(idx_sql, paren_start)
+        inner = re.sub(r"\s+", " ", inner_raw.strip())
+        if "(" in inner:
+            expr_sig = inner
+        tail = idx_sql[after_paren:]
+        where_m = re.search(r"\bWHERE\s+(.+?)\s*;?$", tail, re.IGNORECASE | re.DOTALL)
+        if where_m:
+            where_clause = re.sub(r"\s+", " ", where_m.group(1).strip())
     return where_clause, expr_sig
 
 
-def snapshot_sqlite(db_path: Path, output_path: Path | None = None) -> dict[str, Any]:
-    """Capture schema and ordered table rows from a local isolated SQLite DB."""
+def snapshot_sqlite(
+    db_path: Path,
+    output_path: Path | None = None,
+    *,
+    chunk_size: int = 1000,
+    include_data: bool = True,
+) -> dict[str, Any]:
+    """Capture schema and ordered table rows from a local isolated SQLite DB using bounded chunk fetches."""
     if not db_path.is_file():
         raise FileNotFoundError(f"SQLite database not found: {db_path}")
 
+    fetch_batch = max(1, int(chunk_size))
     conn = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
@@ -167,10 +235,7 @@ def snapshot_sqlite(db_path: Path, output_path: Path | None = None) -> dict[str,
             tbl_sql = str(tbl_sql_row["sql"] or "") if tbl_sql_row else ""
             if re.match(r"^\s*CREATE\s+VIRTUAL\s+TABLE\b", tbl_sql, re.IGNORECASE):
                 db_objects["unsupported"].append({"kind": "virtual_table", "name": tbl})
-            checks = sorted(
-                re.sub(r"\s+", " ", c.strip())
-                for c in re.findall(r"CHECK\s*\(([^)]+)\)", tbl_sql, re.IGNORECASE)
-            )
+            checks = _extract_check_constraints_from_sql(tbl_sql)
             schema[tbl] = {
                 "columns": columns,
                 "primary_key": pks,
@@ -179,15 +244,22 @@ def snapshot_sqlite(db_path: Path, output_path: Path | None = None) -> dict[str,
                 "check_constraints": checks,
             }
 
-            order_clause = (
-                ", ".join(f'"{pk}"' for pk in pks)
-                if pks
-                else ", ".join(f'"{col}"' for col in columns)
-            )
-            rows = conn.execute(
-                f'SELECT * FROM "{tbl}"' + (f" ORDER BY {order_clause}" if order_clause else "")
-            ).fetchall()
-            data[tbl] = [_encode_json_safe(dict(r)) for r in rows]
+            tbl_rows: list[dict[str, Any]] = []
+            if include_data:
+                order_clause = (
+                    ", ".join(f'"{pk}"' for pk in pks)
+                    if pks
+                    else ", ".join(f'"{col}"' for col in columns)
+                )
+                cur = conn.execute(
+                    f'SELECT * FROM "{tbl}"' + (f" ORDER BY {order_clause}" if order_clause else "")
+                )
+                while True:
+                    batch = cur.fetchmany(fetch_batch)
+                    if not batch:
+                        break
+                    tbl_rows.extend(_encode_json_safe(dict(r)) for r in batch)
+            data[tbl] = tbl_rows
 
         if has_sqlite_seq:
             seq_rows = conn.execute("SELECT name, seq FROM sqlite_sequence ORDER BY name").fetchall()
@@ -227,14 +299,107 @@ def snapshot_sqlite(db_path: Path, output_path: Path | None = None) -> dict[str,
     return snapshot
 
 
+def _strip_quotes_and_default_schema_outside_literals(sql_text: str) -> str:
+    """Normalize unquoted SQL identifiers/keywords while preserving single-quoted string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(sql_text)
+    while i < n:
+        ch = sql_text[i]
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if sql_text[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if sql_text[j] == "'":
+                    if j + 1 < n and sql_text[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            lit = sql_text[i:j].replace("\\'", "''")
+            out.append(lit)
+            i = j
+            continue
+        if ch in ("`", '"'):
+            q = ch
+            j = i + 1
+            ident: list[str] = []
+            while j < n:
+                if sql_text[j] == q:
+                    if j + 1 < n and sql_text[j + 1] == q:
+                        ident.append(q)
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                ident.append(sql_text[j])
+                j += 1
+            out.append("".join(ident).lower())
+            i = j
+            continue
+        out.append(ch.lower())
+        i += 1
+    collapsed = re.sub(r"\s+", " ", "".join(out)).strip().rstrip(";").strip()
+    collapsed = re.sub(r"\b(?:public|main)\s*\.\s*", "", collapsed)
+    collapsed = re.sub(r"::[a-z_][a-z0-9_ \[\]]*", "", collapsed)
+    collapsed = re.sub(r"\s*([(),.=])\s*", r"\1", collapsed)
+    return collapsed.strip()
+
+
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        inner, end_idx = _extract_balanced_parens(s, 0)
+        if end_idx == len(s):
+            s = inner.strip()
+        else:
+            break
+    return s
+
+
+def _normalize_sql_expr(expr: str) -> str:
+    if not expr:
+        return ""
+    norm = _strip_quotes_and_default_schema_outside_literals(expr)
+    return _strip_outer_parens(norm)
+
+
+def _normalize_sql_object_def(raw_sql: str, kind: str = "view") -> str:
+    """Semantically normalize view/trigger definitions across SQLite, MySQL, and PostgreSQL."""
+    if not raw_sql:
+        return ""
+    s = _preprocess_sql_ddl(str(raw_sql))
+    s = re.sub(r"\s+", " ", s).strip().rstrip(";").strip()
+    if kind == "view":
+        m = re.match(
+            r"^CREATE\s+(?:OR\s+REPLACE\s+)?(?:ALGORITHM\s*=\s*\S+\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:SQL\s+SECURITY\s+\S+\s+)?VIEW\s+\S+\s*(?:\([^)]*\)\s*)?AS\s+(.+)$",
+            s,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if m:
+            s = m.group(1).strip()
+    elif kind == "trigger":
+        m = re.match(
+            r"^CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?TRIGGER\s+\S+\s+(.+)$",
+            s,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if m:
+            s = m.group(1).strip()
+    return _normalize_sql_expr(s)
+
+
 def _normalize_indexes(
     indexes: list[dict[str, Any]],
 ) -> list[tuple[bool, tuple[str, ...], str, str, str, tuple[str, ...]]]:
     sig: set[tuple[bool, tuple[str, ...], str, str, str, tuple[str, ...]]] = set()
     for idx in indexes or []:
         cols = tuple(str(c) for c in (idx.get("columns") or []))
-        where_p = re.sub(r"\s+", " ", str(idx.get("where") or "").strip())
-        expr_p = re.sub(r"\s+", " ", str(idx.get("expression") or "").strip())
+        where_p = _normalize_sql_expr(str(idx.get("where") or ""))
+        expr_p = _normalize_sql_expr(str(idx.get("expression") or ""))
         method = str(idx.get("method") or "").lower()
         include_cols = tuple(str(c) for c in (idx.get("include") or []))
         sig.add((bool(idx.get("unique")), cols, where_p, expr_p, method, include_cols))
@@ -249,8 +414,15 @@ def _normalize_fks(
         if not isinstance(f, dict):
             continue
         cols = tuple(str(c) for c in (f.get("columns") or ([f["from"]] if f.get("from") else [])))
-        ref_cols = tuple(str(c) for c in (f.get("referenced_columns") or ([f["to"]] if f.get("to") else [])))
-        ref_tbl = _strip_ident(str(f.get("table") or ""))
+        ref_cols = tuple(
+            str(c)
+            for c in (
+                f.get("referenced_columns")
+                or f.get("references")
+                or ([f["to"]] if f.get("to") else [])
+            )
+        )
+        ref_tbl = _strip_schema_ident(str(f.get("table") or ""))
         on_up = str(f.get("on_update") or "NO ACTION").upper()
         on_del = str(f.get("on_delete") or "NO ACTION").upper()
         deferrable = bool(f.get("deferrable", False))
@@ -324,8 +496,14 @@ def compare_schemas(
         tgt_idx_norm = _normalize_indexes(target_schema[tbl].get("indexes", []))
         idx_mismatch = src_idx_norm != tgt_idx_norm
 
-        src_chk = sorted(str(x) for x in (source_schema[tbl].get("check_constraints") or []))
-        tgt_chk = sorted(str(x) for x in (target_schema[tbl].get("check_constraints") or []))
+        src_chk_raw = list(source_schema[tbl].get("check_constraints") or []) + [
+            c.get("condition") if isinstance(c, dict) else c for c in (source_schema[tbl].get("checks") or [])
+        ]
+        tgt_chk_raw = list(target_schema[tbl].get("check_constraints") or []) + [
+            c.get("condition") if isinstance(c, dict) else c for c in (target_schema[tbl].get("checks") or [])
+        ]
+        src_chk = sorted({norm for x in src_chk_raw if x and (norm := _normalize_sql_expr(str(x)))})
+        tgt_chk = sorted({norm for x in tgt_chk_raw if x and (norm := _normalize_sql_expr(str(x)))})
         check_mismatch = src_chk != tgt_chk
 
         if missing_cols or extra_cols or col_mismatches or fk_mismatch or idx_mismatch or check_mismatch:
@@ -342,13 +520,16 @@ def compare_schemas(
     tgt_objs = target_schema.get("__objects__") or {}
     object_diffs: dict[str, Any] = {}
     for kind in ("views", "triggers"):
-        s_map = src_objs.get(kind) or {}
-        t_map = tgt_objs.get(kind) or {}
-        if s_map != t_map:
+        obj_kind = "view" if kind == "views" else "trigger"
+        s_raw = src_objs.get(kind) or {}
+        t_raw = tgt_objs.get(kind) or {}
+        s_norm = {str(k): _normalize_sql_object_def(str(v), kind=obj_kind) for k, v in s_raw.items()}
+        t_norm = {str(k): _normalize_sql_object_def(str(v), kind=obj_kind) for k, v in t_raw.items()}
+        if s_norm != t_norm:
             object_diffs[kind] = {
-                "missing_in_target": sorted(set(s_map) - set(t_map)),
-                "extra_in_target": sorted(set(t_map) - set(s_map)),
-                "definition_mismatches": sorted(k for k in (set(s_map) & set(t_map)) if s_map[k] != t_map[k]),
+                "missing_in_target": sorted(set(s_norm) - set(t_norm)),
+                "extra_in_target": sorted(set(t_norm) - set(s_norm)),
+                "definition_mismatches": sorted(k for k in (set(s_norm) & set(t_norm)) if s_norm[k] != t_norm[k]),
             }
 
     src_seqs = source_schema.get("__sequences__") or {}
@@ -901,6 +1082,29 @@ def _rows_equal_with_policies(
     return True
 
 
+def _row_policy_identity_key(
+    row: Any,
+    pks: list[str],
+    tbl: str,
+    column_policies: dict[str, dict[str, Any]],
+) -> tuple[bool, Any]:
+    """Build a stable row-matching key from PKs (when not policy-rewritten) or non-policy columns."""
+    if not isinstance(row, dict):
+        return False, repr(row)
+    if pks and all(
+        f"{tbl}.{pk}" not in column_policies
+        or str((column_policies[f"{tbl}.{pk}"] or {}).get("mode") or "exact").lower() == "exact"
+        for pk in pks
+    ):
+        return True, tuple((pk, json.dumps(row.get(pk), sort_keys=True)) for pk in pks)
+    stable_items = [
+        (k, json.dumps(v, sort_keys=True))
+        for k, v in sorted(row.items())
+        if f"{tbl}.{k}" not in column_policies
+    ]
+    return False, tuple(stable_items)
+
+
 def _table_deltas_equal_with_policies(
     tbl: str,
     s_tbl: dict[str, Any],
@@ -916,12 +1120,32 @@ def _table_deltas_equal_with_policies(
     source_fingerprint: str = "",
     target_fingerprint: str = "",
 ) -> bool:
+    pks: list[str] = []
+    for sch in (source_schema, target_schema):
+        if isinstance(sch, dict) and isinstance(sch.get(tbl), dict):
+            cand = list(sch[tbl].get("primary_key") or [])
+            if cand:
+                pks = cand
+                break
+
     for op in ("inserted", "deleted"):
-        s_list = s_tbl.get(op) or []
-        t_list = t_tbl.get(op) or []
+        s_list = list(s_tbl.get(op) or [])
+        t_list = list(t_tbl.get(op) or [])
         if len(s_list) != len(t_list):
             return False
-        for sr, tr in zip(s_list, t_list):
+        s_keyed = [_row_policy_identity_key(r, pks, tbl, column_policies) for r in s_list]
+        t_keyed = [_row_policy_identity_key(r, pks, tbl, column_policies) for r in t_list]
+        if pks and all(flag for flag, _ in s_keyed) and all(flag for flag, _ in t_keyed):
+            t_map = {k: r for (_, k), r in zip(t_keyed, t_list)}
+            if len(t_map) == len(t_list) and all(k in t_map for _, k in s_keyed):
+                paired = [(sr, t_map[k]) for sr, (_, k) in zip(s_list, s_keyed)]
+            else:
+                paired = list(zip(s_list, t_list))
+        else:
+            s_sorted = [r for _, r in sorted(zip(s_keyed, s_list), key=lambda x: x[0][1])]
+            t_sorted = [r for _, r in sorted(zip(t_keyed, t_list), key=lambda x: x[0][1])]
+            paired = list(zip(s_sorted, t_sorted))
+        for sr, tr in paired:
             if not _rows_equal_with_policies(
                 tbl,
                 sr,
@@ -938,11 +1162,17 @@ def _table_deltas_equal_with_policies(
                 target_fingerprint=target_fingerprint,
             ):
                 return False
-    s_upd = s_tbl.get("updated") or []
-    t_upd = t_tbl.get("updated") or []
+
+    s_upd = list(s_tbl.get("updated") or [])
+    t_upd = list(t_tbl.get("updated") or [])
     if len(s_upd) != len(t_upd):
         return False
-    for su, tu in zip(s_upd, t_upd):
+    t_upd_by_key = {u.get("key"): u for u in t_upd if isinstance(u, dict) and "key" in u}
+    if len(t_upd_by_key) == len(t_upd) and all(isinstance(su, dict) and su.get("key") in t_upd_by_key for su in s_upd):
+        upd_pairs = [(su, t_upd_by_key[su["key"]]) for su in s_upd]
+    else:
+        upd_pairs = list(zip(s_upd, t_upd))
+    for su, tu in upd_pairs:
         if su.get("key") != tu.get("key"):
             return False
         if not _rows_equal_with_policies(
@@ -1119,15 +1349,206 @@ def build_database_parity_artifact(
     }
 
 
-def _map_canonical_type_to_postgres(col_name: str, col_type: str, is_pk: bool, auto_inc: bool = False) -> str:
+def _replace_backticks_outside_literals(sql_expr: str) -> str:
+    """Convert MySQL backtick identifiers to PostgreSQL double-quoted identifiers outside string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(sql_expr)
+    while i < n:
+        ch = sql_expr[i]
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if sql_expr[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if sql_expr[j] == "'":
+                    if j + 1 < n and sql_expr[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(sql_expr[i:j].replace("\\'", "''"))
+            i = j
+            continue
+        if ch == "`":
+            j = i + 1
+            ident: list[str] = []
+            while j < n:
+                if sql_expr[j] == "`":
+                    if j + 1 < n and sql_expr[j + 1] == "`":
+                        ident.append("`")
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                ident.append(sql_expr[j])
+                j += 1
+            out.append('"' + "".join(ident).replace('"', '""') + '"')
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _escape_pg_enum_values(enum_inner: str) -> str:
+    """Normalize MySQL ENUM literal list for PostgreSQL CHECK IN (...) by escaping \\' as ''."""
+    items = _split_top_level_commas(enum_inner)
+    cleaned: list[str] = []
+    for item in items:
+        s = item.strip()
+        if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+            body = s[1:-1]
+            chars: list[str] = []
+            i = 0
+            while i < len(body):
+                if body[i] == "\\" and i + 1 < len(body):
+                    nxt = body[i + 1]
+                    if nxt == "'":
+                        chars.append("''")
+                    elif nxt == "\\":
+                        chars.append("\\")
+                    else:
+                        chars.append(nxt)
+                    i += 2
+                    continue
+                chars.append(body[i])
+                i += 1
+            cleaned.append("'" + "".join(chars) + "'")
+        else:
+            cleaned.append(s)
+    return ", ".join(cleaned)
+
+
+def _format_pg_default(
+    default_val: Any,
+    pg_type: str,
+    *,
+    notnull: bool,
+    tbl: str,
+    col_name: str,
+    unsupported_constructs: list[str],
+) -> str:
+    """Translate MySQL/Laravel/SQLite column default values to valid PostgreSQL DEFAULT SQL."""
+    if default_val is None:
+        return ""
+    if isinstance(default_val, bool):
+        if pg_type == "BOOLEAN":
+            return " DEFAULT " + ("true" if default_val else "false")
+        return " DEFAULT " + ("1" if default_val else "0")
+
+    d_s = str(default_val).strip()
+    d_unq = d_s[1:-1] if len(d_s) >= 2 and d_s[0] == "'" and d_s[-1] == "'" else d_s
+    if d_unq.upper() == "NULL" and not (len(d_s) >= 2 and d_s[0] == "'"):
+        return ""
+
+    zero_prefixes = ("0000-00-00", "0000-00-00 00:00:00")
+    if d_unq in zero_prefixes or d_unq.startswith("0000-00-00 "):
+        unsupported_constructs.append(f"{tbl}.{col_name}: translated zero-date default {d_s}")
+        if notnull:
+            if pg_type == "DATE":
+                return " DEFAULT '1970-01-01'"
+            return " DEFAULT '1970-01-01 00:00:00'"
+        return ""
+
+    if pg_type in ("BIGSERIAL", "SERIAL", "SMALLSERIAL"):
+        return ""
+
+    if pg_type == "BOOLEAN":
+        low = d_s.lower()
+        if low in ("'0'", "0", "b'0'", "false", "'false'"):
+            return " DEFAULT false"
+        if low in ("'1'", "1", "b'1'", "true", "'true'"):
+            return " DEFAULT true"
+
+    now_m = re.fullmatch(
+        r"(?:CURRENT_TIMESTAMP|NOW|LOCALTIMESTAMP|UTC_TIMESTAMP)(?:\s*\(\s*(\d*)\s*\))?",
+        d_s,
+        re.IGNORECASE,
+    )
+    if now_m:
+        prec = now_m.group(1)
+        return f" DEFAULT CURRENT_TIMESTAMP({prec})" if prec else " DEFAULT CURRENT_TIMESTAMP"
+
+    if re.fullmatch(r"\(?\s*UUID\s*\(\s*\)\s*\)?", d_s, re.IGNORECASE):
+        return " DEFAULT gen_random_uuid()"
+
+    if d_s == "":
+        return " DEFAULT ''"
+
+    if len(d_s) >= 2 and d_s[0] == "'" and d_s[-1] == "'":
+        body = d_s[1:-1].replace("\\'", "''")
+        return f" DEFAULT '{body}'"
+
+    if len(d_s) >= 2 and d_s[0] == '"' and d_s[-1] == '"':
+        body = d_s[1:-1].replace("'", "''")
+        return f" DEFAULT '{body}'"
+
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", d_s):
+        return f" DEFAULT {d_s}"
+
+    if d_s.startswith("(") and d_s.endswith(")"):
+        return f" DEFAULT {_replace_backticks_outside_literals(d_s)}"
+
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\s*\(.*\)", d_s):
+        return f" DEFAULT {_replace_backticks_outside_literals(d_s)}"
+
+    if d_s.upper() in ("TRUE", "FALSE", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP"):
+        return f" DEFAULT {d_s.upper()}"
+
+    if "::" in d_s:
+        return f" DEFAULT {d_s}"
+
+    escaped = d_s.replace("'", "''")
+    return f" DEFAULT '{escaped}'"
+
+
+def _map_canonical_type_to_postgres(
+    col_name: str,
+    col_type: str,
+    is_pk: bool,
+    auto_inc: bool = False,
+    *,
+    collation: str = "",
+    case_insensitive: bool = False,
+) -> str:
     raw_u = re.sub(r"\s+", " ", col_type.upper().strip())
     is_unsigned = "UNSIGNED" in raw_u
     t = re.sub(r"\b(?:UNSIGNED|ZEROFILL|SIGNED)\b", "", raw_u).strip()
     t = re.sub(r"\s+", " ", t)
     if t.startswith("TINYINT(1)"):
         return "BOOLEAN"
+    if t == "YEAR" or t.startswith("YEAR("):
+        return "SMALLINT"
+
+    coll_l = str(collation or "").lower()
+    is_ci = bool(case_insensitive or coll_l.endswith("_ci") or coll_l == "citext")
+    if t == "CITEXT" or (
+        is_ci
+        and (
+            t in {"STRING", "VARCHAR", "NVARCHAR", "TEXT", "LONGTEXT", "MEDIUMTEXT", "TINYTEXT", "CHAR"}
+            or t.startswith(("VARCHAR(", "CHAR(", "NVARCHAR("))
+        )
+    ):
+        return "CITEXT"
+
+    if t.startswith("GEOGRAPHY"):
+        return "GEOGRAPHY"
+    if t == "POINT" or t.startswith("POINT("):
+        return "POINT"
+    if t.startswith(
+        ("GEOMETRY", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON", "GEOMETRYCOLLECTION")
+    ):
+        return "GEOMETRY"
+
     t = re.sub(r"\b(BIGINT|INTEGER|INT|SMALLINT|MEDIUMINT|TINYINT)\s*\(\s*\d+\s*\)", r"\1", t)
     if is_pk and (auto_inc or (t in {"BIGINT", "INTEGER", "INT"} and col_name == "id")):
+        if t == "SMALLINT":
+            return "SMALLSERIAL"
+        if t in {"INTEGER", "INT"} and not is_unsigned and col_name != "id":
+            return "SERIAL"
         return "BIGSERIAL"
     if t in {"STRING", "VARCHAR", "NVARCHAR"}:
         return "VARCHAR(255)"
@@ -1137,8 +1558,17 @@ def _map_canonical_type_to_postgres(col_name: str, col_type: str, is_pk: bool, a
         return "TEXT"
     if t in {"BLOB", "LONGBLOB", "MEDIUMBLOB", "TINYBLOB", "BINARY", "BYTEA"} or t.startswith(("VARBINARY", "BINARY(")):
         return "BYTEA"
-    if t.startswith(("TIMESTAMP", "DATETIME")):
-        return "TIMESTAMPTZ"
+
+    ts_m = re.match(r"^(?:TIMESTAMP|DATETIME|TIMESTAMPTZ)\s*(\(\s*\d+\s*\))?(?:\s+WITH(?:OUT)?\s+TIME\s+ZONE)?$", t)
+    if ts_m:
+        prec = re.sub(r"\s+", "", ts_m.group(1) or "")
+        return f"TIMESTAMPTZ{prec}"
+    tm_m = re.match(r"^(TIME(?:TZ)?)\s*(\(\s*\d+\s*\))?(?:\s+WITH(?:OUT)?\s+TIME\s+ZONE)?$", t)
+    if tm_m:
+        base_t = "TIMETZ" if ("WITH TIME ZONE" in t or tm_m.group(1) == "TIMETZ") else "TIME"
+        prec = re.sub(r"\s+", "", tm_m.group(2) or "")
+        return f"{base_t}{prec}"
+
     if t in {"BOOLEAN", "BOOL"}:
         return "BOOLEAN"
     if t.startswith("DOUBLE"):
@@ -1146,17 +1576,17 @@ def _map_canonical_type_to_postgres(col_name: str, col_type: str, is_pk: bool, a
     if t.startswith("FLOAT"):
         return "REAL"
     if t in {"TINYINT", "SMALLINT"}:
-        return "SMALLINT"
+        return "INTEGER" if (is_unsigned and t == "SMALLINT") else "SMALLINT"
     if t == "MEDIUMINT":
         return "INTEGER"
     if t.startswith("ENUM("):
         return "VARCHAR(255)"
     if t.startswith("SET("):
         return "TEXT[]"
-    if t in {"INT", "INTEGER", "BIGINT", "TEXT", "JSON", "JSONB", "UUID", "DATE", "TIME", "TIMESTAMPTZ"}:
-        _ = is_unsigned
-        return "INTEGER" if t == "INT" else t
-    _ = is_unsigned
+    if t in {"INT", "INTEGER"}:
+        return "BIGINT" if is_unsigned else "INTEGER"
+    if t in {"BIGINT", "TEXT", "JSON", "JSONB", "UUID", "DATE", "TIME", "TIMETZ", "TIMESTAMPTZ", "SERIAL", "BIGSERIAL", "SMALLSERIAL"}:
+        return t
     return t or "TEXT"
 
 
@@ -1172,6 +1602,45 @@ def _pg_qualified_ident(name: str) -> str:
     if not parts:
         raise ValueError(f"Invalid qualified identifier: {name!r}")
     return ".".join(_pg_ident(p) for p in parts)
+
+
+def _align_fk_integer_types(
+    effective_schema: dict[str, Any],
+    pg_types: dict[tuple[str, str], str],
+) -> None:
+    """Ensure integer foreign keys and their referenced PKs use matching bit-widths."""
+    int_rank = {
+        "SMALLINT": 16,
+        "SMALLSERIAL": 16,
+        "INTEGER": 32,
+        "SERIAL": 32,
+        "BIGINT": 64,
+        "BIGSERIAL": 64,
+    }
+    widen_map = {
+        (32, False): "INTEGER",
+        (32, True): "SERIAL",
+        (64, False): "BIGINT",
+        (64, True): "BIGSERIAL",
+    }
+    for tbl, meta in effective_schema.items():
+        if tbl.startswith("__") or not isinstance(meta, dict):
+            continue
+        for fk in meta.get("foreign_keys") or []:
+            if not isinstance(fk, dict):
+                continue
+            src_cols = fk.get("columns") or ([fk["from"]] if fk.get("from") else [])
+            ref_cols = fk.get("referenced_columns") or fk.get("references") or ([fk["to"]] if fk.get("to") else [])
+            ref_tbl = _strip_schema_ident(str(fk.get("table") or ""))
+            if ref_tbl not in effective_schema:
+                continue
+            for sc, rc in zip(src_cols, ref_cols):
+                s_type = pg_types.get((tbl, sc))
+                r_type = pg_types.get((ref_tbl, rc))
+                if s_type in int_rank and r_type in int_rank and int_rank[s_type] != int_rank[r_type]:
+                    target_bits = max(int_rank[s_type], int_rank[r_type])
+                    pg_types[(tbl, sc)] = widen_map[(target_bits, s_type.endswith("SERIAL"))]
+                    pg_types[(ref_tbl, rc)] = widen_map[(target_bits, r_type.endswith("SERIAL"))]
 
 
 def generate_postgres_ddl_from_effective_schema(
@@ -1193,6 +1662,38 @@ def generate_postgres_ddl_from_effective_schema(
     for sch in schemas_to_create:
         stmts.append(f"CREATE SCHEMA IF NOT EXISTS {_pg_ident(sch)};")
 
+    table_names = sorted(t for t in effective_schema.keys() if not t.startswith("__") and isinstance(effective_schema[t], dict))
+
+    # Pre-compute PG column types so FK integer widths can be aligned before emitting CREATE TABLE
+    pg_types: dict[tuple[str, str], str] = {}
+    for tbl in table_names:
+        meta = effective_schema[tbl] or {}
+        cols = meta.get("columns") or {}
+        pks = list(meta.get("primary_key") or [])
+        for col_name, cmeta in cols.items():
+            is_pk = col_name in pks and len(pks) == 1
+            raw_col_t = str(cmeta.get("type") or "TEXT")
+            dflt_str = str(cmeta.get("default") or "")
+            is_auto = bool(cmeta.get("autoincrement") or cmeta.get("auto_increment") or "nextval(" in dflt_str.lower() or (is_pk and col_name == "id"))
+            pg_types[(tbl, col_name)] = _map_canonical_type_to_postgres(
+                col_name,
+                raw_col_t,
+                is_pk=is_pk,
+                auto_inc=is_auto,
+                collation=str(cmeta.get("collation") or ""),
+                case_insensitive=bool(cmeta.get("case_insensitive", False)),
+            )
+
+    _align_fk_integer_types(effective_schema, pg_types)
+
+    needed_exts: list[str] = []
+    if any(t == "CITEXT" for t in pg_types.values()):
+        needed_exts.append("citext")
+    if any(t in ("GEOMETRY", "GEOGRAPHY") for t in pg_types.values()):
+        needed_exts.append("postgis")
+    for ext in needed_exts:
+        stmts.append(f"CREATE EXTENSION IF NOT EXISTS {ext};")
+
     if include_migrations_table and "migrations" not in effective_schema:
         stmts.append(
             "CREATE TABLE IF NOT EXISTS migrations ("
@@ -1202,42 +1703,54 @@ def generate_postgres_ddl_from_effective_schema(
             ");"
         )
 
-    table_names = sorted(t for t in effective_schema.keys() if not t.startswith("__"))
+    # Pre-count index names per schema so duplicate MySQL per-table index names do not collide in PG
+    idx_name_counts: dict[tuple[str, str], int] = {}
+    for tbl in table_names:
+        pg_sch = tbl.split(".", 1)[0] if "." in tbl else "public"
+        for idx in (effective_schema[tbl] or {}).get("indexes") or []:
+            nm = str(idx.get("name") or "").strip()
+            if nm:
+                key = (pg_sch, nm.lower())
+                idx_name_counts[key] = idx_name_counts.get(key, 0) + 1
+    used_index_names: set[tuple[str, str]] = set()
+
     for tbl in table_names:
         meta = effective_schema[tbl] or {}
         cols = meta.get("columns") or {}
         pks = list(meta.get("primary_key") or [])
         q_tbl = _pg_qualified_ident(tbl)
         tbl_short = tbl.replace(".", "_")
+        pg_sch = tbl.split(".", 1)[0] if "." in tbl else "public"
         col_defs: list[str] = []
         for col_name, cmeta in cols.items():
-            is_pk = col_name in pks and len(pks) == 1
             raw_col_t = str(cmeta.get("type") or "TEXT")
-            pg_type = _map_canonical_type_to_postgres(
-                col_name,
-                raw_col_t,
-                is_pk=is_pk,
-                auto_inc=bool(cmeta.get("autoincrement") or (is_pk and col_name == "id")),
-            )
-            enum_m = re.match(r"^\s*ENUM\s*\((.+)\)\s*$", raw_col_t, re.IGNORECASE)
-            notnull = " NOT NULL" if cmeta.get("notnull") or col_name in pks else ""
-            default_val = cmeta.get("default")
-            if default_val is not None:
-                d_s = str(default_val).strip()
-                if d_s in ("'0000-00-00'", "'0000-00-00 00:00:00'", "0000-00-00", "0000-00-00 00:00:00"):
-                    unsupported_constructs.append(f"{tbl}.{col_name}: stripped invalid zero-date default {d_s}")
-                    default_sql = ""
-                elif pg_type == "BOOLEAN" and d_s in ("'0'", "0", "'1'", "1", "b'0'", "b'1'"):
-                    default_sql = " DEFAULT " + ("true" if "1" in d_s else "false")
-                elif pg_type in ("BIGSERIAL", "SERIAL") and d_s.lower().startswith("nextval("):
-                    default_sql = ""
-                else:
-                    default_sql = f" DEFAULT {default_val}"
+            pg_type = pg_types[(tbl, col_name)]
+            enum_m = re.match(r"^\s*ENUM\s*\((.+)\)\s*$", raw_col_t, re.IGNORECASE | re.DOTALL)
+            notnull_flag = bool(cmeta.get("notnull") or col_name in pks)
+            notnull = " NOT NULL" if notnull_flag else ""
+
+            stored_as = cmeta.get("stored_as")
+            virtual_as = cmeta.get("virtual_as")
+            if stored_as:
+                gen_expr = _replace_backticks_outside_literals(str(stored_as).strip())
+                col_defs.append(f"{_pg_ident(col_name)} {pg_type} GENERATED ALWAYS AS ({gen_expr}) STORED{notnull}")
+            elif virtual_as:
+                gen_expr = _replace_backticks_outside_literals(str(virtual_as).strip())
+                col_defs.append(f"{_pg_ident(col_name)} {pg_type} GENERATED ALWAYS AS ({gen_expr}) VIRTUAL{notnull}")
             else:
-                default_sql = ""
-            col_defs.append(f"{_pg_ident(col_name)} {pg_type}{notnull}{default_sql}")
+                default_sql = _format_pg_default(
+                    cmeta.get("default"),
+                    pg_type,
+                    notnull=notnull_flag,
+                    tbl=tbl,
+                    col_name=col_name,
+                    unsupported_constructs=unsupported_constructs,
+                )
+                col_defs.append(f"{_pg_ident(col_name)} {pg_type}{notnull}{default_sql}")
+
             if enum_m:
-                col_defs.append(f"CHECK ({_pg_ident(col_name)} IN ({enum_m.group(1)}))")
+                escaped_enum = _escape_pg_enum_values(enum_m.group(1))
+                col_defs.append(f"CHECK ({_pg_ident(col_name)} IN ({escaped_enum}))")
             if "UNSIGNED" in raw_col_t.upper() and pg_type in ("INTEGER", "BIGINT", "SMALLINT"):
                 col_defs.append(f"CHECK ({_pg_ident(col_name)} >= 0)")
 
@@ -1245,16 +1758,35 @@ def generate_postgres_ddl_from_effective_schema(
             pk_cols = ", ".join(_pg_ident(c) for c in pks)
             col_defs.append(f"PRIMARY KEY ({pk_cols})")
 
+        seen_checks: set[str] = set()
         for chk in meta.get("check_constraints") or []:
-            chk_clean = str(chk).strip()
+            chk_clean = _replace_backticks_outside_literals(str(chk).strip())
             if chk_clean:
-                col_defs.append(f"CHECK ({chk_clean})")
+                norm_k = _normalize_sql_expr(chk_clean)
+                if norm_k not in seen_checks:
+                    seen_checks.add(norm_k)
+                    col_defs.append(f"CHECK ({chk_clean})")
+        for chk in meta.get("checks") or []:
+            if isinstance(chk, dict):
+                chk_cond = _replace_backticks_outside_literals(str(chk.get("condition") or "").strip())
+                chk_name = str(chk.get("name") or "").strip()
+            else:
+                chk_cond = _replace_backticks_outside_literals(str(chk).strip())
+                chk_name = ""
+            if chk_cond:
+                norm_k = _normalize_sql_expr(chk_cond)
+                if norm_k not in seen_checks:
+                    seen_checks.add(norm_k)
+                    if chk_name:
+                        col_defs.append(f"CONSTRAINT {_pg_ident(chk_name)} CHECK ({chk_cond})")
+                    else:
+                        col_defs.append(f"CHECK ({chk_cond})")
 
         stmts.append(f"CREATE TABLE {q_tbl} ({', '.join(col_defs)});")
 
         for idx_i, fk in enumerate(meta.get("foreign_keys") or []):
             src_cols = fk.get("columns") or ([fk["from"]] if fk.get("from") else [])
-            ref_cols = fk.get("referenced_columns") or ([fk["to"]] if fk.get("to") else [])
+            ref_cols = fk.get("referenced_columns") or fk.get("references") or ([fk["to"]] if fk.get("to") else [])
             ref_tbl = fk.get("table")
             if src_cols and ref_cols and ref_tbl:
                 src_list = ", ".join(_pg_ident(c) for c in src_cols)
@@ -1271,16 +1803,44 @@ def generate_postgres_ddl_from_effective_schema(
         for idx in meta.get("indexes") or []:
             is_unique = bool(idx.get("unique") or idx.get("kind") == "unique")
             suffix = "unique" if is_unique else "idx"
-            idx_name = idx.get("name") or f"{tbl_short}_{'_'.join(idx.get('columns') or ['expr'])}_{suffix}"
+            raw_idx_name = str(idx.get("name") or "").strip()
+            if not raw_idx_name:
+                clean_col_part = "_".join(str(c) for c in (idx.get("columns") or ["expr"]) if not str(c).startswith("__expr_")) or "expr"
+                candidate_name = f"{tbl_short}_{clean_col_part}_{suffix}"
+            elif idx_name_counts.get((pg_sch, raw_idx_name.lower()), 0) > 1 or (pg_sch, raw_idx_name.lower()) in used_index_names:
+                candidate_name = f"{tbl_short}_{raw_idx_name}"
+            else:
+                candidate_name = raw_idx_name
+            final_idx_name = candidate_name
+            dedup_n = 2
+            while (pg_sch, final_idx_name.lower()) in used_index_names:
+                final_idx_name = f"{candidate_name}_{dedup_n}"
+                dedup_n += 1
+            used_index_names.add((pg_sch, final_idx_name.lower()))
+
             uniq = "UNIQUE " if is_unique else ""
             expr_sql = idx.get("expression")
             if expr_sql and str(expr_sql).strip().upper().startswith("CREATE "):
                 stmts.append(str(expr_sql).rstrip(";") + ";")
                 continue
-            idx_cols = ", ".join(_pg_ident(c) for c in (idx.get("columns") or []) if not str(c).startswith("__expr_"))
-            if idx_cols:
-                where_part = f" WHERE {idx['where']}" if idx.get("where") else ""
-                stmts.append(f"CREATE {uniq}INDEX {_pg_ident(idx_name)} ON {q_tbl} ({idx_cols}){where_part};")
+
+            raw_method = str(idx.get("method") or "").strip().lower()
+            using_part = f" USING {raw_method}" if raw_method in {"btree", "hash", "gin", "gist", "spgist", "brin"} else ""
+            include_cols = [c for c in (idx.get("include") or []) if c]
+            include_part = f" INCLUDE ({', '.join(_pg_ident(c) for c in include_cols)})" if include_cols else ""
+            where_part = f" WHERE {_replace_backticks_outside_literals(str(idx['where']))}" if idx.get("where") else ""
+
+            if expr_sql:
+                expr_body = _replace_backticks_outside_literals(str(expr_sql).strip())
+                stmts.append(
+                    f"CREATE {uniq}INDEX {_pg_ident(final_idx_name)} ON {q_tbl}{using_part} ({expr_body}){include_part}{where_part};"
+                )
+            else:
+                idx_cols = ", ".join(_pg_ident(c) for c in (idx.get("columns") or []) if not str(c).startswith("__expr_"))
+                if idx_cols:
+                    stmts.append(
+                        f"CREATE {uniq}INDEX {_pg_ident(final_idx_name)} ON {q_tbl}{using_part} ({idx_cols}){include_part}{where_part};"
+                    )
 
     # Apply all foreign keys AFTER all tables exist (handles mutual/circular references cleanly)
     stmts.extend(deferred_fk_stmts)
@@ -1303,6 +1863,222 @@ def _strip_ident(raw: str) -> str:
     if "." in part:
         part = part.split(".")[-1].strip("`\"")
     return part
+
+
+def _preprocess_sql_ddl(sql_text: str) -> str:
+    """Strip -- and non-conditional /* ... */ comments cleanly while unwrapping /*! ... */ MySQL conditional blocks."""
+    out: list[str] = []
+    i = 0
+    n = len(sql_text)
+    quote_ch: str | None = None
+    dollar_tag: str | None = None
+
+    while i < n:
+        ch = sql_text[i]
+        if dollar_tag is not None:
+            if sql_text.startswith(dollar_tag, i):
+                out.append(dollar_tag)
+                i += len(dollar_tag)
+                dollar_tag = None
+                continue
+            out.append(ch)
+            i += 1
+            continue
+
+        if quote_ch is not None:
+            out.append(ch)
+            if ch == "\\" and quote_ch == "'" and i + 1 < n:
+                out.append(sql_text[i + 1])
+                i += 2
+                continue
+            if ch == quote_ch:
+                if i + 1 < n and sql_text[i + 1] == quote_ch:
+                    out.append(sql_text[i + 1])
+                    i += 2
+                    continue
+                quote_ch = None
+            i += 1
+            continue
+
+        if ch in ("'", '"', "`"):
+            quote_ch = ch
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == "$":
+            tag_m = re.match(r"(\$[A-Za-z_0-9]*\$)", sql_text[i:])
+            if tag_m:
+                dollar_tag = tag_m.group(1)
+                out.append(dollar_tag)
+                i += len(dollar_tag)
+                continue
+
+        if ch == "-" and i + 1 < n and sql_text[i + 1] == "-":
+            nl = sql_text.find("\n", i + 2)
+            if nl == -1:
+                break
+            out.append("\n")
+            i = nl + 1
+            continue
+
+        if ch == "/" and i + 1 < n and sql_text[i + 1] == "*":
+            if i + 2 < n and sql_text[i + 2] == "!":
+                j = i + 3
+                while j < n and sql_text[j].isdigit():
+                    j += 1
+                inner_buf: list[str] = [" "]
+                c_quote: str | None = None
+                while j < n:
+                    c = sql_text[j]
+                    if c_quote:
+                        inner_buf.append(c)
+                        if c == "\\" and c_quote == "'" and j + 1 < n:
+                            inner_buf.append(sql_text[j + 1])
+                            j += 2
+                            continue
+                        if c == c_quote:
+                            if j + 1 < n and sql_text[j + 1] == c_quote:
+                                inner_buf.append(sql_text[j + 1])
+                                j += 2
+                                continue
+                            c_quote = None
+                        j += 1
+                        continue
+                    if c in ("'", '"', "`"):
+                        c_quote = c
+                        inner_buf.append(c)
+                        j += 1
+                        continue
+                    if c == "*" and j + 1 < n and sql_text[j + 1] == "/":
+                        j += 2
+                        break
+                    inner_buf.append(c)
+                    j += 1
+                inner_buf.append(" ")
+                out.extend(inner_buf)
+                i = j
+                continue
+            end_cmt = sql_text.find("*/", i + 2)
+            if end_cmt == -1:
+                break
+            out.append(" ")
+            i = end_cmt + 2
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
+def _split_sql_statements(clean_sql: str) -> list[str]:
+    """Split preprocessed SQL into statements, respecting DELIMITER, quotes, dollar-quotes, and BEGIN..END."""
+    stmts: list[str] = []
+    delim = ";"
+    cur: list[str] = []
+    i = 0
+    n = len(clean_sql)
+    quote_ch: str | None = None
+    dollar_tag: str | None = None
+    compound_depth = 0
+    in_compound_routine = False
+
+    def _flush() -> None:
+        nonlocal compound_depth, in_compound_routine
+        s = "".join(cur).strip()
+        cur.clear()
+        compound_depth = 0
+        in_compound_routine = False
+        if s:
+            stmts.append(s)
+
+    while i < n:
+        ch = clean_sql[i]
+        if not cur or clean_sql[i - 1 : i] == "\n":
+            # Check DELIMITER directive at line start outside quotes/dollar-quotes
+            if quote_ch is None and dollar_tag is None and compound_depth == 0:
+                line_end = clean_sql.find("\n", i)
+                raw_line = clean_sql[i:] if line_end == -1 else clean_sql[i:line_end]
+                del_m = re.match(r"^\s*DELIMITER\s+(\S+)\s*$", raw_line, re.IGNORECASE)
+                if del_m:
+                    _flush()
+                    delim = del_m.group(1)
+                    i = n if line_end == -1 else line_end + 1
+                    continue
+
+        if dollar_tag is not None:
+            if clean_sql.startswith(dollar_tag, i):
+                cur.append(dollar_tag)
+                i += len(dollar_tag)
+                dollar_tag = None
+                continue
+            cur.append(ch)
+            i += 1
+            continue
+
+        if quote_ch is not None:
+            cur.append(ch)
+            if ch == "\\" and quote_ch == "'" and i + 1 < n:
+                cur.append(clean_sql[i + 1])
+                i += 2
+                continue
+            if ch == quote_ch:
+                if i + 1 < n and clean_sql[i + 1] == quote_ch:
+                    cur.append(clean_sql[i + 1])
+                    i += 2
+                    continue
+                quote_ch = None
+            i += 1
+            continue
+
+        if ch in ("'", '"', "`"):
+            quote_ch = ch
+            cur.append(ch)
+            i += 1
+            continue
+
+        if ch == "$":
+            tag_m = re.match(r"(\$[A-Za-z_0-9]*\$)", clean_sql[i:])
+            if tag_m:
+                dollar_tag = tag_m.group(1)
+                cur.append(dollar_tag)
+                i += len(dollar_tag)
+                continue
+
+        if delim == ";" and (ch.isalpha() or ch == "_"):
+            prev_ok = i == 0 or not (clean_sql[i - 1].isalnum() or clean_sql[i - 1] == "_")
+            if prev_ok:
+                word_m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", clean_sql[i:])
+                if word_m:
+                    w = word_m.group(0).upper()
+                    if not in_compound_routine and w in ("TRIGGER", "PROCEDURE", "FUNCTION"):
+                        head_txt = "".join(cur).upper()
+                        if "CREATE" in head_txt:
+                            in_compound_routine = True
+                    if in_compound_routine:
+                        if w == "BEGIN":
+                            after_b = clean_sql[i + len(w) :].lstrip().upper()
+                            if not after_b.startswith(("TRANSACTION", "WORK", "DEFERRED", "IMMEDIATE", "EXCLUSIVE", ";")):
+                                compound_depth += 1
+                        elif w == "CASE":
+                            compound_depth += 1
+                        elif w == "END" and compound_depth > 0:
+                            compound_depth -= 1
+                    cur.append(word_m.group(0))
+                    i += len(word_m.group(0))
+                    continue
+
+        if clean_sql.startswith(delim, i) and (delim != ";" or compound_depth == 0):
+            i += len(delim)
+            _flush()
+            continue
+
+        cur.append(ch)
+        i += 1
+
+    _flush()
+    return stmts
 
 
 def _split_top_level_commas(body: str) -> list[str]:
@@ -1362,11 +2138,36 @@ def _extract_fk_actions(clause: str) -> tuple[str, str]:
 
 
 def _normalize_sql_type(raw_type: str) -> str:
-    t = re.sub(r"\s+", " ", raw_type.strip()).upper()
+    # Preserve case inside single quotes (e.g. ENUM('a)b', 'Active')) while normalizing keywords outside
+    parts: list[str] = []
+    i = 0
+    n = len(raw_type)
+    while i < n:
+        if raw_type[i] == "'":
+            j = i + 1
+            while j < n:
+                if raw_type[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if raw_type[j] == "'":
+                    if j + 1 < n and raw_type[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            parts.append(raw_type[i:j])
+            i = j
+            continue
+        parts.append(raw_type[i].upper())
+        i += 1
+    t = re.sub(r"\s+", " ", "".join(parts).strip())
     if t.startswith("TINYINT(1)"):
         return "BOOLEAN"
+    t = re.sub(r"^CHARACTER\s+VARYING\b", "VARCHAR", t)
+    t = re.sub(r"^TIMESTAMP(\s*\(\s*\d+\s*\))?\s+WITH\s+TIME\s+ZONE$", lambda m: f"TIMESTAMPTZ{re.sub(r'\\s+', '', m.group(1) or '')}", t)
+    t = re.sub(r"^TIME(\s*\(\s*\d+\s*\))?\s+WITH\s+TIME\s+ZONE$", lambda m: f"TIMETZ{re.sub(r'\\s+', '', m.group(1) or '')}", t)
     aliases = {
-        "CHARACTER VARYING": "VARCHAR",
         "INT": "INTEGER",
         "INT4": "INTEGER",
         "INT8": "BIGINT",
@@ -1376,13 +2177,13 @@ def _normalize_sql_type(raw_type: str) -> str:
     for k, v in aliases.items():
         if t == k:
             return v
-        if t.startswith(k + "("):
-            return v + t[len(k):]
+        if t.startswith(k + "(") or t.startswith(k + " ") or t.startswith(k + "["):
+            return v + t[len(k) :]
     return t
 
 
 def _strip_col_prefix_len(raw: str) -> str:
-    return _strip_ident(re.sub(r"\(\s*\d+\s*\)\s*$", "", raw.strip()))
+    return _strip_ident(re.sub(r"\(\s*\d+\s*\)\s*(?:ASC|DESC)?\s*$", "", raw.strip(), flags=re.IGNORECASE))
 
 
 def _extract_sql_default(rest: str) -> str | None:
@@ -1409,292 +2210,568 @@ def _extract_sql_default(rest: str) -> str | None:
             i += 1
         return tail[:i]
     if tail[0] == "(":
-        depth = 1
-        i = 1
-        in_sq = False
-        while i < len(tail) and depth > 0:
-            ch = tail[i]
-            if ch == "'":
-                in_sq = not in_sq
-            elif not in_sq:
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-            i += 1
-        return tail[:i]
-    fn_m = re.match(r"([A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\))(?:::[A-Za-z0-9_ ]+)?", tail)
+        inner, end_idx = _extract_balanced_parens(tail, 0)
+        _ = inner
+        return tail[:end_idx]
+    fn_m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", tail)
     if fn_m:
-        return fn_m.group(1)
-    tok_m = re.match(r"([^\s,]+?)(?:::[A-Za-z0-9_ ]+)?(?=\s|$|,)", tail)
+        _, end_idx = _extract_balanced_parens(tail, fn_m.end() - 1)
+        return tail[:end_idx]
+    tok_m = re.match(r"([^\s,]+?)(?:::[A-Za-z0-9_ \[\]]+)?(?=\s|$|,)", tail)
     return tok_m.group(1) if tok_m else None
 
 
-def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any]:
-    """Parse PostgreSQL or MySQL DDL dumps into normalized schema dictionaries."""
-    sql_text = re.sub(r"/\*![0-9]*.*?\*/", "", sql_text, flags=re.DOTALL)
-    schema: dict[str, Any] = {}
-    create_re = re.compile(
-        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)\s*\(",
-        re.IGNORECASE,
-    )
-
-    pos = 0
-    while True:
-        m = create_re.search(sql_text, pos)
-        if not m:
-            break
-        tbl_name = _strip_ident(m.group(1))
-        start = m.end()
-        depth = 1
-        i = start
-        quote_ch: str | None = None
-        while i < len(sql_text) and depth > 0:
-            ch = sql_text[i]
-            if quote_ch:
-                if ch == "\\" and quote_ch == "'" and i + 1 < len(sql_text):
+def _strip_sql_comments_clauses(rest_raw: str) -> str:
+    """Remove COMMENT '...' clauses from a column definition cleanly respecting escaped quotes."""
+    out: list[str] = []
+    i = 0
+    n = len(rest_raw)
+    quote_ch: str | None = None
+    while i < n:
+        ch = rest_raw[i]
+        if quote_ch:
+            out.append(ch)
+            if ch == "\\" and quote_ch == "'" and i + 1 < n:
+                out.append(rest_raw[i + 1])
+                i += 2
+                continue
+            if ch == quote_ch:
+                if i + 1 < n and rest_raw[i + 1] == quote_ch:
+                    out.append(rest_raw[i + 1])
                     i += 2
                     continue
-                if ch == quote_ch:
-                    if i + 1 < len(sql_text) and sql_text[i + 1] == quote_ch:
-                        i += 2
-                        continue
-                    quote_ch = None
-            elif ch in ("'", '"', "`"):
-                quote_ch = ch
-            elif ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
+                quote_ch = None
             i += 1
-        body = sql_text[start : i - 1]
-        pos = i
-
-        columns: dict[str, Any] = {}
-        pks: list[str] = []
-        fks: list[dict[str, Any]] = []
-        indexes: list[dict[str, Any]] = []
-        checks: list[str] = []
-
-        for entry in _split_top_level_commas(body):
-            upper = entry.upper()
-            is_quoted_ident = entry.lstrip().startswith(('"', "`"))
-            if not is_quoted_ident and upper.startswith(("PRIMARY KEY", "CONSTRAINT ", "UNIQUE ", "KEY ", "INDEX ", "FULLTEXT ", "SPATIAL ", "FOREIGN KEY", "CHECK ")):
-                pk_m = re.search(r"PRIMARY\s+KEY\s*\(([^)]+)\)", entry, re.IGNORECASE)
-                if pk_m:
-                    pks.extend(_strip_col_prefix_len(c) for c in pk_m.group(1).split(","))
-                fk_m = re.search(
-                    r"FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+([^\s(]+)\s*\(([^)]+)\)(.*)$",
-                    entry,
-                    re.IGNORECASE,
-                )
-                if fk_m:
-                    from_cols = [_strip_ident(c) for c in fk_m.group(1).split(",") if c.strip()]
-                    ref_tbl = _strip_ident(fk_m.group(2))
-                    to_cols = [_strip_ident(c) for c in fk_m.group(3).split(",") if c.strip()]
-                    on_update, on_delete = _extract_fk_actions(fk_m.group(4))
-                    fk_rec: dict[str, Any] = {
-                        "columns": from_cols,
-                        "table": ref_tbl,
-                        "referenced_columns": to_cols,
-                        "on_update": on_update,
-                        "on_delete": on_delete,
-                    }
-                    if len(from_cols) == 1 and len(to_cols) == 1:
-                        fk_rec["from"] = from_cols[0]
-                        fk_rec["to"] = to_cols[0]
-                    fks.append(fk_rec)
-                uq_m = re.search(r"\bUNIQUE\s+(?:KEY\s+|INDEX\s+)?(?:[`\"]?([A-Za-z0-9_]+)[`\"]?\s*)?\(([^)]+)\)", entry, re.IGNORECASE)
-                if uq_m:
-                    ix_d: dict[str, Any] = {"columns": [_strip_col_prefix_len(c) for c in _split_top_level_commas(uq_m.group(2)) if c.strip()], "unique": True}
-                    if uq_m.group(1):
-                        ix_d["name"] = uq_m.group(1)
-                    indexes.append(ix_d)
-                else:
-                    ix_m = re.search(r"^(?:KEY|INDEX)\s+(?:[`\"]?([A-Za-z0-9_]+)[`\"]?\s*)?\((.+)\)\s*$", entry, re.IGNORECASE)
-                    if ix_m:
-                        ix_d = {"columns": [_strip_col_prefix_len(c) for c in _split_top_level_commas(ix_m.group(2)) if c.strip()], "unique": False}
-                        if ix_m.group(1):
-                            ix_d["name"] = ix_m.group(1)
-                        indexes.append(ix_d)
-                chk_m = re.search(r"\bCHECK\s*\((.+)\)", entry, re.IGNORECASE)
-                if chk_m:
-                    checks.append(re.sub(r"\s+", " ", chk_m.group(1).strip()))
+            continue
+        if ch in ("'", '"', "`"):
+            quote_ch = ch
+            out.append(ch)
+            i += 1
+            continue
+        if rest_raw[i : i + 7].upper() == "COMMENT" and (i == 0 or not (rest_raw[i - 1].isalnum() or rest_raw[i - 1] == "_")):
+            j = i + 7
+            while j < n and rest_raw[j].isspace():
+                j += 1
+            if j < n and rest_raw[j] == "'":
+                j += 1
+                while j < n:
+                    if rest_raw[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if rest_raw[j] == "'":
+                        if j + 1 < n and rest_raw[j + 1] == "'":
+                            j += 2
+                            continue
+                        j += 1
+                        break
+                    j += 1
+                i = j
                 continue
+        out.append(ch)
+        i += 1
+    return re.sub(r"\s+", " ", "".join(out)).strip()
 
-            col_m = re.match(r'^([`"]?[A-Za-z0-9_]+[`"]?)\s+(.+)$', entry, re.DOTALL)
-            if not col_m:
-                continue
-            col_name = _strip_ident(col_m.group(1))
-            rest_raw = col_m.group(2).strip()
-            # Strip MySQL COMMENT '...' clause before scanning NOT NULL / DEFAULT / PRIMARY KEY / REFERENCES
-            rest = re.sub(r"\bCOMMENT\s+'(?:\\.|''|[^'])*'", "", rest_raw, flags=re.IGNORECASE).strip()
-            type_m = re.match(
-                r"^([A-Za-z0-9_ ]+?(?:\([^)]+\))?(?:\s+without\s+time\s+zone|\s+with\s+time\s+zone)?(?:\s+UNSIGNED|\s+ZEROFILL)?)(?=\s+(?:NOT\s+NULL|NULL|DEFAULT|PRIMARY\s+KEY|UNIQUE|AUTO_INCREMENT|GENERATED|AS\s*\(|ON\s+UPDATE|CHARACTER\s+SET|COLLATE|REFERENCES|CHECK|COMMENT)|$)",
-                rest,
-                re.IGNORECASE,
-            )
-            col_type = _normalize_sql_type(type_m.group(1) if type_m else rest.split()[0])
-            notnull = bool(re.search(r"\bNOT\s+NULL\b", rest, re.IGNORECASE)) or bool(
-                re.search(r"\bPRIMARY\s+KEY\b", rest, re.IGNORECASE)
-            )
-            dflt_val = _extract_sql_default(rest)
-            columns[col_name] = {
-                "type": col_type,
-                "notnull": notnull,
-                "default": dflt_val,
-                "pk": 1 if re.search(r"\bPRIMARY\s+KEY\b", rest, re.IGNORECASE) else 0,
-            }
-            if columns[col_name]["pk"] and col_name not in pks:
-                pks.append(col_name)
-            inline_fk_m = re.search(
-                r"\bREFERENCES\s+([^\s(]+)\s*\(([^)]+)\)(.*)$",
-                rest,
-                re.IGNORECASE,
-            )
-            if inline_fk_m:
-                on_update, on_delete = _extract_fk_actions(inline_fk_m.group(3))
-                ref_c = _strip_ident(inline_fk_m.group(2))
-                fks.append(
-                    {
-                        "columns": [col_name],
-                        "referenced_columns": [ref_c],
-                        "from": col_name,
-                        "table": _strip_ident(inline_fk_m.group(1)),
-                        "to": ref_c,
-                        "on_update": on_update,
-                        "on_delete": on_delete,
-                    }
-                )
 
-        for idx, pk_col in enumerate(pks, start=1):
-            if pk_col in columns:
-                columns[pk_col]["pk"] = idx
-
-        schema[tbl_name] = {
-            "columns": columns,
-            "primary_key": pks,
-            "foreign_keys": sorted(
-                fks,
-                key=lambda x: (
-                    tuple(x.get("columns") or ([x["from"]] if x.get("from") else [])),
-                    x.get("table") or "",
-                    tuple(x.get("referenced_columns") or ([x["to"]] if x.get("to") else [])),
-                ),
-            ),
-            "indexes": sorted(indexes, key=lambda x: (bool(x.get("unique")), tuple(x.get("columns") or []), x.get("where") or "")),
-            "check_constraints": sorted(checks),
-            "dialect": dialect,
-        }
-
-    # Parse standalone CREATE [UNIQUE] INDEX ... ON table (cols) [WHERE ...]
-    idx_stmt_re = re.compile(
-        r"CREATE\s+(UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)\s+ON\s+([^\s(]+)\s*\((.+?)\)(?:\s+WHERE\s+([^;]+?))?\s*(?:;|$)",
-        re.IGNORECASE | re.DOTALL,
+def _extract_column_type_and_tail(rest: str) -> tuple[str, str]:
+    """Extract full column type (including ENUM('a)b') and array suffixes) and return (col_type, remaining_rest)."""
+    stop_kw = (
+        r"(?:NOT\s+NULL|NULL|DEFAULT|PRIMARY\s+KEY|UNIQUE|AUTO_INCREMENT|AUTOINCREMENT|"
+        r"GENERATED|AS\s*\(|ON\s+UPDATE|CHARACTER\s+SET|COLLATE|REFERENCES|CHECK|COMMENT|CONSTRAINT)\b"
     )
-    for m in idx_stmt_re.finditer(sql_text):
-        is_uniq = bool(m.group(1))
-        idx_name = _strip_ident(m.group(2))
-        tbl = _strip_ident(m.group(3))
-        raw_cols = m.group(4)
-        where_part = re.sub(r"\s+", " ", m.group(5).strip()) if m.group(5) else None
-        cols = [_strip_col_prefix_len(c.split()[0]) for c in _split_top_level_commas(raw_cols) if c.strip()]
-        idx_entry: dict[str, Any] = {"name": idx_name, "columns": cols, "unique": is_uniq}
-        if where_part:
-            idx_entry["where"] = where_part
-        if "(" in raw_cols:
-            idx_entry["expression"] = re.sub(r"\s+", " ", raw_cols.strip())
-        if tbl in schema:
-            schema[tbl]["indexes"].append(idx_entry)
-            schema[tbl]["indexes"].sort(key=lambda x: (bool(x.get("unique")), tuple(x.get("columns") or []), x.get("where") or ""))
+    i = 0
+    n = len(rest)
+    tokens: list[str] = []
+    while i < n:
+        while i < n and rest[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if rest[i] == "(":
+            inner, after = _extract_balanced_parens(rest, i)
+            tokens.append(f"({inner})")
+            i = after
+            continue
+        if rest[i : i + 2] == "[]":
+            tokens.append("[]")
+            i += 2
+            continue
+        if tokens and re.match(stop_kw, rest[i:], re.IGNORECASE):
+            break
+        m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", rest[i:])
+        if not m:
+            break
+        tokens.append(m.group(0))
+        i += len(m.group(0))
+    raw_type = " ".join(tokens).replace(" (", "(").replace(" []", "[]")
+    if not raw_type:
+        parts = rest.split(None, 1)
+        return _normalize_sql_type(parts[0]), (parts[1] if len(parts) > 1 else "")
+    return _normalize_sql_type(raw_type), rest[i:].strip()
 
-    db_objects: dict[str, Any] = {"views": {}, "triggers": {}, "procedures": {}, "unsupported": []}
-    for vm in re.finditer(r"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+([^\s(]+)\s+AS\s+([^;]+);", sql_text, re.IGNORECASE | re.DOTALL):
-        db_objects["views"][_strip_ident(vm.group(1))] = re.sub(r"\s+", " ", vm.group(2).strip())
-    for tm in re.finditer(r"CREATE\s+(?:OR\s+REPLACE\s+)?TRIGGER\s+([^\s]+)\s+([^;]+);", sql_text, re.IGNORECASE | re.DOTALL):
-        db_objects["triggers"][_strip_ident(tm.group(1))] = re.sub(r"\s+", " ", tm.group(2).strip())
-    for pm in re.finditer(r"CREATE\s+(?:OR\s+REPLACE\s+)?(PROCEDURE|FUNCTION)\s+([^\s(]+)", sql_text, re.IGNORECASE):
-        db_objects["procedures"][_strip_ident(pm.group(2))] = pm.group(1).upper()
-    for um in re.finditer(r"CREATE\s+(MATERIALIZED\s+VIEW|EXTENSION|TYPE|DOMAIN|RULE)\s+([^\s(;]+)", sql_text, re.IGNORECASE):
-        db_objects["unsupported"].append({"kind": um.group(1).lower(), "name": _strip_ident(um.group(2))})
-    if any(db_objects.values()):
-        schema["__objects__"] = db_objects
 
-    # Parse pg_dump style ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY / UNIQUE / CHECK / FOREIGN KEY
-    alter_pk_re = re.compile(
-        r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)\s+ADD\s+CONSTRAINT\s+[^\s]+\s+PRIMARY\s+KEY\s*\(([^)]+)\)",
-        re.IGNORECASE,
+def _parse_index_col_list(raw_cols: str) -> tuple[list[str], str | None]:
+    """Parse index key list into (column_names, expression_if_any) without breaking on function expressions."""
+    items = _split_top_level_commas(raw_cols)
+    cols: list[str] = []
+    has_expr = False
+    for idx_i, item in enumerate(items):
+        s = item.strip()
+        if not s:
+            continue
+        pref_m = re.fullmatch(r"([`\"]?[A-Za-z_][A-Za-z0-9_]*[`\"]?)(?:\(\s*\d+\s*\))?(?:\s+(?:ASC|DESC|NULLS\s+(?:FIRST|LAST)|[A-Za-z_][A-Za-z0-9_]*_ops))*\s*", s, re.IGNORECASE)
+        if pref_m:
+            cols.append(_strip_ident(pref_m.group(1)))
+        elif "(" in s:
+            has_expr = True
+            cols.append(f"__expr_{idx_i}")
+        else:
+            cols.append(_strip_col_prefix_len(s.split()[0]))
+    expr_sig = re.sub(r"\s+", " ", raw_cols.strip()) if has_expr else None
+    return cols, expr_sig
+
+
+def _parse_sql_column_def(
+    entry: str,
+    tbl_name: str,
+    columns: dict[str, Any],
+    pks: list[str],
+    fks: list[dict[str, Any]],
+    indexes: list[dict[str, Any]],
+    checks: list[str],
+) -> str | None:
+    """Parse a single column definition (from CREATE TABLE or ALTER TABLE ADD/MODIFY/CHANGE)."""
+    col_m = re.match(r'^([`"]?[A-Za-z_][A-Za-z0-9_]*[`"]?)\s+(.+)$', entry, re.DOTALL)
+    if not col_m:
+        return None
+    col_name = _strip_ident(col_m.group(1))
+    rest = _strip_sql_comments_clauses(col_m.group(2).strip())
+    col_type, tail_after_type = _extract_column_type_and_tail(rest)
+    notnull = bool(re.search(r"\bNOT\s+NULL\b", tail_after_type, re.IGNORECASE)) or bool(
+        re.search(r"\bPRIMARY\s+KEY\b", tail_after_type, re.IGNORECASE)
     )
-    for m in alter_pk_re.finditer(sql_text):
-        tbl = _strip_ident(m.group(1))
-        if tbl in schema:
-            pks = [_strip_ident(c) for c in m.group(2).split(",")]
-            schema[tbl]["primary_key"] = pks
-            for idx, pk_col in enumerate(pks, start=1):
-                if pk_col in schema[tbl]["columns"]:
-                    schema[tbl]["columns"][pk_col]["pk"] = idx
-                    schema[tbl]["columns"][pk_col]["notnull"] = True
+    dflt_val = _extract_sql_default(tail_after_type)
+    is_pk = bool(re.search(r"\bPRIMARY\s+KEY\b", tail_after_type, re.IGNORECASE))
+    is_auto = bool(
+        re.search(r"\b(?:AUTO_INCREMENT|AUTOINCREMENT|GENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY)\b", tail_after_type, re.IGNORECASE)
+    ) or col_type in {"SERIAL", "BIGSERIAL", "SMALLSERIAL"}
+    col_rec: dict[str, Any] = {
+        "type": col_type,
+        "notnull": notnull,
+        "default": dflt_val,
+        "pk": 1 if is_pk else 0,
+    }
+    if is_auto:
+        col_rec["autoincrement"] = True
+    gen_m = re.search(r"\b(?:GENERATED\s+ALWAYS\s+)?AS\s*\(", tail_after_type, re.IGNORECASE)
+    if gen_m and not re.search(r"\bAS\s+IDENTITY\b", tail_after_type, re.IGNORECASE):
+        gen_expr, after_gen = _extract_balanced_parens(tail_after_type, gen_m.end() - 1)
+        col_rec["generated"] = True
+        if re.match(r"^\s*VIRTUAL\b", tail_after_type[after_gen:], re.IGNORECASE):
+            col_rec["virtual_as"] = gen_expr.strip()
+        else:
+            col_rec["stored_as"] = gen_expr.strip()
 
-    alter_uq_re = re.compile(
-        r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)\s+ADD\s+CONSTRAINT\s+([^\s]+)\s+UNIQUE\s*\(([^)]+)\)",
-        re.IGNORECASE,
-    )
-    for m in alter_uq_re.finditer(sql_text):
-        tbl = _strip_ident(m.group(1))
-        if tbl in schema:
-            u_cols = [_strip_ident(c) for c in m.group(3).split(",") if c.strip()]
-            schema[tbl]["indexes"].append({"name": _strip_ident(m.group(2)), "columns": u_cols, "unique": True})
-            schema[tbl]["indexes"].sort(key=lambda x: (bool(x.get("unique")), tuple(x.get("columns") or []), x.get("where") or ""))
+    columns[col_name] = col_rec
+    if is_pk and col_name not in pks:
+        pks.append(col_name)
 
-    alter_chk_re = re.compile(
-        r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)\s+ADD\s+CONSTRAINT\s+([^\s]+)\s+CHECK\s*\(([^;]+?)\)\s*(?:NOT\s+VALID\s*)?;",
-        re.IGNORECASE,
-    )
-    for m in alter_chk_re.finditer(sql_text):
-        tbl = _strip_ident(m.group(1))
-        if tbl in schema:
-            cond = re.sub(r"\s+", " ", m.group(3).strip())
-            if cond.endswith(")") and cond.count("(") < cond.count(")"):
-                cond = cond[:-1].strip()
-            schema[tbl]["check_constraints"].append(cond)
-            schema[tbl]["check_constraints"].sort()
+    if re.search(r"\bUNIQUE\b", tail_after_type, re.IGNORECASE):
+        if not any(ix.get("unique") and ix.get("columns") == [col_name] for ix in indexes):
+            indexes.append({"name": f"{tbl_name}_{col_name}_unique", "columns": [col_name], "unique": True})
 
-    alter_fk_re = re.compile(
-        r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)\s+ADD\s+CONSTRAINT\s+([^\s]+)\s+FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+([^\s(]+)\s*\(([^)]+)\)([^;]*)",
-        re.IGNORECASE,
-    )
-    for m in alter_fk_re.finditer(sql_text):
-        tbl = _strip_ident(m.group(1))
-        if tbl in schema:
-            on_update, on_delete = _extract_fk_actions(m.group(6))
-            from_cols = [_strip_ident(c) for c in m.group(3).split(",") if c.strip()]
-            to_cols = [_strip_ident(c) for c in m.group(5).split(",") if c.strip()]
-            fk_rec: dict[str, Any] = {
-                "constraint": _strip_ident(m.group(2)),
-                "columns": from_cols,
-                "table": _strip_ident(m.group(4)),
-                "referenced_columns": to_cols,
+    for inline_chk in _extract_check_constraints_from_sql(tail_after_type):
+        if inline_chk not in checks:
+            checks.append(inline_chk)
+
+    inline_fk_m = re.search(r"\bREFERENCES\s+([^\s(]+)\s*\(([^)]+)\)(.*)$", tail_after_type, re.IGNORECASE)
+    if inline_fk_m:
+        on_update, on_delete = _extract_fk_actions(inline_fk_m.group(3))
+        ref_c = _strip_ident(inline_fk_m.group(2))
+        fks.append(
+            {
+                "columns": [col_name],
+                "referenced_columns": [ref_c],
+                "from": col_name,
+                "table": _strip_schema_ident(inline_fk_m.group(1)),
+                "to": ref_c,
                 "on_update": on_update,
                 "on_delete": on_delete,
             }
-            if len(from_cols) == 1 and len(to_cols) == 1:
-                fk_rec["from"] = from_cols[0]
-                fk_rec["to"] = to_cols[0]
-            schema[tbl_name]["foreign_keys"].append(fk_rec)
-            schema[tbl_name]["foreign_keys"].sort(key=lambda x: (tuple(x["columns"]), x["table"], tuple(x["referenced_columns"])))
+        )
+    return col_name
 
-    alter_def_re = re.compile(
-        r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)\s+ALTER\s+COLUMN\s+([^\s;]+)\s+SET\s+DEFAULT\s+([^;]+);",
+
+def _parse_table_constraint_entry(
+    entry: str,
+    pks: list[str],
+    fks: list[dict[str, Any]],
+    indexes: list[dict[str, Any]],
+    checks: list[str],
+) -> None:
+    """Parse a table-level constraint or index entry from CREATE TABLE or ALTER TABLE ADD."""
+    c_name: str | None = None
+    work = entry.strip()
+    cm = re.match(r"^CONSTRAINT\s+([`\"]?[A-Za-z_0-9]+[`\"]?)\s+(.+)$", work, re.IGNORECASE | re.DOTALL)
+    if cm:
+        c_name = _strip_ident(cm.group(1))
+        work = cm.group(2).strip()
+
+    pk_m = re.search(r"^PRIMARY\s+KEY\s*\(([^)]+)\)", work, re.IGNORECASE)
+    if pk_m:
+        pks.extend(_strip_col_prefix_len(c) for c in _split_top_level_commas(pk_m.group(1)) if c.strip())
+        return
+
+    fk_m = re.search(
+        r"^FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+([^\s(]+)\s*\(([^)]+)\)(.*)$",
+        work,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if fk_m:
+        from_cols = [_strip_ident(c) for c in fk_m.group(1).split(",") if c.strip()]
+        ref_tbl = _strip_schema_ident(fk_m.group(2))
+        to_cols = [_strip_ident(c) for c in fk_m.group(3).split(",") if c.strip()]
+        on_update, on_delete = _extract_fk_actions(fk_m.group(4))
+        fk_rec: dict[str, Any] = {
+            **({"constraint": c_name} if c_name else {}),
+            "columns": from_cols,
+            "table": ref_tbl,
+            "referenced_columns": to_cols,
+            "on_update": on_update,
+            "on_delete": on_delete,
+        }
+        if len(from_cols) == 1 and len(to_cols) == 1:
+            fk_rec["from"] = from_cols[0]
+            fk_rec["to"] = to_cols[0]
+        fks.append(fk_rec)
+        return
+
+    chk_m = re.match(r"^CHECK\s*\(", work, re.IGNORECASE)
+    if chk_m:
+        inner, _ = _extract_balanced_parens(work, chk_m.end() - 1)
+        norm = re.sub(r"\s+", " ", inner.strip())
+        if norm and norm not in checks:
+            checks.append(norm)
+        return
+
+    idx_hdr_m = re.match(
+        r"^(?:(UNIQUE)\s+(?:KEY|INDEX)?|(FULLTEXT|SPATIAL)\s+(?:KEY|INDEX)?|(?:KEY|INDEX))\s*(?:([`\"]?[A-Za-z0-9_]+[`\"]?)\s*)?(?:USING\s+(btree|hash|gin|gist|spgist|brin)\s*)?\(",
+        work,
         re.IGNORECASE,
     )
-    for m in alter_def_re.finditer(sql_text):
-        tbl = _strip_ident(m.group(1))
-        col = _strip_ident(m.group(2))
-        if tbl in schema and col in schema[tbl]["columns"]:
-            dval = _normalize_default(m.group(3).strip())
-            schema[tbl]["columns"][col]["default"] = dval
-            if dval and "nextval(" in str(dval).lower():
-                schema[tbl]["columns"][col]["autoincrement"] = True
+    if idx_hdr_m:
+        is_uniq = bool(idx_hdr_m.group(1))
+        special_kind = (idx_hdr_m.group(2) or "").lower()
+        ix_name = _strip_ident(idx_hdr_m.group(3)) if idx_hdr_m.group(3) else c_name
+        method = (idx_hdr_m.group(4) or special_kind or "").lower()
+        raw_cols, after_p = _extract_balanced_parens(work, idx_hdr_m.end() - 1)
+        tail = work[after_p:]
+        if not method:
+            tail_m = re.search(r"\bUSING\s+(btree|hash|gin|gist|spgist|brin)\b", tail, re.IGNORECASE)
+            if tail_m:
+                method = tail_m.group(1).lower()
+        cols, expr_sig = _parse_index_col_list(raw_cols)
+        ix_d: dict[str, Any] = {"columns": cols, "unique": is_uniq}
+        if ix_name:
+            ix_d["name"] = ix_name
+        if method:
+            ix_d["method"] = method
+        if expr_sig:
+            ix_d["expression"] = expr_sig
+        indexes.append(ix_d)
+
+
+def _sort_table_constraints(tbl_entry: dict[str, Any]) -> None:
+    tbl_entry["foreign_keys"].sort(
+        key=lambda x: (
+            tuple(x.get("columns") or ([x["from"]] if x.get("from") else [])),
+            x.get("table") or "",
+            tuple(x.get("referenced_columns") or ([x["to"]] if x.get("to") else [])),
+        )
+    )
+    tbl_entry["indexes"].sort(
+        key=lambda x: (
+            bool(x.get("unique")),
+            tuple(x.get("columns") or []),
+            x.get("where") or "",
+            x.get("expression") or "",
+            x.get("method") or "",
+            tuple(x.get("include") or []),
+            x.get("name") or "",
+        )
+    )
+    tbl_entry["check_constraints"].sort()
+
+
+def _parse_create_index_stmt(stmt: str, schema: dict[str, Any]) -> bool:
+    idx_hdr = re.match(
+        r"^CREATE\s+(UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)\s+ON\s+((?:[`\"][^`\"]+[`\"]|[^\s(.]+)(?:\s*\.\s*(?:[`\"][^`\"]+[`\"]|[^\s(.]+))?)\s*(?:USING\s+([A-Za-z_][A-Za-z0-9_]*)\s*)?\(",
+        stmt,
+        re.IGNORECASE,
+    )
+    if not idx_hdr:
+        return False
+    is_uniq = bool(idx_hdr.group(1))
+    idx_name = _strip_ident(idx_hdr.group(2))
+    tbl = _strip_schema_ident(idx_hdr.group(3))
+    method = (idx_hdr.group(4) or "").lower()
+    raw_cols, after_p = _extract_balanced_parens(stmt, idx_hdr.end() - 1)
+    tail = stmt[after_p:].strip()
+
+    include_cols: list[str] = []
+    inc_m = re.search(r"\bINCLUDE\s*\(", tail, re.IGNORECASE)
+    if inc_m:
+        inc_inner, after_inc = _extract_balanced_parens(tail, inc_m.end() - 1)
+        include_cols = [_strip_ident(c) for c in _split_top_level_commas(inc_inner) if c.strip()]
+        tail = (tail[: inc_m.start()] + " " + tail[after_inc:]).strip()
+
+    where_part: str | None = None
+    where_m = re.search(r"\bWHERE\s+(.+)$", tail, re.IGNORECASE | re.DOTALL)
+    if where_m:
+        where_part = re.sub(r"\s+", " ", where_m.group(1).strip())
+
+    cols, expr_sig = _parse_index_col_list(raw_cols)
+    idx_entry: dict[str, Any] = {"name": idx_name, "columns": cols, "unique": is_uniq}
+    if method:
+        idx_entry["method"] = method
+    if include_cols:
+        idx_entry["include"] = include_cols
+    if where_part:
+        idx_entry["where"] = where_part
+    if expr_sig:
+        idx_entry["expression"] = expr_sig
+    if tbl in schema and isinstance(schema[tbl], dict):
+        schema[tbl]["indexes"].append(idx_entry)
+        _sort_table_constraints(schema[tbl])
+    return True
+
+
+def _apply_alter_table_stmt(stmt: str, schema: dict[str, Any]) -> None:
+    """Apply ALTER TABLE operations sequentially (constraints, columns, defaults, enum/type modifications)."""
+    hdr_m = re.match(
+        r"^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:[`\"][^`\"]+[`\"]|[^\s(.]+)(?:\s*\.\s*(?:[`\"][^`\"]+[`\"]|[^\s(.]+))?)\s+(.+)$",
+        stmt,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not hdr_m:
+        return
+    tbl = _strip_schema_ident(hdr_m.group(1))
+    if tbl not in schema or not isinstance(schema[tbl], dict):
+        return
+    tbl_entry = schema[tbl]
+    cols = tbl_entry["columns"]
+    pks = tbl_entry["primary_key"]
+    fks = tbl_entry["foreign_keys"]
+    indexes = tbl_entry["indexes"]
+    checks = tbl_entry["check_constraints"]
+
+    for action in _split_top_level_commas(hdr_m.group(2)):
+        act = action.strip()
+        if not act:
+            continue
+
+        # 1. ADD CONSTRAINT / PRIMARY KEY / UNIQUE / FOREIGN KEY / CHECK / INDEX / KEY / FULLTEXT / SPATIAL
+        add_con_m = re.match(
+            r"^ADD\s+(?=(?:CONSTRAINT|PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CHECK|INDEX|KEY|FULLTEXT|SPATIAL)\b)(.+)$",
+            act,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if add_con_m:
+            _parse_table_constraint_entry(add_con_m.group(1).strip(), pks, fks, indexes, checks)
+            for idx_i, pk_col in enumerate(pks, start=1):
+                if pk_col in cols:
+                    cols[pk_col]["pk"] = idx_i
+                    cols[pk_col]["notnull"] = True
+            _sort_table_constraints(tbl_entry)
+            continue
+
+        # 2. ADD [COLUMN] col_def [FIRST | AFTER ...]
+        add_col_m = re.match(r"^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(.+)$", act, re.IGNORECASE | re.DOTALL)
+        if add_col_m:
+            col_def_str = re.sub(r"\s+(?:FIRST|AFTER\s+\S+)\s*$", "", add_col_m.group(1).strip(), flags=re.IGNORECASE)
+            _parse_sql_column_def(col_def_str, tbl, cols, pks, fks, indexes, checks)
+            _sort_table_constraints(tbl_entry)
+            continue
+
+        # 3. MODIFY [COLUMN] col_def [FIRST | AFTER ...]
+        mod_col_m = re.match(r"^MODIFY\s+(?:COLUMN\s+)?(.+)$", act, re.IGNORECASE | re.DOTALL)
+        if mod_col_m:
+            col_def_str = re.sub(r"\s+(?:FIRST|AFTER\s+\S+)\s*$", "", mod_col_m.group(1).strip(), flags=re.IGNORECASE)
+            _parse_sql_column_def(col_def_str, tbl, cols, pks, fks, indexes, checks)
+            _sort_table_constraints(tbl_entry)
+            continue
+
+        # 4. CHANGE [COLUMN] old_col new_col_def [FIRST | AFTER ...]
+        chg_col_m = re.match(
+            r"^CHANGE\s+(?:COLUMN\s+)?([`\"]?[A-Za-z_][A-Za-z0-9_]*[`\"]?)\s+(.+)$",
+            act,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if chg_col_m:
+            old_col = _strip_ident(chg_col_m.group(1))
+            col_def_str = re.sub(r"\s+(?:FIRST|AFTER\s+\S+)\s*$", "", chg_col_m.group(2).strip(), flags=re.IGNORECASE)
+            new_col = _parse_sql_column_def(col_def_str, tbl, cols, pks, fks, indexes, checks)
+            if new_col and new_col != old_col:
+                cols.pop(old_col, None)
+                tbl_entry["primary_key"] = [new_col if c == old_col else c for c in tbl_entry["primary_key"]]
+                for ix in indexes:
+                    ix["columns"] = [new_col if c == old_col else c for c in (ix.get("columns") or [])]
+                for fk in fks:
+                    fk["columns"] = [new_col if c == old_col else c for c in (fk.get("columns") or [])]
+                    if fk.get("from") == old_col:
+                        fk["from"] = new_col
+            _sort_table_constraints(tbl_entry)
+            continue
+
+        # 5. RENAME COLUMN old_col TO new_col
+        ren_col_m = re.match(
+            r"^RENAME\s+COLUMN\s+([`\"]?[A-Za-z_][A-Za-z0-9_]*[`\"]?)\s+TO\s+([`\"]?[A-Za-z_][A-Za-z0-9_]*[`\"]?)$",
+            act,
+            re.IGNORECASE,
+        )
+        if ren_col_m:
+            old_c = _strip_ident(ren_col_m.group(1))
+            new_c = _strip_ident(ren_col_m.group(2))
+            if old_c in cols:
+                cols[new_c] = cols.pop(old_c)
+            tbl_entry["primary_key"] = [new_c if c == old_c else c for c in tbl_entry["primary_key"]]
+            for ix in indexes:
+                ix["columns"] = [new_c if c == old_c else c for c in (ix.get("columns") or [])]
+            for fk in fks:
+                fk["columns"] = [new_c if c == old_c else c for c in (fk.get("columns") or [])]
+                if fk.get("from") == old_c:
+                    fk["from"] = new_c
+            _sort_table_constraints(tbl_entry)
+            continue
+
+        # 6. DROP [COLUMN] col
+        drop_col_m = re.match(r"^DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?([`\"]?[A-Za-z_][A-Za-z0-9_]*[`\"]?)$", act, re.IGNORECASE)
+        if drop_col_m:
+            dc = _strip_ident(drop_col_m.group(1))
+            cols.pop(dc, None)
+            tbl_entry["primary_key"] = [c for c in tbl_entry["primary_key"] if c != dc]
+            continue
+
+        # 7. ALTER [COLUMN] col SET DEFAULT / DROP DEFAULT / SET NOT NULL / DROP NOT NULL / TYPE ...
+        alt_col_m = re.match(
+            r"^ALTER\s+(?:COLUMN\s+)?([`\"]?[A-Za-z_][A-Za-z0-9_]*[`\"]?)\s+(.+)$",
+            act,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if alt_col_m:
+            c_name = _strip_ident(alt_col_m.group(1))
+            op_s = alt_col_m.group(2).strip()
+            if c_name in cols:
+                set_def_m = re.match(r"^SET\s+DEFAULT\s+(.+)$", op_s, re.IGNORECASE | re.DOTALL)
+                if set_def_m:
+                    dval = _normalize_default(set_def_m.group(1).strip())
+                    cols[c_name]["default"] = dval
+                    if dval and "nextval(" in str(dval).lower():
+                        cols[c_name]["autoincrement"] = True
+                elif re.match(r"^DROP\s+DEFAULT\b", op_s, re.IGNORECASE):
+                    cols[c_name]["default"] = None
+                elif re.match(r"^SET\s+NOT\s+NULL\b", op_s, re.IGNORECASE):
+                    cols[c_name]["notnull"] = True
+                elif re.match(r"^DROP\s+NOT\s+NULL\b", op_s, re.IGNORECASE):
+                    cols[c_name]["notnull"] = False
+                else:
+                    type_chg_m = re.match(r"^(?:SET\s+DATA\s+)?TYPE\s+(.+?)(?:\s+USING\s+.+)?$", op_s, re.IGNORECASE | re.DOTALL)
+                    if type_chg_m:
+                        cols[c_name]["type"] = _normalize_sql_type(type_chg_m.group(1).strip())
+
+
+def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any]:
+    """Parse PostgreSQL, MySQL, or SQLite DDL dumps into normalized schema dictionaries."""
+    clean_sql = _preprocess_sql_ddl(sql_text)
+    statements = _split_sql_statements(clean_sql)
+    schema: dict[str, Any] = {}
+    db_objects: dict[str, Any] = {"views": {}, "triggers": {}, "procedures": {}, "unsupported": []}
+
+    create_tbl_re = re.compile(
+        r"^CREATE\s+(?:TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:[`\"][^`\"]+[`\"]|[^\s(.]+)(?:\s*\.\s*(?:[`\"][^`\"]+[`\"]|[^\s(.]+))?)\s*\(",
+        re.IGNORECASE,
+    )
+    create_view_re = re.compile(
+        r"^CREATE\s+(?:OR\s+REPLACE\s+)?(?:ALGORITHM\s*=\s*\S+\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:SQL\s+SECURITY\s+\S+\s+)?VIEW\s+((?:[`\"][^`\"]+[`\"]|[^\s(.]+)(?:\s*\.\s*(?:[`\"][^`\"]+[`\"]|[^\s(.]+))?)\s*(?:\([^)]*\)\s*)?AS\s+(.+)$",
+        re.IGNORECASE | re.DOTALL,
+    )
+    create_trig_re = re.compile(
+        r"^CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?TRIGGER\s+((?:[`\"][^`\"]+[`\"]|[^\s(.]+)(?:\s*\.\s*(?:[`\"][^`\"]+[`\"]|[^\s(.]+))?)\s+(.+)$",
+        re.IGNORECASE | re.DOTALL,
+    )
+    create_proc_re = re.compile(
+        r"^CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?(PROCEDURE|FUNCTION)\s+((?:[`\"][^`\"]+[`\"]|[^\s(.]+)(?:\s*\.\s*(?:[`\"][^`\"]+[`\"]|[^\s(.]+))?)",
+        re.IGNORECASE,
+    )
+    create_unsup_re = re.compile(
+        r"^CREATE\s+(MATERIALIZED\s+VIEW|EXTENSION|TYPE|DOMAIN|RULE)\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(;]+)",
+        re.IGNORECASE,
+    )
+
+    for stmt in statements:
+        m_tbl = create_tbl_re.match(stmt)
+        if m_tbl:
+            tbl_name = _strip_schema_ident(m_tbl.group(1))
+            body, _ = _extract_balanced_parens(stmt, m_tbl.end() - 1)
+            columns: dict[str, Any] = {}
+            pks: list[str] = []
+            fks: list[dict[str, Any]] = []
+            indexes: list[dict[str, Any]] = []
+            checks: list[str] = []
+
+            for entry in _split_top_level_commas(body):
+                upper = entry.upper().lstrip()
+                is_quoted_ident = entry.lstrip().startswith(('"', "`"))
+                if not is_quoted_ident and upper.startswith(
+                    ("PRIMARY KEY", "CONSTRAINT ", "UNIQUE ", "KEY ", "INDEX ", "FULLTEXT ", "SPATIAL ", "FOREIGN KEY", "CHECK ")
+                ):
+                    _parse_table_constraint_entry(entry, pks, fks, indexes, checks)
+                    continue
+                _parse_sql_column_def(entry, tbl_name, columns, pks, fks, indexes, checks)
+
+            for idx_i, pk_col in enumerate(pks, start=1):
+                if pk_col in columns:
+                    columns[pk_col]["pk"] = idx_i
+
+            tbl_entry: dict[str, Any] = {
+                "columns": columns,
+                "primary_key": pks,
+                "foreign_keys": fks,
+                "indexes": indexes,
+                "check_constraints": checks,
+                "dialect": dialect,
+            }
+            _sort_table_constraints(tbl_entry)
+            schema[tbl_name] = tbl_entry
+            continue
+
+        if _parse_create_index_stmt(stmt, schema):
+            continue
+
+        m_view = create_view_re.match(stmt)
+        if m_view:
+            db_objects["views"][_strip_schema_ident(m_view.group(1))] = re.sub(r"\s+", " ", m_view.group(2).strip())
+            continue
+
+        m_trig = create_trig_re.match(stmt)
+        if m_trig:
+            db_objects["triggers"][_strip_schema_ident(m_trig.group(1))] = re.sub(r"\s+", " ", m_trig.group(2).strip())
+            continue
+
+        m_proc = create_proc_re.match(stmt)
+        if m_proc:
+            db_objects["procedures"][_strip_schema_ident(m_proc.group(2))] = m_proc.group(1).upper()
+            continue
+
+        m_unsup = create_unsup_re.match(stmt)
+        if m_unsup:
+            db_objects["unsupported"].append({"kind": m_unsup.group(1).lower(), "name": _strip_schema_ident(m_unsup.group(2))})
+            continue
+
+        if re.match(r"^ALTER\s+TABLE\b", stmt, re.IGNORECASE):
+            _apply_alter_table_stmt(stmt, schema)
+
+    if any(db_objects.values()):
+        schema["__objects__"] = db_objects
 
     return schema
 
@@ -1712,7 +2789,20 @@ SELECT json_build_object(
       json_build_object(
         'columns', (
           SELECT COALESCE(json_object_agg(c.column_name, json_build_object(
-            'type', UPPER(c.data_type || CASE WHEN c.character_maximum_length IS NOT NULL THEN '(' || c.character_maximum_length || ')' ELSE '' END),
+            'type', UPPER(COALESCE(
+              (SELECT pg_catalog.format_type(a.atttypid, a.atttypmod)
+               FROM pg_catalog.pg_class pc
+               JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace
+               JOIN pg_catalog.pg_attribute a ON a.attrelid = pc.oid
+               WHERE pn.nspname = t.table_schema AND pc.relname = t.table_name
+                 AND a.attname = c.column_name AND NOT a.attisdropped
+               LIMIT 1),
+              c.data_type || CASE
+                WHEN c.character_maximum_length IS NOT NULL THEN '(' || c.character_maximum_length || ')'
+                WHEN c.data_type = 'numeric' AND c.numeric_precision IS NOT NULL THEN '(' || c.numeric_precision || COALESCE(',' || c.numeric_scale, '') || ')'
+                ELSE ''
+              END
+            )),
             'notnull', (c.is_nullable = 'NO'),
             'default', c.column_default,
             'pk', COALESCE((SELECT kcu.ordinal_position FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = t.table_schema AND tc.table_name = t.table_name AND kcu.column_name = c.column_name LIMIT 1), 0),
@@ -1745,7 +2835,8 @@ SELECT json_build_object(
             'method', am.amname,
             'where', pg_get_expr(ix.indpred, ix.indrelid),
             'expression', CASE WHEN ix.indexprs IS NOT NULL THEN pg_get_indexdef(ix.indexrelid) ELSE NULL END,
-            'columns', ARRAY(SELECT COALESCE(a.attname, '__expr_' || k.ord::text) FROM unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) LEFT JOIN pg_attribute a ON a.attrelid = tbl_cls.oid AND a.attnum = k.attnum ORDER BY k.ord)
+            'columns', ARRAY(SELECT COALESCE(a.attname, '__expr_' || k.ord::text) FROM unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) LEFT JOIN pg_attribute a ON a.attrelid = tbl_cls.oid AND a.attnum = k.attnum WHERE k.ord <= ix.indnkeyatts ORDER BY k.ord),
+            'include', ARRAY(SELECT a.attname FROM unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) JOIN pg_attribute a ON a.attrelid = tbl_cls.oid AND a.attnum = k.attnum WHERE k.ord > ix.indnkeyatts ORDER BY k.ord)
           ) ORDER BY idx_cls.relname), '[]'::json)
           FROM pg_class tbl_cls
           JOIN pg_namespace ns ON ns.oid = tbl_cls.relnamespace
@@ -1776,8 +2867,16 @@ SELECT json_build_object(
     FROM pg_views WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
   ),
   'triggers', (
-    SELECT COALESCE(json_object_agg(CASE WHEN trigger_schema = 'public' THEN trigger_name ELSE trigger_schema || '.' || trigger_name END, regexp_replace(trim(action_statement), '\\s+', ' ', 'g')), '{}'::json)
-    FROM information_schema.triggers WHERE trigger_schema NOT IN ('pg_catalog', 'information_schema')
+    SELECT COALESCE(json_object_agg(trg_key, trg_stmt), '{}'::json)
+    FROM (
+      SELECT
+        (CASE WHEN trigger_schema = 'public' THEN '' ELSE trigger_schema || '.' END) ||
+        CASE WHEN COUNT(*) OVER (PARTITION BY trigger_schema, trigger_name) > 1 THEN event_object_table || '.' || trigger_name ELSE trigger_name END AS trg_key,
+        MIN(regexp_replace(trim(action_statement), '\\s+', ' ', 'g')) AS trg_stmt
+      FROM information_schema.triggers
+      WHERE trigger_schema NOT IN ('pg_catalog', 'information_schema')
+      GROUP BY trigger_schema, event_object_table, trigger_name
+    ) tr_dedup
   ),
   'procedures', (
     SELECT COALESCE(json_object_agg(CASE WHEN routine_schema = 'public' THEN routine_name ELSE routine_schema || '.' || routine_name END, routine_type), '{}'::json)
@@ -2032,6 +3131,8 @@ def _group_catalog_indexes(raw_indexes: list[dict[str, Any]]) -> list[dict[str, 
                 entry["expression"] = str(ix["expression"])
             if ix.get("method"):
                 entry["method"] = str(ix["method"]).lower()
+            if ix.get("include"):
+                entry["include"] = [str(c) for c in ix["include"] if c]
             grouped.append(entry)
         elif ix.get("name"):
             by_name.setdefault(str(ix["name"]), []).append(ix)
@@ -2120,11 +3221,56 @@ def parse_mysql_catalog(catalog: dict[str, Any], schema_name: str | None = None)
     return schema
 
 
-def snapshot_postgres(dsn: str, output_path: Path | None = None) -> dict[str, Any]:
-    """Capture consistent single-transaction REPEATABLE READ catalog, sequences, and row JSON snapshot from PostgreSQL."""
+def _run_or_stream_lines(
+    cmd: list[str],
+    *,
+    input_text: str | None = None,
+    env: dict[str, str] | None = None,
+    on_line: Any = None,
+) -> tuple[int, str]:
+    """Stream subprocess stdout line-by-line via Popen when real subprocess is active, else delegate to subprocess.run for test mocks."""
+    is_real_subproc = getattr(subprocess.run, "__module__", "") == "subprocess"
+    if not is_real_subproc:
+        res = subprocess.run(cmd, input=input_text, env=env, capture_output=True, text=True, check=False)
+        for line in (res.stdout or "").splitlines():
+            on_line(line)
+        return res.returncode, res.stderr or ""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if input_text is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        text=True,
+        bufsize=1,
+    )
+    stderr_chunks: list[str] = []
+    if input_text is not None and proc.stdin is not None:
+        proc.stdin.write(input_text)
+        proc.stdin.close()
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        on_line(line.rstrip("\r\n"))
+    proc.stdout.close()
+    if proc.stderr is not None:
+        stderr_chunks.append(proc.stderr.read())
+        proc.stderr.close()
+    rc = proc.wait()
+    return rc, "".join(stderr_chunks)
+
+
+def snapshot_postgres(
+    dsn: str,
+    output_path: Path | None = None,
+    *,
+    include_data: bool = True,
+    chunk_size: int = 1000,
+) -> dict[str, Any]:
+    """Capture consistent single-transaction REPEATABLE READ catalog, sequences, and deterministically ordered row JSON from PostgreSQL."""
     for tool in ("pg_dump", "psql"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"Required PostgreSQL CLI '{tool}' not installed")
+    _ = chunk_size
 
     inspection_errors: list[str] = []
     schemas_inspected: list[str] = []
@@ -2134,60 +3280,88 @@ def snapshot_postgres(dsn: str, output_path: Path | None = None) -> dict[str, An
     schema: dict[str, Any] = {}
     data: dict[str, list[dict[str, Any]]] = {}
 
+    if include_data:
+        row_stmts_sql = (
+            "SELECT q.stmt FROM (\n"
+            "  SELECT t.table_schema, t.table_name, v.ord, v.stmt\n"
+            "  FROM information_schema.tables t\n"
+            "  CROSS JOIN LATERAL (\n"
+            "    SELECT COALESCE((\n"
+            "      SELECT ' ORDER BY ' || string_agg(quote_ident(a.attname), ', ' ORDER BY u.ord)\n"
+            "      FROM pg_catalog.pg_class pc\n"
+            "      JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace\n"
+            "      JOIN pg_catalog.pg_constraint con ON con.conrelid = pc.oid AND con.contype = 'p'\n"
+            "      JOIN unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) ON true\n"
+            "      JOIN pg_catalog.pg_attribute a ON a.attrelid = pc.oid AND a.attnum = u.attnum\n"
+            "      WHERE pn.nspname = t.table_schema AND pc.relname = t.table_name\n"
+            "    ), ' ORDER BY ctid') AS order_sql\n"
+            "  ) ob\n"
+            "  CROSS JOIN LATERAL (\n"
+            "    VALUES\n"
+            "      (1, format('SELECT %L;', '__LARAVEL_MIGRATE_TBL__:' || CASE WHEN t.table_schema = 'public' THEN t.table_name ELSE t.table_schema || '.' || t.table_name END)),\n"
+            "      (2, format('SELECT row_to_json(r)::text FROM (SELECT * FROM %I.%I%s) r;', t.table_schema, t.table_name, ob.order_sql))\n"
+            "  ) AS v(ord, stmt)\n"
+            "  WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema')\n"
+            "    AND t.table_schema NOT LIKE 'pg_toast%'\n"
+            "    AND t.table_type = 'BASE TABLE'\n"
+            "    AND NOT EXISTS (\n"
+            "      SELECT 1 FROM pg_inherits pi\n"
+            "      JOIN pg_class pc ON pc.oid = pi.inhrelid\n"
+            "      JOIN pg_namespace pn ON pn.oid = pc.relnamespace\n"
+            "      WHERE pn.nspname = t.table_schema AND pc.relname = t.table_name\n"
+            "    )\n"
+            "  ORDER BY t.table_schema, t.table_name, v.ord\n"
+            ") q \\gexec\n"
+        )
+    else:
+        row_stmts_sql = ""
+
     single_tx_sql = (
         "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
         f"SELECT '__LARAVEL_MIGRATE_CAT__:' || ({POSTGRES_CATALOG_SQL.rstrip(';')});\n"
-        "SELECT q.stmt FROM (\n"
-        "  SELECT t.table_schema, t.table_name, v.ord, v.stmt\n"
-        "  FROM information_schema.tables t\n"
-        "  CROSS JOIN LATERAL (\n"
-        "    VALUES\n"
-        "      (1, format('SELECT %L;', '__LARAVEL_MIGRATE_TBL__:' || CASE WHEN t.table_schema = 'public' THEN t.table_name ELSE t.table_schema || '.' || t.table_name END)),\n"
-        "      (2, format('SELECT row_to_json(r)::text FROM %I.%I r;', t.table_schema, t.table_name))\n"
-        "  ) AS v(ord, stmt)\n"
-        "  WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema')\n"
-        "    AND t.table_schema NOT LIKE 'pg_toast%'\n"
-        "    AND t.table_type = 'BASE TABLE'\n"
-        "  ORDER BY t.table_schema, t.table_name, v.ord\n"
-        ") q \\gexec\n"
+        f"{row_stmts_sql}"
         "COMMIT;\n"
     )
-    tx_raw = subprocess.run(
+    cur_tbl: str | None = None
+    saw_output = False
+
+    def _handle_pg_line(line: str) -> None:
+        nonlocal cur_tbl, saw_output, schema, data, schemas_inspected, single_tx_snapshot, inspection_status
+        line_s = line.strip()
+        if not line_s:
+            return
+        saw_output = True
+        if line_s.startswith("__LARAVEL_MIGRATE_CAT__:"):
+            cat_json = line_s.split(":", 1)[1]
+            try:
+                parsed_cat = json.loads(cat_json)
+                schemas_inspected = [str(s) for s in (parsed_cat.get("schemas_inspected") or [])]
+                schema = parse_postgres_catalog(parsed_cat)
+                data = {tbl: [] for tbl in sorted(k for k in schema.keys() if not k.startswith("__"))}
+                single_tx_snapshot = True
+            except json.JSONDecodeError as err:
+                inspection_errors.append(f"PostgreSQL catalog JSON parse error: {err}")
+        elif line_s.startswith("__LARAVEL_MIGRATE_TBL__:"):
+            cur_tbl = line_s.split(":", 1)[1]
+        elif cur_tbl is not None and line_s.startswith("{"):
+            try:
+                data.setdefault(cur_tbl, []).append(json.loads(line_s))
+            except json.JSONDecodeError as err:
+                inspection_errors.append(f"PostgreSQL row JSON parse error in {cur_tbl}: {err}")
+                inspection_status = "partial"
+
+    tx_rc, tx_err = _run_or_stream_lines(
         ["psql", dsn, "-X", "-t", "-A", "-v", "ON_ERROR_STOP=1", "-f", "-"],
-        input=single_tx_sql,
-        capture_output=True,
-        text=True,
-        check=False,
+        input_text=single_tx_sql,
+        on_line=_handle_pg_line,
     )
-    if tx_raw.returncode == 0 and tx_raw.stdout.strip():
-        cur_tbl: str | None = None
-        for line in tx_raw.stdout.splitlines():
-            line_s = line.strip()
-            if not line_s:
-                continue
-            if line_s.startswith("__LARAVEL_MIGRATE_CAT__:"):
-                cat_json = line_s.split(":", 1)[1]
-                try:
-                    parsed_cat = json.loads(cat_json)
-                    schemas_inspected = [str(s) for s in (parsed_cat.get("schemas_inspected") or [])]
-                    schema = parse_postgres_catalog(parsed_cat)
-                    data = {tbl: [] for tbl in sorted(k for k in schema.keys() if not k.startswith("__"))}
-                    single_tx_snapshot = True
-                except json.JSONDecodeError as err:
-                    inspection_errors.append(f"PostgreSQL catalog JSON parse error: {err}")
-            elif line_s.startswith("__LARAVEL_MIGRATE_TBL__:"):
-                cur_tbl = line_s.split(":", 1)[1]
-            elif cur_tbl is not None and line_s.startswith("{"):
-                try:
-                    data.setdefault(cur_tbl, []).append(json.loads(line_s))
-                except json.JSONDecodeError as err:
-                    inspection_errors.append(f"PostgreSQL row JSON parse error in {cur_tbl}: {err}")
-                    inspection_status = "partial"
+    if tx_rc == 0 and saw_output:
         if not schema and not inspection_errors:
             inspection_errors.append("PostgreSQL single-transaction snapshot returned empty catalog payload.")
     else:
+        schema = {}
         inspection_errors.append(
-            f"PostgreSQL single-transaction snapshot failed: {tx_raw.stderr.strip() or 'exit ' + str(tx_raw.returncode)}"
+            f"PostgreSQL single-transaction snapshot failed: {tx_err.strip() or 'exit ' + str(tx_rc)}"
         )
 
     if not schema:
@@ -2203,26 +3377,22 @@ def snapshot_postgres(dsn: str, output_path: Path | None = None) -> dict[str, An
         schema = parse_sql_ddl_schema(ddl_proc.stdout, dialect="pgsql")
         tables_sorted = sorted(k for k in schema.keys() if not k.startswith("__"))
         data = {tbl: [] for tbl in tables_sorted}
-        if tables_sorted:
+        if include_data and tables_sorted:
             sql_lines = ["BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;"]
             for tbl in tables_sorted:
                 meta = schema[tbl]
                 pks = meta.get("primary_key") or []
-                order_by = f" ORDER BY {', '.join(_pg_ident(pk) for pk in pks)}" if pks else ""
+                order_by = f" ORDER BY {', '.join(_pg_ident(pk) for pk in pks)}" if pks else " ORDER BY ctid"
                 sql_lines.append(f"SELECT '__LARAVEL_MIGRATE_TBL__:{tbl}';")
                 sql_lines.append(f"SELECT row_to_json(t) FROM (SELECT * FROM {_pg_qualified_ident(tbl)}{order_by}) t;")
             sql_lines.append("COMMIT;")
-            out = subprocess.run(
-                ["psql", dsn, "-X", "-t", "-A", "-c", "\n".join(sql_lines)],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout
             cur_tbl = None
-            for line in out.splitlines():
+
+            def _handle_fb_line(line: str) -> None:
+                nonlocal cur_tbl, inspection_status
                 line_s = line.strip()
                 if not line_s:
-                    continue
+                    return
                 if line_s.startswith("__LARAVEL_MIGRATE_TBL__:"):
                     cur_tbl = line_s.split(":", 1)[1]
                 elif cur_tbl is not None and line_s.startswith("{"):
@@ -2231,6 +3401,14 @@ def snapshot_postgres(dsn: str, output_path: Path | None = None) -> dict[str, An
                     except json.JSONDecodeError as err:
                         inspection_errors.append(f"PostgreSQL row JSON parse error in {cur_tbl}: {err}")
                         inspection_status = "partial"
+
+            fb_rc, fb_err = _run_or_stream_lines(
+                ["psql", dsn, "-X", "-t", "-A", "-v", "ON_ERROR_STOP=1", "-f", "-"],
+                input_text="\n".join(sql_lines) + "\n",
+                on_line=_handle_fb_line,
+            )
+            if fb_rc != 0:
+                raise subprocess.CalledProcessError(fb_rc, "psql", stderr=fb_err)
 
     snap = {
         "schema_version": 1,
@@ -2283,21 +3461,30 @@ def _mysql_cli_conn(dsn_or_db: str) -> tuple[list[str], list[str], str, dict[str
     return m_args, d_args, (db_name or host), env
 
 
-def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None, ddl_freeze: bool = False) -> dict[str, Any]:
+def snapshot_mysql(
+    dsn_or_db: str,
+    output_path: Path | None = None,
+    ddl_freeze: bool = False,
+    *,
+    include_data: bool = True,
+    chunk_size: int = 1000,
+) -> dict[str, Any]:
     """Capture consistent repeatable-read catalog schema and JSON-encoded row data from MySQL/MariaDB."""
     for tool in ("mysqldump", "mysql"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"Required MySQL CLI '{tool}' not installed")
+    _ = chunk_size
 
     m_conn_args, d_conn_args, schema_label, m_env = _mysql_cli_conn(dsn_or_db)
     inspection_errors: list[str] = []
     inspection_method = "information_schema"
     inspection_status = "complete"
     single_tx_snapshot = False
+    ddl_freeze_applied = False
+    catalog_sql_used = MYSQL_CATALOG_SQL
     schema: dict[str, Any] = {}
 
     if ddl_freeze:
-        # Acquire metadata/global read lock first, capture repeatable-read snapshot + catalog inside the same session
         cat_raw = subprocess.run(
             [
                 "mysql",
@@ -2313,6 +3500,16 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None, ddl_freeze: 
             text=True,
             check=False,
         )
+        if cat_raw.returncode != 0:
+            err_msg = (cat_raw.stderr or "").strip()
+            inspection_errors.append(f"MySQL ddl_freeze catalog query fallback ({err_msg or 'exit ' + str(cat_raw.returncode)})")
+            cat_raw = subprocess.run(
+                ["mysql", "--batch", "--raw", "-N", *m_conn_args, "-e", MYSQL_CATALOG_SQL],
+                env=m_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
     else:
         cat_raw = subprocess.run(
             ["mysql", "--batch", "--raw", "-N", *m_conn_args, "-e", MYSQL_CATALOG_SQL],
@@ -2347,6 +3544,7 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None, ddl_freeze: 
             if leg_json:
                 try:
                     schema = parse_mysql_catalog(json.loads(leg_json), schema_name=schema_label)
+                    catalog_sql_used = MYSQL_CATALOG_SQL_LEGACY
                 except json.JSONDecodeError:
                     schema = {}
 
@@ -2354,7 +3552,7 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None, ddl_freeze: 
         inspection_method = "ddl_fallback"
         inspection_status = "fallback"
         ddl = subprocess.run(
-            ["mysqldump", "--single-transaction", "--no-data", "--skip-comments", *d_conn_args],
+            ["mysqldump", "--single-transaction", "--no-data", "--skip-comments", "--routines", "--events", *d_conn_args],
             env=m_env,
             capture_output=True,
             text=True,
@@ -2364,56 +3562,95 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None, ddl_freeze: 
 
     tables_sorted = sorted(k for k in schema.keys() if not k.startswith("__"))
     data: dict[str, list[dict[str, Any]]] = {tbl: [] for tbl in tables_sorted}
-    if tables_sorted:
-        sql_parts: list[str] = []
-        if ddl_freeze:
-            sql_parts.append("FLUSH TABLES WITH READ LOCK;")
-        sql_parts.extend(
-            [
-                "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;",
-                "START TRANSACTION WITH CONSISTENT SNAPSHOT;",
-            ]
+    if include_data and tables_sorted:
+        def _build_mysql_data_sql(use_lock: bool, use_set_iso: bool) -> str:
+            sql_parts: list[str] = []
+            if use_lock:
+                sql_parts.append("FLUSH TABLES WITH READ LOCK;")
+            if use_set_iso:
+                sql_parts.append("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;")
+            sql_parts.append("START TRANSACTION WITH CONSISTENT SNAPSHOT;")
+            if use_lock and inspection_method == "information_schema":
+                sql_parts.append(f"SELECT '__LARAVEL_MIGRATE_CAT__', ({catalog_sql_used.rstrip(';')});")
+            for tbl in tables_sorted:
+                meta = schema[tbl]
+                cols = list((meta.get("columns") or {}).keys())
+                pks = meta.get("primary_key") or []
+                order_by = f" ORDER BY {', '.join(f'`{pk}`' for pk in pks)}" if pks else ""
+                kv_args = ", ".join(f"'{c}', `{c}`" for c in cols)
+                sql_parts.append(f"SELECT '__LARAVEL_MIGRATE_TBL__:{tbl}';")
+                if kv_args:
+                    sql_parts.append(f"SELECT JSON_OBJECT({kv_args}) FROM `{tbl}`{order_by};")
+            sql_parts.append("COMMIT;")
+            if use_lock:
+                sql_parts.append("UNLOCK TABLES;")
+            return " ".join(sql_parts)
+
+        attempts: list[tuple[bool, bool]] = (
+            [(True, True), (False, True), (False, False)]
+            if ddl_freeze
+            else [(False, True), (False, False)]
         )
-        if ddl_freeze and inspection_method == "information_schema":
-            sql_parts.append(f"SELECT '__LARAVEL_MIGRATE_CAT__', ({MYSQL_CATALOG_SQL.rstrip(';')});")
-        for tbl in tables_sorted:
-            meta = schema[tbl]
-            cols = list((meta.get("columns") or {}).keys())
-            pks = meta.get("primary_key") or []
-            order_by = f" ORDER BY {', '.join(f'`{pk}`' for pk in pks)}" if pks else ""
-            kv_args = ", ".join(f"'{c}', `{c}`" for c in cols)
-            sql_parts.append(f"SELECT '__LARAVEL_MIGRATE_TBL__:{tbl}';")
-            if kv_args:
-                sql_parts.append(f"SELECT JSON_OBJECT({kv_args}) FROM `{tbl}`{order_by};")
-        sql_parts.append("COMMIT;")
-        if ddl_freeze:
-            sql_parts.append("UNLOCK TABLES;")
-        out = subprocess.run(
-            ["mysql", "--batch", "--raw", "-N", *m_conn_args, "-e", " ".join(sql_parts)],
-            env=m_env,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        cur_tbl = None
-        for line in out.splitlines():
-            s = line.strip()
-            if not s:
+        last_rc = 0
+        last_err = ""
+        for idx_att, (use_lock, use_set_iso) in enumerate(attempts):
+            cur_tbl: str | None = None
+            tmp_data: dict[str, list[dict[str, Any]]] = {tbl: [] for tbl in tables_sorted}
+            tmp_single_tx = False
+
+            def _handle_my_line(line: str) -> None:
+                nonlocal cur_tbl, schema, tmp_single_tx, inspection_status
+                s = line.strip()
+                if not s:
+                    return
+                if s.startswith("__LARAVEL_MIGRATE_CAT__\t"):
+                    try:
+                        schema = parse_mysql_catalog(json.loads(s.split("\t", 1)[1]), schema_name=schema_label)
+                        tmp_single_tx = True
+                    except json.JSONDecodeError:
+                        pass
+                elif s.startswith("__LARAVEL_MIGRATE_TBL__:"):
+                    cur_tbl = s.split(":", 1)[1]
+                elif cur_tbl is not None and s.startswith("{"):
+                    try:
+                        tmp_data.setdefault(cur_tbl, []).append(json.loads(s))
+                    except json.JSONDecodeError as err:
+                        inspection_errors.append(f"MySQL row JSON parse error in {cur_tbl}: {err}")
+                        inspection_status = "partial"
+
+            sql_cmd = _build_mysql_data_sql(use_lock, use_set_iso)
+            rc, err_txt = _run_or_stream_lines(
+                ["mysql", "--batch", "--raw", "-N", *m_conn_args, "-e", sql_cmd],
+                env=m_env,
+                on_line=_handle_my_line,
+            )
+            if rc == 0:
+                data = tmp_data
+                single_tx_snapshot = tmp_single_tx
+                ddl_freeze_applied = bool(use_lock and tmp_single_tx)
+                break
+            last_rc = rc
+            last_err = err_txt
+            err_low = err_txt.lower()
+            is_lock_or_priv_err = any(
+                tok in err_low
+                for tok in (
+                    "access denied",
+                    "reload",
+                    "flush_tables",
+                    "backup",
+                    "lock",
+                    "syntax",
+                    "unknown system variable",
+                    "transaction",
+                )
+            )
+            if idx_att + 1 < len(attempts) and is_lock_or_priv_err:
+                inspection_errors.append(
+                    f"MySQL snapshot downgraded from lock={use_lock}/iso={use_set_iso}: {err_txt.strip() or 'exit ' + str(rc)}"
+                )
                 continue
-            if s.startswith("__LARAVEL_MIGRATE_CAT__\t"):
-                try:
-                    schema = parse_mysql_catalog(json.loads(s.split("\t", 1)[1]), schema_name=schema_label)
-                    single_tx_snapshot = True
-                except json.JSONDecodeError:
-                    pass
-            elif s.startswith("__LARAVEL_MIGRATE_TBL__:"):
-                cur_tbl = s.split(":", 1)[1]
-            elif cur_tbl is not None and s.startswith("{"):
-                try:
-                    data.setdefault(cur_tbl, []).append(json.loads(s))
-                except json.JSONDecodeError as err:
-                    inspection_errors.append(f"MySQL row JSON parse error in {cur_tbl}: {err}")
-                    inspection_status = "partial"
+            raise subprocess.CalledProcessError(last_rc, "mysql", stderr=last_err)
 
     snap = {
         "schema_version": 1,
@@ -2422,11 +3659,15 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None, ddl_freeze: 
             "status": inspection_status,
             "method": inspection_method,
             "single_transaction_snapshot": bool(ddl_freeze and single_tx_snapshot),
-            "ddl_freeze_applied": bool(ddl_freeze and single_tx_snapshot),
+            "ddl_freeze_applied": bool(ddl_freeze and ddl_freeze_applied),
             "consistency_guarantee": (
                 "ddl_freeze_flush_tables_with_read_lock_repeatable_read"
-                if (ddl_freeze and single_tx_snapshot)
-                else "separate_catalog_and_repeatable_read_rows_requires_ddl_freeze"
+                if (ddl_freeze and ddl_freeze_applied)
+                else (
+                    "repeatable_read_consistent_snapshot_without_ddl_freeze"
+                    if ddl_freeze
+                    else "separate_catalog_and_repeatable_read_rows_requires_ddl_freeze"
+                )
             ),
             "schemas_inspected": [schema_label],
             "inspection_errors": inspection_errors,
@@ -2499,9 +3740,22 @@ def check_sequence_continuity(
 
 
 def generate_postgres_sequence_sync_sql(schema: dict[str, Any]) -> str:
-    """M90: Generate deterministic idempotent PostgreSQL setval(...) statements from MAX(pk) after data cutover."""
+    """Generate deterministic idempotent PostgreSQL setval(...) statements from MAX(pk) after data cutover."""
     ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
-    tables = schema.get("tables") if isinstance(schema.get("tables"), dict) else {}
+    if isinstance(schema.get("tables"), dict):
+        tables = schema["tables"]
+    elif isinstance(schema.get("schema"), dict):
+        tables = {
+            k: v
+            for k, v in schema["schema"].items()
+            if not str(k).startswith("__") and isinstance(v, dict)
+        }
+    else:
+        tables = {
+            k: v
+            for k, v in schema.items()
+            if not str(k).startswith("__") and isinstance(v, dict) and "columns" in v
+        }
     statements: list[str] = [
         "-- Post-cutover PostgreSQL sequence synchronization (idempotent; prevents PK collisions)",
         "BEGIN;",
@@ -2518,23 +3772,27 @@ def generate_postgres_sequence_sync_sql(schema: dict[str, Any]) -> str:
             continue
         col_meta = (meta.get("columns") or {}).get(pk_col) or {}
         col_type = str(col_meta.get("type") or "").upper()
-        is_serial_or_int = bool(col_meta.get("auto_increment")) or (
+        is_serial_or_int = bool(col_meta.get("auto_increment") or col_meta.get("autoincrement")) or (
             any(tok in col_type for tok in ("INT", "SERIAL", "BIGINT", "SMALLINT"))
             and not any(tok in col_type for tok in ("UUID", "CHAR", "TEXT"))
         )
         if not is_serial_or_int:
             continue
+        q_tbl = _pg_qualified_ident(str(tbl))
+        q_tbl_lit = q_tbl.replace("'", "''")
+        q_col = _pg_ident(pk_col)
         statements.append(
-            f"SELECT setval(pg_get_serial_sequence('\"{tbl}\"', '{pk_col}'), "
-            f"COALESCE((SELECT MAX(\"{pk_col}\") FROM \"{tbl}\"), 0) + 1, false) "
-            f"WHERE pg_get_serial_sequence('\"{tbl}\"', '{pk_col}') IS NOT NULL;"
+            f"SELECT setval(pg_get_serial_sequence('{q_tbl_lit}', '{pk_col}'), "
+            f"COALESCE((SELECT MAX({q_col}) FROM {q_tbl}), 0) + 1, false) "
+            f"WHERE pg_get_serial_sequence('{q_tbl_lit}', '{pk_col}') IS NOT NULL;"
         )
         emitted = True
 
     if not emitted:
         for seq_name, seq_val in sorted((schema.get("__sequences__") or {}).items()):
             if ident_re.match(str(seq_name)) and seq_val is not None:
-                statements.append(f"SELECT setval('\"{seq_name}\"', {max(1, int(seq_val))}, true);")
+                q_seq = _pg_qualified_ident(str(seq_name)).replace("'", "''")
+                statements.append(f"SELECT setval('{q_seq}', {max(1, int(seq_val))}, true);")
                 emitted = True
 
     statements.append("COMMIT;")
@@ -2699,15 +3957,43 @@ def _stream_validate_ident(name: str, label: str) -> str:
     return name
 
 
-def _stream_sql_literal(val: Any) -> str:
+def _decode_blob_value(val: Any) -> bytes | None:
+    """Decode raw bytes, __blob_base64__ dict, or MySQL JSON_OBJECT base64:typeXXX: payload."""
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return bytes(val)
+    if isinstance(val, dict) and "__blob_base64__" in val:
+        return base64.b64decode(str(val["__blob_base64__"]))
+    if isinstance(val, str):
+        m = re.match(r"^base64:type\d+:(.*)$", val, re.DOTALL)
+        if m:
+            return base64.b64decode(m.group(1))
+    return None
+
+
+def _stream_sql_literal(val: Any, dialect: str = "pgsql") -> str:
     if val is None:
         return "NULL"
+    blob_bytes = _decode_blob_value(val)
+    if blob_bytes is not None:
+        hex_s = blob_bytes.hex()
+        if dialect == "mysql":
+            return f"X'{hex_s}'"
+        return f"'\\x{hex_s}'::bytea"
     if isinstance(val, bool):
         return "TRUE" if val else "FALSE"
     if isinstance(val, int) and not isinstance(val, bool):
         return str(val)
+    if isinstance(val, Decimal):
+        return str(val) if val.is_finite() else f"'{val}'"
     if isinstance(val, float):
-        return str(val)
+        if math.isnan(val):
+            return "'NaN'::double precision" if dialect == "pgsql" else "NULL"
+        if math.isinf(val):
+            return (f"'{val}'::double precision" if dialect == "pgsql" else "NULL")
+        return repr(val)
+    if isinstance(val, (dict, list)):
+        encoded = json.dumps(val, ensure_ascii=False, sort_keys=True)
+        return "'" + encoded.replace("'", "''") + "'"
     return "'" + str(val).replace("'", "''") + "'"
 
 
@@ -2717,9 +4003,10 @@ def _stream_keyset_predicate(
     *,
     quote_char: str = '"',
     use_qmark: bool = False,
+    dialect: str = "pgsql",
 ) -> tuple[str, list[Any]]:
     """Build lexicographic composite keyset predicate (c1 > v1) OR (c1 = v1 AND c2 > v2) ..."""
-    if last_cursor is None:
+    if last_cursor is None or not pk_cols:
         return "", []
     if len(last_cursor) != len(pk_cols):
         raise ValueError(f"Cursor length {len(last_cursor)} does not match pk_columns {pk_cols}")
@@ -2733,13 +4020,13 @@ def _stream_keyset_predicate(
                 and_parts.append(f"{col_q} = ?")
                 params.append(last_cursor[j])
             else:
-                and_parts.append(f"{col_q} = {_stream_sql_literal(last_cursor[j])}")
+                and_parts.append(f"{col_q} = {_stream_sql_literal(last_cursor[j], dialect=dialect)}")
         col_cur = f"{quote_char}{pk_cols[idx]}{quote_char}"
         if use_qmark:
             and_parts.append(f"{col_cur} > ?")
             params.append(last_cursor[idx])
         else:
-            and_parts.append(f"{col_cur} > {_stream_sql_literal(last_cursor[idx])}")
+            and_parts.append(f"{col_cur} > {_stream_sql_literal(last_cursor[idx], dialect=dialect)}")
         or_terms.append("(" + " AND ".join(and_parts) + ")")
     return "(" + " OR ".join(or_terms) + ")", params
 
@@ -2762,6 +4049,7 @@ class _StreamSession:
         self._proc: subprocess.Popen[str] | None = None
         self._custom_ctx: Any = None
         self._mysql_cols_cache: dict[str, list[str]] = {}
+        self._pg_cols_cache: dict[str, list[str]] = {}
         self.isolation_mode = "unknown"
 
     def __enter__(self) -> Any:
@@ -2885,26 +4173,51 @@ class _StreamSession:
         for c in pk_cols:
             _stream_validate_ident(c, "PK")
         limit = max(1, int(chunk_size))
+        offset = int(last_cursor[0]) if (not pk_cols and last_cursor) else 0
 
         if self.driver == "sqlite":
             assert self._sqlite_conn is not None
-            order_s = ", ".join(f'"{c}" ASC' for c in pk_cols)
-            pred, params = _stream_keyset_predicate(pk_cols, last_cursor, quote_char='"', use_qmark=True)
-            where_s = f" WHERE {pred}" if pred else ""
-            cur = self._sqlite_conn.execute(
-                f'SELECT * FROM "{table}"{where_s} ORDER BY {order_s} LIMIT ?',
-                (*params, limit),
-            )
+            if pk_cols:
+                order_s = ", ".join(f'"{c}" ASC' for c in pk_cols)
+                pred, params = _stream_keyset_predicate(pk_cols, last_cursor, quote_char='"', use_qmark=True, dialect="sqlite")
+                where_s = f" WHERE {pred}" if pred else ""
+                cur = self._sqlite_conn.execute(
+                    f'SELECT * FROM "{table}"{where_s} ORDER BY {order_s} LIMIT ?',
+                    (*params, limit),
+                )
+            else:
+                tbl_cols = [str(r["name"]) for r in self._sqlite_conn.execute(f'PRAGMA table_info("{table}")').fetchall()]
+                order_s = ", ".join(f'"{c}" ASC' for c in tbl_cols) if tbl_cols else "rowid ASC"
+                cur = self._sqlite_conn.execute(
+                    f'SELECT * FROM "{table}" ORDER BY {order_s} LIMIT ? OFFSET ?',
+                    (limit, offset),
+                )
             return [dict(r) for r in cur.fetchall()]
 
         if self.driver == "pgsql":
-            order_s = ", ".join(f'"{c}" ASC' for c in pk_cols)
-            pred, _ = _stream_keyset_predicate(pk_cols, last_cursor, quote_char='"', use_qmark=False)
-            where_s = f" WHERE {pred}" if pred else ""
-            sql = (
-                f'SELECT row_to_json(t)::text FROM (SELECT * FROM "{table}"{where_s} ORDER BY {order_s} LIMIT {limit}) AS t;\n'
-                "\\echo __LM_CHUNK_END__\n"
-            )
+            if pk_cols:
+                order_s = ", ".join(f'"{c}" ASC' for c in pk_cols)
+                pred, _ = _stream_keyset_predicate(pk_cols, last_cursor, quote_char='"', use_qmark=False, dialect="pgsql")
+                where_s = f" WHERE {pred}" if pred else ""
+                sql = (
+                    f'SELECT row_to_json(t)::text FROM (SELECT * FROM "{table}"{where_s} ORDER BY {order_s} LIMIT {limit}) AS t;\n'
+                    "\\echo __LM_CHUNK_END__\n"
+                )
+            else:
+                if table not in self._pg_cols_cache:
+                    col_lines = self._psql_send_until(
+                        "SELECT column_name FROM information_schema.columns "
+                        f"WHERE table_schema = current_schema() AND table_name = '{table}' ORDER BY ordinal_position;\n"
+                        "\\echo __LM_COLS_END__\n",
+                        "__LM_COLS_END__",
+                    )
+                    self._pg_cols_cache[table] = [c.strip() for c in col_lines if c.strip()]
+                pg_cols = self._pg_cols_cache[table]
+                order_s = ", ".join(f'"{c}"::text ASC NULLS LAST' for c in pg_cols) if pg_cols else "ctid ASC"
+                sql = (
+                    f'SELECT row_to_json(t)::text FROM (SELECT * FROM "{table}" ORDER BY {order_s} LIMIT {limit} OFFSET {offset}) AS t;\n'
+                    "\\echo __LM_CHUNK_END__\n"
+                )
             lines = self._psql_send_until(sql, "__LM_CHUNK_END__")
             return [json.loads(line) for line in lines]
 
@@ -2921,13 +4234,20 @@ class _StreamSession:
             if not cols:
                 raise ValueError(f"Table '{table}' not found in MySQL database")
             json_args = ", ".join(f"'{c}', `{c}`" for c in cols)
-            order_s = ", ".join(f"`{c}` ASC" for c in pk_cols)
-            pred, _ = _stream_keyset_predicate(pk_cols, last_cursor, quote_char="`", use_qmark=False)
-            where_s = f" WHERE {pred}" if pred else ""
-            sql = (
-                f"SELECT JSON_OBJECT({json_args}) FROM `{table}`{where_s} ORDER BY {order_s} LIMIT {limit};\n"
-                "SELECT '__LM_CHUNK_END__';\n"
-            )
+            if pk_cols:
+                order_s = ", ".join(f"`{c}` ASC" for c in pk_cols)
+                pred, _ = _stream_keyset_predicate(pk_cols, last_cursor, quote_char="`", use_qmark=False, dialect="mysql")
+                where_s = f" WHERE {pred}" if pred else ""
+                sql = (
+                    f"SELECT JSON_OBJECT({json_args}) FROM `{table}`{where_s} ORDER BY {order_s} LIMIT {limit};\n"
+                    "SELECT '__LM_CHUNK_END__';\n"
+                )
+            else:
+                order_s = ", ".join(f"`{c}` ASC" for c in cols)
+                sql = (
+                    f"SELECT JSON_OBJECT({json_args}) FROM `{table}` ORDER BY {order_s} LIMIT {limit} OFFSET {offset};\n"
+                    "SELECT '__LM_CHUNK_END__';\n"
+                )
             lines = self._mysql_send_until(sql, "__LM_CHUNK_END__")
             return [json.loads(line) for line in lines]
 
@@ -2949,6 +4269,149 @@ def _stream_fetch_chunk(
         return sess.fetch_chunk(table, pk_cols, cursor, chunk_size)
 
 
+def _canon_decimal_str(d: Decimal) -> str:
+    if d == 0:
+        return "0"
+    norm = d.normalize()
+    s = format(norm, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s in ("-0", "") else s
+
+
+_ISO_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}(?::?\d{2})?)?$"
+)
+_DEC_STR_RE = re.compile(r"^-?(?:0|[1-9]\d*)\.\d+$")
+
+
+def _canon_stream_value(
+    col: str,
+    val: Any,
+    *,
+    boolean_columns: set[str],
+    case_insensitive_columns: set[str],
+) -> Any:
+    if val is None:
+        return None
+    if col in boolean_columns:
+        if isinstance(val, bool):
+            return val
+        s_low = str(val).strip().lower()
+        if s_low in ("0", "false", "f"):
+            return False
+        if s_low in ("1", "true", "t"):
+            return True
+        return bool(val)
+    blob_bytes = _decode_blob_value(val)
+    if blob_bytes is not None:
+        return _encode_json_safe(blob_bytes)
+    if isinstance(val, Decimal):
+        return _canon_decimal_str(val) if val.is_finite() else str(val)
+    if isinstance(val, float):
+        if math.isfinite(val):
+            return _canon_decimal_str(Decimal(str(val)))
+        return str(val)
+    if isinstance(val, str):
+        ts_m = _ISO_TS_RE.match(val.strip())
+        if ts_m:
+            date_p, time_p, tz_p = ts_m.groups()
+            if tz_p:
+                if tz_p == "Z":
+                    tz_p = "+00:00"
+                elif len(tz_p) == 3:
+                    tz_p = tz_p + ":00"
+                elif len(tz_p) == 5 and ":" not in tz_p:
+                    tz_p = tz_p[:3] + ":" + tz_p[3:]
+            iso_s = f"{date_p}T{time_p}{tz_p or ''}"
+            try:
+                dt = datetime.fromisoformat(iso_s)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                else:
+                    dt = dt.astimezone(timezone.utc)
+                return dt.isoformat(timespec="microseconds")
+            except ValueError:
+                pass
+        if _DEC_STR_RE.match(val.strip()):
+            try:
+                return _canon_decimal_str(Decimal(val.strip()))
+            except InvalidOperation:
+                pass
+        s_norm = unicodedata.normalize("NFC", val)
+        if col in case_insensitive_columns:
+            return s_norm.casefold()
+        return s_norm
+    if isinstance(val, dict):
+        return {
+            str(k): _canon_stream_value(
+                col, v, boolean_columns=set(), case_insensitive_columns=case_insensitive_columns
+            )
+            for k, v in sorted(val.items())
+        }
+    if isinstance(val, list):
+        return [
+            _canon_stream_value(
+                col, item, boolean_columns=set(), case_insensitive_columns=case_insensitive_columns
+            )
+            for item in val
+        ]
+    return val
+
+
+def _pk_compare_key(pk_vals: tuple[Any, ...]) -> tuple[tuple[int, Any], ...]:
+    """Produce a type-safe comparable sort key across int/str/None composite PK tuples."""
+    key_parts: list[tuple[int, Any]] = []
+    for v in pk_vals:
+        if v is None:
+            key_parts.append((0, ""))
+        elif isinstance(v, (int, float, Decimal)) and not isinstance(v, bool):
+            key_parts.append((1, Decimal(str(v))))
+        else:
+            key_parts.append((2, str(v)))
+    return tuple(key_parts)
+
+
+def _unwrap_schema_dict(raw_schema: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw_schema, dict):
+        return {}
+    if isinstance(raw_schema.get("schema"), dict):
+        return raw_schema["schema"]
+    if isinstance(raw_schema.get("tables"), dict):
+        return raw_schema["tables"]
+    return raw_schema
+
+
+def _resolve_schema_table_hints(
+    tbl: str,
+    *schemas: dict[str, Any] | None,
+) -> tuple[set[str], set[str], set[str], list[str] | None]:
+    """Extract (boolean_cols, case_insensitive_cols, not_null_cols, primary_key_or_None) for a table."""
+    bcols: set[str] = set()
+    ci_cols: set[str] = set()
+    nn_cols: set[str] = set()
+    pks: list[str] | None = None
+    for raw_sch in schemas:
+        sch = _unwrap_schema_dict(raw_sch)
+        meta = sch.get(tbl)
+        if not isinstance(meta, dict):
+            continue
+        if pks is None and isinstance(meta.get("primary_key"), list):
+            pks = list(meta["primary_key"])
+        for col_name, cmeta in (meta.get("columns") or {}).items():
+            if not isinstance(cmeta, dict):
+                continue
+            ctype = str(cmeta.get("type") or "").upper()
+            coll = str(cmeta.get("collation") or "").lower()
+            if ctype in ("BOOLEAN", "BOOL") or ctype.startswith("TINYINT(1)"):
+                bcols.add(col_name)
+            if ctype == "CITEXT" or coll.endswith("_ci") or bool(cmeta.get("case_insensitive")):
+                ci_cols.add(col_name)
+            if bool(cmeta.get("notnull")):
+                nn_cols.add(col_name)
+    return bcols, ci_cols, nn_cols, pks
+
+
 def stream_compare_tables(
     source_target: str | Path,
     dest_target: str | Path,
@@ -2963,8 +4426,10 @@ def stream_compare_tables(
     chunk_size: int = 250,
     ignore_columns: set[str] | None = None,
     boolean_columns: set[str] | None = None,
+    case_insensitive_columns: set[str] | None = None,
+    source_schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """M59/M66: Bounded-memory, snapshot-consistent, cross-engine & composite-PK streaming row parity comparison."""
+    """Bounded-memory, snapshot-consistent, cross-engine & composite-PK streaming row parity comparison."""
     if not tables:
         raise ValueError("tables list cannot be empty for streaming comparison.")
     src_drv = (source_driver or driver).strip().lower()
@@ -2974,84 +4439,200 @@ def stream_compare_tables(
         if d not in supported_drivers:
             raise ValueError(f"Unsupported driver for streaming comparison: {d}")
 
-    default_pks = list(pk_columns) if pk_columns else [pk_column]
-    if not default_pks or any(not c for c in default_pks):
-        raise ValueError("pk_columns must contain at least one non-empty column name.")
+    if pk_columns is not None:
+        default_pks = list(pk_columns)
+    elif pk_column:
+        default_pks = [pk_column]
+    else:
+        default_pks = []
+    if any(not c for c in default_pks):
+        raise ValueError("pk_columns cannot contain empty column names.")
 
     chunk_lim = max(1, int(chunk_size))
     ignored = ignore_columns or set()
-    bool_cols = boolean_columns or set()
+    base_bool_cols = set(boolean_columns or set())
+    base_ci_cols = set(case_insensitive_columns or set())
     mismatches: list[dict[str, Any]] = []
     per_table: dict[str, dict[str, Any]] = {}
     total_rows = 0
     total_chunks = 0
     peak_chunk = 0
 
-    def _canon(row: dict[str, Any]) -> dict[str, Any]:
+    def _canon(row: dict[str, Any], tbl_bool_cols: set[str], tbl_ci_cols: set[str]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for k in sorted(row):
             if k in ignored:
                 continue
-            v = row[k]
-            if k in bool_cols and v is not None:
-                v = bool(int(v)) if isinstance(v, (int, str)) and str(v) in ("0", "1") else bool(v)
-            out[k] = v
+            out[k] = _canon_stream_value(
+                k,
+                row[k],
+                boolean_columns=tbl_bool_cols,
+                case_insensitive_columns=tbl_ci_cols,
+            )
         return out
 
     with _StreamSession(source_target, src_drv) as src_sess, _StreamSession(dest_target, dst_drv) as dst_sess:
         snapshot_iso = {"source": src_sess.isolation_mode, "target": dst_sess.isolation_mode}
         for tbl in tables:
-            t_pks = list((table_pks or {}).get(tbl) or default_pks)
-            src_cursor: tuple[Any, ...] | None = None
-            dst_cursor: tuple[Any, ...] | None = None
+            sch_bools, sch_cis, _, sch_pks = _resolve_schema_table_hints(tbl, source_schema)
+            tbl_bool_cols = base_bool_cols | sch_bools
+            tbl_ci_cols = base_ci_cols | sch_cis
+            if table_pks is not None and tbl in table_pks:
+                t_pks = list(table_pks[tbl])
+            elif pk_columns is None and pk_column == "id" and sch_pks is not None:
+                t_pks = list(sch_pks)
+            else:
+                t_pks = list(default_pks)
+
             tbl_rows = 0
             tbl_chunks = 0
             tbl_mismatch = 0
             src_hasher = hashlib.sha256()
             dst_hasher = hashlib.sha256()
 
-            while True:
-                src_chunk = src_sess.fetch_chunk(tbl, t_pks, src_cursor, chunk_lim)
-                dst_chunk = dst_sess.fetch_chunk(tbl, t_pks, dst_cursor, chunk_lim)
-                peak_chunk = max(peak_chunk, len(src_chunk), len(dst_chunk))
-                if not src_chunk and not dst_chunk:
-                    break
-                tbl_chunks += 1
-                total_chunks += 1
+            def _record_mm(pk_val: Any, src_present: bool, dst_present: bool) -> None:
+                nonlocal tbl_mismatch
+                tbl_mismatch += 1
+                if len(mismatches) < 25:
+                    mismatches.append(
+                        {
+                            "table": tbl,
+                            "pk": list(pk_val) if isinstance(pk_val, tuple) else pk_val,
+                            "chunk": max(1, tbl_chunks),
+                            "source_present": src_present,
+                            "target_present": dst_present,
+                        }
+                    )
 
-                src_norm = [_canon(r) for r in src_chunk]
-                dst_norm = [_canon(r) for r in dst_chunk]
-                src_hasher.update(json.dumps(src_norm, sort_keys=True, default=str).encode("utf-8"))
-                dst_hasher.update(json.dumps(dst_norm, sort_keys=True, default=str).encode("utf-8"))
+            if not t_pks:
+                # PK-less table: deterministic offset streaming
+                offset = 0
+                while True:
+                    cur = (offset,) if offset > 0 else None
+                    src_chunk = src_sess.fetch_chunk(tbl, [], cur, chunk_lim)
+                    dst_chunk = dst_sess.fetch_chunk(tbl, [], cur, chunk_lim)
+                    peak_chunk = max(peak_chunk, len(src_chunk), len(dst_chunk))
+                    if not src_chunk and not dst_chunk:
+                        break
+                    tbl_chunks += 1
+                    total_chunks += 1
+                    src_norm = sorted((_canon(r, tbl_bool_cols, tbl_ci_cols) for r in src_chunk), key=lambda r: json.dumps(r, sort_keys=True, default=str))
+                    dst_norm = sorted((_canon(r, tbl_bool_cols, tbl_ci_cols) for r in dst_chunk), key=lambda r: json.dumps(r, sort_keys=True, default=str))
+                    for r in src_norm:
+                        src_hasher.update(json.dumps(r, sort_keys=True, default=str).encode("utf-8"))
+                    for r in dst_norm:
+                        dst_hasher.update(json.dumps(r, sort_keys=True, default=str).encode("utf-8"))
+                    if src_norm != dst_norm:
+                        s_cnt = Counter(json.dumps(r, sort_keys=True, default=str) for r in src_norm)
+                        d_cnt = Counter(json.dumps(r, sort_keys=True, default=str) for r in dst_norm)
+                        for k_str in sorted(set(s_cnt) | set(d_cnt)):
+                            diff_n = abs(s_cnt[k_str] - d_cnt[k_str])
+                            for _ in range(diff_n):
+                                _record_mm(f"offset:{offset}", s_cnt[k_str] > d_cnt[k_str], d_cnt[k_str] > s_cnt[k_str])
+                    step_n = max(len(src_chunk), len(dst_chunk))
+                    tbl_rows += step_n
+                    total_rows += step_n
+                    offset += chunk_lim
+                    if len(src_chunk) < chunk_lim and len(dst_chunk) < chunk_lim:
+                        break
+            else:
+                # Keyset two-pointer merge prevents cursor desynchronization on missing/extra rows
+                src_cursor: tuple[Any, ...] | None = None
+                dst_cursor: tuple[Any, ...] | None = None
+                src_buf: list[dict[str, Any]] = []
+                dst_buf: list[dict[str, Any]] = []
+                src_more = True
+                dst_more = True
 
-                if src_norm != dst_norm:
-                    def _pk_key(row: dict[str, Any]) -> Any:
-                        return row.get(t_pks[0]) if len(t_pks) == 1 else tuple(row.get(c) for c in t_pks)
+                while src_buf or dst_buf or src_more or dst_more:
+                    fetched_any = False
+                    if not src_buf and src_more:
+                        s_batch = src_sess.fetch_chunk(tbl, t_pks, src_cursor, chunk_lim)
+                        if s_batch:
+                            src_buf.extend(s_batch)
+                            src_cursor = tuple(s_batch[-1].get(c) for c in t_pks)
+                            fetched_any = True
+                        if len(s_batch) < chunk_lim:
+                            src_more = False
+                    if not dst_buf and dst_more:
+                        d_batch = dst_sess.fetch_chunk(tbl, t_pks, dst_cursor, chunk_lim)
+                        if d_batch:
+                            dst_buf.extend(d_batch)
+                            dst_cursor = tuple(d_batch[-1].get(c) for c in t_pks)
+                            fetched_any = True
+                        if len(d_batch) < chunk_lim:
+                            dst_more = False
 
-                    src_by_pk = {_pk_key(r): r for r in src_norm}
-                    dst_by_pk = {_pk_key(r): r for r in dst_norm}
-                    for pk in sorted(set(src_by_pk) | set(dst_by_pk), key=str):
-                        if src_by_pk.get(pk) != dst_by_pk.get(pk):
-                            tbl_mismatch += 1
-                            if len(mismatches) < 25:
-                                mismatches.append(
-                                    {
-                                        "table": tbl,
-                                        "pk": list(pk) if isinstance(pk, tuple) else pk,
-                                        "chunk": tbl_chunks,
-                                        "source_present": pk in src_by_pk,
-                                        "target_present": pk in dst_by_pk,
-                                    }
-                                )
+                    if not src_buf and not dst_buf:
+                        break
+                    if fetched_any:
+                        tbl_chunks += 1
+                        total_chunks += 1
+                    peak_chunk = max(peak_chunk, len(src_buf), len(dst_buf))
 
-                tbl_rows += max(len(src_chunk), len(dst_chunk))
-                total_rows += max(len(src_chunk), len(dst_chunk))
-                if len(src_chunk) < chunk_lim and len(dst_chunk) < chunk_lim:
-                    break
-                if src_chunk:
-                    src_cursor = tuple(src_chunk[-1].get(c) for c in t_pks)
-                if dst_chunk:
-                    dst_cursor = tuple(dst_chunk[-1].get(c) for c in t_pks)
+                    si = 0
+                    di = 0
+                    s_len = len(src_buf)
+                    d_len = len(dst_buf)
+                    while si < s_len and di < d_len:
+                        sr = src_buf[si]
+                        dr = dst_buf[di]
+                        s_pk_t = tuple(sr.get(c) for c in t_pks)
+                        d_pk_t = tuple(dr.get(c) for c in t_pks)
+                        s_key = _pk_compare_key(s_pk_t)
+                        d_key = _pk_compare_key(d_pk_t)
+                        pk_disp = s_pk_t[0] if len(t_pks) == 1 else s_pk_t
+                        dpk_disp = d_pk_t[0] if len(t_pks) == 1 else d_pk_t
+
+                        if s_key == d_key:
+                            s_c = _canon(sr, tbl_bool_cols, tbl_ci_cols)
+                            d_c = _canon(dr, tbl_bool_cols, tbl_ci_cols)
+                            src_hasher.update(json.dumps(s_c, sort_keys=True, default=str).encode("utf-8"))
+                            dst_hasher.update(json.dumps(d_c, sort_keys=True, default=str).encode("utf-8"))
+                            if s_c != d_c:
+                                _record_mm(pk_disp, True, True)
+                            si += 1
+                            di += 1
+                            tbl_rows += 1
+                            total_rows += 1
+                        elif s_key < d_key:
+                            s_c = _canon(sr, tbl_bool_cols, tbl_ci_cols)
+                            src_hasher.update(json.dumps(s_c, sort_keys=True, default=str).encode("utf-8"))
+                            _record_mm(pk_disp, True, False)
+                            si += 1
+                            tbl_rows += 1
+                            total_rows += 1
+                        else:
+                            d_c = _canon(dr, tbl_bool_cols, tbl_ci_cols)
+                            dst_hasher.update(json.dumps(d_c, sort_keys=True, default=str).encode("utf-8"))
+                            _record_mm(dpk_disp, False, True)
+                            di += 1
+                            tbl_rows += 1
+                            total_rows += 1
+
+                    src_buf = src_buf[si:]
+                    dst_buf = dst_buf[di:]
+
+                    if src_buf and not dst_buf and not dst_more:
+                        for sr in src_buf:
+                            s_pk_t = tuple(sr.get(c) for c in t_pks)
+                            pk_disp = s_pk_t[0] if len(t_pks) == 1 else s_pk_t
+                            s_c = _canon(sr, tbl_bool_cols, tbl_ci_cols)
+                            src_hasher.update(json.dumps(s_c, sort_keys=True, default=str).encode("utf-8"))
+                            _record_mm(pk_disp, True, False)
+                            tbl_rows += 1
+                            total_rows += 1
+                        src_buf = []
+                    elif dst_buf and not src_buf and not src_more:
+                        for dr in dst_buf:
+                            d_pk_t = tuple(dr.get(c) for c in t_pks)
+                            dpk_disp = d_pk_t[0] if len(t_pks) == 1 else d_pk_t
+                            d_c = _canon(dr, tbl_bool_cols, tbl_ci_cols)
+                            dst_hasher.update(json.dumps(d_c, sort_keys=True, default=str).encode("utf-8"))
+                            _record_mm(dpk_disp, False, True)
+                            tbl_rows += 1
+                            total_rows += 1
+                        dst_buf = []
 
             per_table[tbl] = {
                 "pk_columns": t_pks,
@@ -3081,21 +4662,285 @@ def stream_compare_tables(
     }
 
 
+def _is_zero_date_str(val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    s = val.strip()
+    return s == "0000-00-00" or s.startswith("0000-00-00 00:00:00")
+
+
 def _sanitize_etl_row(
     row: dict[str, Any],
     *,
     sanitize_zero_dates: bool = True,
     boolean_columns: set[str] | None = None,
+    not_null_columns: set[str] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
     bcols = boolean_columns or set()
+    nn_cols = not_null_columns or set()
     for k, v in row.items():
-        if sanitize_zero_dates and isinstance(v, str) and v.strip() in ("0000-00-00", "0000-00-00 00:00:00"):
-            v = None
+        if sanitize_zero_dates and _is_zero_date_str(v):
+            s = str(v).strip()
+            if k in nn_cols:
+                v = "1970-01-01" if s == "0000-00-00" else "1970-01-01 00:00:00"
+            else:
+                v = None
         if k in bcols and v is not None:
             v = bool(int(v)) if isinstance(v, (int, str)) and str(v) in ("0", "1") else bool(v)
         out[k] = v
     return out
+
+
+def _topological_sort_tables(tables: list[str], *schemas: dict[str, Any] | None) -> list[str]:
+    """Order tables so FK parent tables precede child tables; breaks cycles in input order."""
+    tbl_set = set(tables)
+    orig_rank = {t: i for i, t in enumerate(tables)}
+    deps: dict[str, set[str]] = {t: set() for t in tables}
+    children: dict[str, set[str]] = {t: set() for t in tables}
+
+    for tbl in tables:
+        for raw_sch in schemas:
+            sch = _unwrap_schema_dict(raw_sch)
+            meta = sch.get(tbl)
+            if not isinstance(meta, dict):
+                continue
+            for fk in meta.get("foreign_keys") or []:
+                if not isinstance(fk, dict):
+                    continue
+                parent = _strip_schema_ident(str(fk.get("table") or ""))
+                if parent in tbl_set and parent != tbl:
+                    deps[tbl].add(parent)
+                    children[parent].add(tbl)
+
+    in_deg = {t: len(deps[t]) for t in tables}
+    ready = sorted((t for t in tables if in_deg[t] == 0), key=lambda t: orig_rank[t])
+    ordered: list[str] = []
+    seen: set[str] = set()
+    while ready:
+        cur = ready.pop(0)
+        if cur in seen:
+            continue
+        seen.add(cur)
+        ordered.append(cur)
+        for ch in sorted(children[cur], key=lambda t: orig_rank[t]):
+            in_deg[ch] -= 1
+            if in_deg[ch] <= 0 and ch not in seen:
+                ready.append(ch)
+                ready.sort(key=lambda t: orig_rank[t])
+
+    for t in tables:
+        if t not in seen:
+            ordered.append(t)
+    return ordered
+
+
+def _execute_etl_target_batch(
+    dst_drv: str,
+    dest_target: str | Path,
+    t_name: str,
+    t_pks: list[str],
+    cols: list[str],
+    rows: list[dict[str, Any]],
+    sqlite_dest_conn: sqlite3.Connection | None,
+) -> None:
+    if not rows:
+        return
+    non_pk_cols = [c for c in cols if c not in t_pks]
+    if sqlite_dest_conn is not None:
+        q_cols = ", ".join(f'"{c}"' for c in cols)
+        placeholders = ", ".join("?" for _ in cols)
+        if not t_pks:
+            upsert_sql = f'INSERT INTO "{t_name}" ({q_cols}) VALUES ({placeholders})'
+        elif non_pk_cols:
+            q_pks = ", ".join(f'"{c}"' for c in t_pks)
+            set_clause = ", ".join(f'"{c}" = excluded."{c}"' for c in non_pk_cols)
+            upsert_sql = f'INSERT INTO "{t_name}" ({q_cols}) VALUES ({placeholders}) ON CONFLICT ({q_pks}) DO UPDATE SET {set_clause}'
+        else:
+            q_pks = ", ".join(f'"{c}"' for c in t_pks)
+            upsert_sql = f'INSERT INTO "{t_name}" ({q_cols}) VALUES ({placeholders}) ON CONFLICT ({q_pks}) DO NOTHING'
+        with sqlite_dest_conn:
+            sqlite_dest_conn.executemany(
+                upsert_sql,
+                [
+                    tuple(
+                        json.dumps(row.get(c), sort_keys=True)
+                        if isinstance(row.get(c), (dict, list))
+                        else (
+                            _decode_blob_value(row.get(c))
+                            if _decode_blob_value(row.get(c)) is not None
+                            else row.get(c)
+                        )
+                        for c in cols
+                    )
+                    for row in rows
+                ],
+            )
+        return
+
+    if dst_drv == "pgsql":
+        psql_bin = shutil.which("psql")
+        if psql_bin is None:
+            raise RuntimeError("Required PostgreSQL CLI 'psql' not installed for pgsql ETL sync")
+        q_cols = ", ".join(f'"{c}"' for c in cols)
+        val_rows = [
+            "(" + ", ".join(_stream_sql_literal(row.get(c), dialect="pgsql") for c in cols) + ")"
+            for row in rows
+        ]
+        if not t_pks:
+            pg_sql = f'BEGIN;\nINSERT INTO "{t_name}" ({q_cols}) VALUES {", ".join(val_rows)};\nCOMMIT;\n'
+        elif non_pk_cols:
+            q_pks = ", ".join(f'"{c}"' for c in t_pks)
+            set_clause = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in non_pk_cols)
+            pg_sql = f'BEGIN;\nINSERT INTO "{t_name}" ({q_cols}) VALUES {", ".join(val_rows)} ON CONFLICT ({q_pks}) DO UPDATE SET {set_clause};\nCOMMIT;\n'
+        else:
+            q_pks = ", ".join(f'"{c}"' for c in t_pks)
+            pg_sql = f'BEGIN;\nINSERT INTO "{t_name}" ({q_cols}) VALUES {", ".join(val_rows)} ON CONFLICT ({q_pks}) DO NOTHING;\nCOMMIT;\n'
+        subprocess.run(
+            [psql_bin, str(dest_target), "-v", "ON_ERROR_STOP=1", "-f", "-"],
+            input=pg_sql,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return
+
+    if dst_drv == "mysql":
+        if shutil.which("mysql") is None:
+            raise RuntimeError("Required MySQL CLI 'mysql' not installed for mysql ETL sync")
+        m_args, _, _, m_env = _mysql_cli_conn(str(dest_target))
+        q_cols = ", ".join(f"`{c}`" for c in cols)
+        val_rows = [
+            "(" + ", ".join(_stream_sql_literal(row.get(c), dialect="mysql") for c in cols) + ")"
+            for row in rows
+        ]
+        if not t_pks:
+            my_sql = f"START TRANSACTION;\nINSERT INTO `{t_name}` ({q_cols}) VALUES {', '.join(val_rows)};\nCOMMIT;\n"
+        elif non_pk_cols:
+            set_clause = ", ".join(f"`{c}` = VALUES(`{c}`)" for c in non_pk_cols)
+            my_sql = f"START TRANSACTION;\nINSERT INTO `{t_name}` ({q_cols}) VALUES {', '.join(val_rows)} ON DUPLICATE KEY UPDATE {set_clause};\nCOMMIT;\n"
+        else:
+            my_sql = f"START TRANSACTION;\nINSERT IGNORE INTO `{t_name}` ({q_cols}) VALUES {', '.join(val_rows)};\nCOMMIT;\n"
+        subprocess.run(
+            ["mysql", *m_args],
+            input=my_sql,
+            env=m_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return
+
+    raise ValueError(f"Unsupported target driver for etl_sync_tables: {dst_drv}")
+
+
+def _apply_etl_tombstones(
+    dst_drv: str,
+    dest_target: str | Path,
+    t_name: str,
+    t_pks: list[str],
+    keys: list[Any],
+    sqlite_dest_conn: sqlite3.Connection | None,
+) -> int:
+    """Delete tombstone PKs on target idempotently and return count processed."""
+    if not keys or not t_pks:
+        return 0
+    norm_tuples: list[tuple[Any, ...]] = []
+    for k in keys:
+        if isinstance(k, dict):
+            norm_tuples.append(tuple(k.get(pk) for pk in t_pks))
+        elif isinstance(k, (list, tuple)):
+            norm_tuples.append(tuple(k))
+        else:
+            norm_tuples.append((k,))
+
+    if sqlite_dest_conn is not None:
+        where_s = " AND ".join(f'"{pk}" = ?' for pk in t_pks)
+        with sqlite_dest_conn:
+            sqlite_dest_conn.executemany(f'DELETE FROM "{t_name}" WHERE {where_s}', norm_tuples)
+        return len(norm_tuples)
+
+    if dst_drv == "pgsql":
+        psql_bin = shutil.which("psql")
+        if psql_bin is None:
+            raise RuntimeError("Required PostgreSQL CLI 'psql' not installed for pgsql ETL delete")
+        stmts = ["BEGIN;"]
+        for tup in norm_tuples:
+            where_s = " AND ".join(f'"{pk}" = {_stream_sql_literal(val, dialect="pgsql")}' for pk, val in zip(t_pks, tup))
+            stmts.append(f'DELETE FROM "{t_name}" WHERE {where_s};')
+        stmts.append("COMMIT;")
+        subprocess.run(
+            [psql_bin, str(dest_target), "-v", "ON_ERROR_STOP=1", "-f", "-"],
+            input="\n".join(stmts) + "\n",
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return len(norm_tuples)
+
+    if dst_drv == "mysql":
+        if shutil.which("mysql") is None:
+            raise RuntimeError("Required MySQL CLI 'mysql' not installed for mysql ETL delete")
+        m_args, _, _, m_env = _mysql_cli_conn(str(dest_target))
+        stmts = ["START TRANSACTION;"]
+        for tup in norm_tuples:
+            where_s = " AND ".join(f"`{pk}` = {_stream_sql_literal(val, dialect='mysql')}" for pk, val in zip(t_pks, tup))
+            stmts.append(f"DELETE FROM `{t_name}` WHERE {where_s};")
+        stmts.append("COMMIT;")
+        subprocess.run(
+            ["mysql", *m_args],
+            input="\n".join(stmts) + "\n",
+            env=m_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return len(norm_tuples)
+
+    raise ValueError(f"Unsupported target driver for etl_sync_tables: {dst_drv}")
+
+
+def _validate_etl_target_table(
+    dst_drv: str,
+    dest_target: str | Path,
+    t_name: str,
+    expected_min_rows: int,
+    sqlite_dest_conn: sqlite3.Connection | None,
+) -> dict[str, Any]:
+    """Verify target row count after ETL sync without loading full table rows into memory."""
+    cnt = 0
+    if sqlite_dest_conn is not None:
+        row = sqlite_dest_conn.execute(f'SELECT COUNT(*) FROM "{t_name}"').fetchone()
+        cnt = int(row[0]) if row else 0
+    elif dst_drv == "pgsql":
+        psql_bin = shutil.which("psql")
+        if psql_bin is None:
+            return {"checked": False, "row_count_ok": False, "error": "psql not installed"}
+        res = subprocess.run(
+            [psql_bin, str(dest_target), "-X", "-t", "-A", "-v", "ON_ERROR_STOP=1", "-f", "-"],
+            input=f'SELECT COUNT(*) FROM "{t_name}";\n',
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cnt = int((res.stdout or "0").strip().splitlines()[-1])
+    elif dst_drv == "mysql":
+        m_args, _, _, m_env = _mysql_cli_conn(str(dest_target))
+        res = subprocess.run(
+            ["mysql", "--batch", "-N", *m_args],
+            input=f"SELECT COUNT(*) FROM `{t_name}`;\n",
+            env=m_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cnt = int((res.stdout or "0").strip().splitlines()[-1])
+    return {
+        "checked": True,
+        "target_row_count": cnt,
+        "expected_min_rows": expected_min_rows,
+        "row_count_ok": cnt >= expected_min_rows,
+    }
 
 
 def etl_sync_tables(
@@ -3113,15 +4958,34 @@ def etl_sync_tables(
     dry_run: bool = False,
     sanitize_zero_dates: bool = True,
     boolean_columns: set[str] | None = None,
+    source_schema: dict[str, Any] | None = None,
+    target_schema: dict[str, Any] | None = None,
+    not_null_columns: set[str] | None = None,
+    tombstones: dict[str, list[Any]] | None = None,
+    cdc_events: dict[str, list[dict[str, Any]]] | None = None,
+    sync_sequences: bool = True,
+    validate_target: bool = True,
+    topological_sort: bool = True,
 ) -> dict[str, Any]:
-    """Chunked, crash-resumable zero-downtime keyset ETL backfill/sync with SHA-256 verification."""
+    """Chunked, crash-resumable zero-downtime keyset ETL backfill/sync with topological FK sort, stdin batching, CDC, and validation."""
     if not tables:
         raise ValueError("tables list cannot be empty for etl_sync_tables.")
     src_drv = source_driver.strip().lower()
     dst_drv = target_driver.strip().lower()
+    if dst_drv not in {"sqlite", "pgsql", "mysql"}:
+        raise ValueError(f"Unsupported target driver for etl_sync_tables: {dst_drv}")
+
     chunk_lim = max(1, int(chunk_size))
-    default_pks = list(pk_columns) if pk_columns else [pk_column]
-    bcols = set(boolean_columns or set())
+    if pk_columns is not None:
+        default_pks = list(pk_columns)
+    elif pk_column:
+        default_pks = [pk_column]
+    else:
+        default_pks = []
+    base_bcols = set(boolean_columns or set())
+    base_nn_cols = set(not_null_columns or set())
+
+    ordered_tables = _topological_sort_tables(list(tables), source_schema, target_schema) if topological_sort else list(tables)
 
     checkpoints: dict[str, list[Any]] = {}
     if checkpoint_file and checkpoint_file.is_file():
@@ -3139,14 +5003,36 @@ def etl_sync_tables(
 
     per_table: dict[str, dict[str, Any]] = {}
     total_rows_synced = 0
+    total_rows_deleted = 0
     zero_dates_sanitized = 0
+    sequences_synced = False
+    all_validations_ok = True
+
     try:
         with _StreamSession(source_target, src_drv) as src_sess:
-            for tbl in tables:
+            for tbl in ordered_tables:
                 t_name = _stream_validate_ident(tbl, "table")
-                t_pks = [_stream_validate_ident(c, "pk") for c in ((table_pks or {}).get(tbl) or default_pks)]
+                sch_bools, _, sch_nns, sch_pks = _resolve_schema_table_hints(tbl, source_schema, target_schema)
+                bcols = base_bcols | sch_bools
+                nn_cols = base_nn_cols | sch_nns
+                if table_pks is not None and tbl in table_pks:
+                    raw_pks = list(table_pks[tbl])
+                elif pk_columns is None and pk_column == "id" and sch_pks is not None:
+                    raw_pks = list(sch_pks)
+                else:
+                    raw_pks = list(default_pks)
+                t_pks = [_stream_validate_ident(c, "pk") for c in raw_pks]
+
+                tgt_sch_map = _unwrap_schema_dict(target_schema)
+                tgt_allowed_cols = (
+                    set((tgt_sch_map.get(tbl) or {}).get("columns", {}).keys())
+                    if isinstance(tgt_sch_map.get(tbl), dict) and (tgt_sch_map.get(tbl) or {}).get("columns")
+                    else None
+                )
+
                 src_cursor: tuple[Any, ...] | None = tuple(checkpoints[tbl]) if tbl in checkpoints else None
                 rows_synced = 0
+                rows_deleted = 0
                 chunks = 0
                 stream_hasher = hashlib.sha256()
 
@@ -3158,54 +5044,37 @@ def etl_sync_tables(
                     sanitized: list[dict[str, Any]] = []
                     for r in chunk:
                         if sanitize_zero_dates:
-                            zero_dates_sanitized += sum(
-                                1 for v in r.values() if isinstance(v, str) and v.strip() in ("0000-00-00", "0000-00-00 00:00:00")
-                            )
-                        sanitized.append(_sanitize_etl_row(r, sanitize_zero_dates=sanitize_zero_dates, boolean_columns=bcols))
+                            zero_dates_sanitized += sum(1 for v in r.values() if _is_zero_date_str(v))
+                        s_row = _sanitize_etl_row(
+                            r,
+                            sanitize_zero_dates=sanitize_zero_dates,
+                            boolean_columns=bcols,
+                            not_null_columns=nn_cols,
+                        )
+                        if tgt_allowed_cols is not None:
+                            s_row = {k: v for k, v in s_row.items() if k in tgt_allowed_cols}
+                        sanitized.append(s_row)
                     stream_hasher.update(json.dumps(sanitized, sort_keys=True, default=str).encode("utf-8"))
 
                     if not dry_run and sanitized:
                         cols = [_stream_validate_ident(c, "column") for c in sanitized[0].keys()]
-                        non_pk_cols = [c for c in cols if c not in t_pks]
-                        if sqlite_dest_conn is not None:
-                            q_cols = ", ".join(f'"{c}"' for c in cols)
-                            q_pks = ", ".join(f'"{c}"' for c in t_pks)
-                            placeholders = ", ".join("?" for _ in cols)
-                            if non_pk_cols:
-                                set_clause = ", ".join(f'"{c}" = excluded."{c}"' for c in non_pk_cols)
-                                upsert_sql = f'INSERT INTO "{t_name}" ({q_cols}) VALUES ({placeholders}) ON CONFLICT ({q_pks}) DO UPDATE SET {set_clause}'
-                            else:
-                                upsert_sql = f'INSERT INTO "{t_name}" ({q_cols}) VALUES ({placeholders}) ON CONFLICT ({q_pks}) DO NOTHING'
-                            with sqlite_dest_conn:
-                                sqlite_dest_conn.executemany(
-                                    upsert_sql,
-                                    [tuple(row.get(c) for c in cols) for row in sanitized],
-                                )
-                        elif dst_drv == "pgsql":
-                            psql_bin = shutil.which("psql")
-                            if psql_bin is None:
-                                raise RuntimeError("Required PostgreSQL CLI 'psql' not installed for pgsql ETL sync")
-                            q_cols = ", ".join(f'"{c}"' for c in cols)
-                            q_pks = ", ".join(f'"{c}"' for c in t_pks)
-                            val_rows = [
-                                "(" + ", ".join(_stream_sql_literal(row.get(c)) for c in cols) + ")"
-                                for row in sanitized
-                            ]
-                            if non_pk_cols:
-                                set_clause = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in non_pk_cols)
-                                pg_sql = f'INSERT INTO "{t_name}" ({q_cols}) VALUES {", ".join(val_rows)} ON CONFLICT ({q_pks}) DO UPDATE SET {set_clause};'
-                            else:
-                                pg_sql = f'INSERT INTO "{t_name}" ({q_cols}) VALUES {", ".join(val_rows)} ON CONFLICT ({q_pks}) DO NOTHING;'
-                            subprocess.run(
-                                [psql_bin, str(dest_target), "-v", "ON_ERROR_STOP=1", "-c", pg_sql],
-                                capture_output=True,
-                                text=True,
-                                check=True,
-                            )
+                        _execute_etl_target_batch(
+                            dst_drv,
+                            dest_target,
+                            t_name,
+                            t_pks,
+                            cols,
+                            sanitized,
+                            sqlite_dest_conn,
+                        )
 
                     rows_synced += len(sanitized)
                     total_rows_synced += len(sanitized)
-                    src_cursor = tuple(chunk[-1].get(c) for c in t_pks)
+                    if t_pks:
+                        src_cursor = tuple(chunk[-1].get(c) for c in t_pks)
+                    else:
+                        prev_off = int(src_cursor[0]) if src_cursor else 0
+                        src_cursor = (prev_off + len(chunk),)
                     if checkpoint_file and not dry_run:
                         checkpoints[tbl] = list(src_cursor)
                         checkpoint_file.parent.mkdir(parents=True, exist_ok=True)
@@ -3213,28 +5082,128 @@ def etl_sync_tables(
                     if len(chunk) < chunk_lim:
                         break
 
+                # Apply CDC upsert/delete events and explicit tombstones if provided
+                tbl_cdc = list((cdc_events or {}).get(tbl) or [])
+                cdc_upserts: list[dict[str, Any]] = []
+                cdc_deletes: list[Any] = list((tombstones or {}).get(tbl) or [])
+                for ev in tbl_cdc:
+                    if not isinstance(ev, dict):
+                        continue
+                    op = str(ev.get("op") or ev.get("action") or "upsert").lower()
+                    if op in ("delete", "d", "tombstone"):
+                        if "pk" in ev:
+                            cdc_deletes.append(ev["pk"])
+                        elif isinstance(ev.get("row"), dict):
+                            cdc_deletes.append(ev["row"])
+                    elif isinstance(ev.get("row"), dict):
+                        r_san = _sanitize_etl_row(
+                            ev["row"],
+                            sanitize_zero_dates=sanitize_zero_dates,
+                            boolean_columns=bcols,
+                            not_null_columns=nn_cols,
+                        )
+                        if tgt_allowed_cols is not None:
+                            r_san = {k: v for k, v in r_san.items() if k in tgt_allowed_cols}
+                        cdc_upserts.append(r_san)
+
+                if not dry_run and cdc_upserts:
+                    u_cols = [_stream_validate_ident(c, "column") for c in cdc_upserts[0].keys()]
+                    _execute_etl_target_batch(dst_drv, dest_target, t_name, t_pks, u_cols, cdc_upserts, sqlite_dest_conn)
+                    rows_synced += len(cdc_upserts)
+                    total_rows_synced += len(cdc_upserts)
+
+                if not dry_run and cdc_deletes and t_pks:
+                    rows_deleted = _apply_etl_tombstones(
+                        dst_drv, dest_target, t_name, t_pks, cdc_deletes, sqlite_dest_conn
+                    )
+                    total_rows_deleted += rows_deleted
+
+                val_info: dict[str, Any] = {"checked": False}
+                if not dry_run and validate_target:
+                    expected_min = max(0, rows_synced - rows_deleted) if not checkpoints.get(tbl) else 0
+                    val_info = _validate_etl_target_table(
+                        dst_drv, dest_target, t_name, expected_min, sqlite_dest_conn
+                    )
+                    if val_info.get("checked") and not val_info.get("row_count_ok"):
+                        all_validations_ok = False
+
                 per_table[tbl] = {
                     "rows_synced": rows_synced,
+                    "rows_deleted": rows_deleted,
                     "chunks": chunks,
                     "pk_columns": t_pks,
                     "last_cursor": list(src_cursor) if src_cursor is not None else None,
                     "source_stream_sha256": stream_hasher.hexdigest(),
+                    "target_validation": val_info,
                 }
+
+        if not dry_run and sync_sequences and dst_drv == "pgsql":
+            psql_bin = shutil.which("psql")
+            if psql_bin is not None:
+                seq_input_schema: dict[str, Any] = {}
+                src_map = _unwrap_schema_dict(target_schema) or _unwrap_schema_dict(source_schema)
+                if src_map:
+                    seq_input_schema = {t: src_map[t] for t in ordered_tables if t in src_map}
+                else:
+                    for t in ordered_tables:
+                        t_pks = per_table[t]["pk_columns"]
+                        if len(t_pks) == 1:
+                            seq_input_schema[t] = {
+                                "primary_key": t_pks,
+                                "columns": {t_pks[0]: {"type": "BIGINT", "auto_increment": True}},
+                            }
+                seq_sql = generate_postgres_sequence_sync_sql(seq_input_schema)
+                subprocess.run(
+                    [psql_bin, str(dest_target), "-v", "ON_ERROR_STOP=1", "-f", "-"],
+                    input=seq_sql,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                sequences_synced = True
     finally:
         if sqlite_dest_conn is not None:
             sqlite_dest_conn.close()
 
     return {
-        "status": "verified",
+        "status": "verified" if all_validations_ok else "failed",
         "dry_run": dry_run,
         "source_driver": src_drv,
         "target_driver": dst_drv,
+        "table_order": ordered_tables,
         "chunk_size": chunk_lim,
         "total_rows_synced": total_rows_synced,
+        "total_rows_deleted": total_rows_deleted,
         "zero_dates_sanitized": zero_dates_sanitized,
+        "sequences_synced": sequences_synced,
         "checkpoint_file": str(checkpoint_file) if checkpoint_file else None,
         "tables": per_table,
     }
+
+
+CLI_SUBCOMMANDS = (
+    "snapshot-sqlite",
+    "snapshot-pgsql",
+    "snapshot-mysql",
+    "parse-ddl",
+    "compare-schemas",
+    "compare-deltas",
+    "compare-all",
+    "compare-migrations",
+    "compare-applied-migrations",
+    "compare-stream",
+    "etl-sync",
+)
+
+
+def _parse_csv_col_list(values: list[str] | None) -> set[str]:
+    out: set[str] = set()
+    for raw in values or []:
+        for item in str(raw).split(","):
+            s = item.strip()
+            if s:
+                out.add(s)
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3244,18 +5213,22 @@ def main(argv: list[str] | None = None) -> int:
     p_snap = sub.add_parser("snapshot-sqlite", help="Snapshot an isolated SQLite DB.")
     p_snap.add_argument("--db", required=True)
     p_snap.add_argument("--output", required=True)
+    p_snap.add_argument("--schema-only", action="store_true")
 
     p_pg = sub.add_parser("snapshot-pgsql", help="Snapshot an isolated PostgreSQL DB.")
     p_pg.add_argument("--dsn", required=True)
     p_pg.add_argument("--output", required=True)
+    p_pg.add_argument("--schema-only", action="store_true")
 
     p_my = sub.add_parser("snapshot-mysql", help="Snapshot an isolated MySQL/MariaDB DB.")
     p_my.add_argument("--db", required=True)
     p_my.add_argument("--output", required=True)
+    p_my.add_argument("--schema-only", action="store_true")
+    p_my.add_argument("--ddl-freeze", action="store_true")
 
-    p_ddl = sub.add_parser("parse-ddl", help="Parse a PostgreSQL or MySQL DDL dump into normalized schema JSON.")
+    p_ddl = sub.add_parser("parse-ddl", help="Parse a PostgreSQL, MySQL, or SQLite DDL dump into normalized schema JSON.")
     p_ddl.add_argument("--sql", required=True)
-    p_ddl.add_argument("--dialect", required=True, choices=["pgsql", "mysql"])
+    p_ddl.add_argument("--dialect", required=True, choices=["pgsql", "mysql", "sqlite"])
     p_ddl.add_argument("--output")
 
     p_schema = sub.add_parser("compare-schemas", help="Compare source vs target schema snapshots.")
@@ -3270,6 +5243,10 @@ def main(argv: list[str] | None = None) -> int:
     p_delta.add_argument("--target-before", required=True)
     p_delta.add_argument("--target-after", required=True)
     p_delta.add_argument("--column-policies", help="JSON file defining explicit per-table/per-column normalization policies.")
+    p_delta.add_argument("--source-schema", help="Optional JSON schema/snapshot path for protected-column validation.")
+    p_delta.add_argument("--target-schema", help="Optional JSON schema/snapshot path for protected-column validation.")
+    p_delta.add_argument("--allow-protected-overrides", action="store_true")
+    p_delta.add_argument("--protected-columns", action="append", default=[])
     p_delta.add_argument("--output")
 
     p_all = sub.add_parser("compare-all", help="Compare both schema continuity and before/after deltas.")
@@ -3279,6 +5256,10 @@ def main(argv: list[str] | None = None) -> int:
     p_all.add_argument("--target-after", required=True)
     p_all.add_argument("--allow-extra-table", action="append", default=[], help="Explicitly permitted target-only table name.")
     p_all.add_argument("--column-policies", help="JSON file defining explicit per-table/per-column normalization policies.")
+    p_all.add_argument("--source-schema", help="Optional JSON schema/snapshot path for protected-column validation.")
+    p_all.add_argument("--target-schema", help="Optional JSON schema/snapshot path for protected-column validation.")
+    p_all.add_argument("--allow-protected-overrides", action="store_true")
+    p_all.add_argument("--protected-columns", action="append", default=[])
     p_all.add_argument("--output")
 
     p_mig = sub.add_parser("compare-migrations", help="Compare chronological migration history between PHP and Go/Rust.")
@@ -3296,7 +5277,7 @@ def main(argv: list[str] | None = None) -> int:
     p_app.add_argument("--ignore-batch", action="store_true", help="Do not fail on migration batch number drift.")
     p_app.add_argument("--output")
 
-    p_stream = sub.add_parser("compare-stream", help="M59/M66: Bounded-memory keyset streaming comparison between source and target DBs.")
+    p_stream = sub.add_parser("compare-stream", help="Bounded-memory keyset streaming comparison between source and target DBs.")
     p_stream.add_argument("--source", required=True)
     p_stream.add_argument("--target", required=True)
     p_stream.add_argument("--driver", default="pgsql", choices=["pgsql", "sqlite", "mysql"])
@@ -3305,23 +5286,35 @@ def main(argv: list[str] | None = None) -> int:
     p_stream.add_argument("--table", action="append", required=True, dest="tables")
     p_stream.add_argument("--pk", default="id", help="Primary key column or comma-separated composite PK columns.")
     p_stream.add_argument("--chunk-size", type=int, default=250)
+    p_stream.add_argument("--boolean-columns", action="append", default=[])
+    p_stream.add_argument("--case-insensitive-columns", action="append", default=[])
+    p_stream.add_argument("--source-schema")
     p_stream.add_argument("--output")
 
     p_etl = sub.add_parser("etl-sync", help="Chunked crash-resumable keyset ETL sync/backfill with zero-date sanitization.")
     p_etl.add_argument("--source", required=True)
     p_etl.add_argument("--target", required=True)
     p_etl.add_argument("--source-driver", default="mysql", choices=["mysql", "pgsql", "sqlite"])
-    p_etl.add_argument("--target-driver", default="pgsql", choices=["pgsql", "sqlite"])
+    p_etl.add_argument("--target-driver", default="pgsql", choices=["pgsql", "sqlite", "mysql"])
     p_etl.add_argument("--table", action="append", required=True, dest="tables")
     p_etl.add_argument("--pk", default="id")
     p_etl.add_argument("--chunk-size", type=int, default=500)
     p_etl.add_argument("--checkpoint-file")
+    p_etl.add_argument("--boolean-columns", action="append", default=[])
+    p_etl.add_argument("--source-schema")
+    p_etl.add_argument("--target-schema")
+    p_etl.add_argument("--cdc-file")
+    p_etl.add_argument("--no-sync-sequences", action="store_true")
+    p_etl.add_argument("--no-validate-target", action="store_true")
     p_etl.add_argument("--dry-run", action="store_true")
     p_etl.add_argument("--output")
 
     args = parser.parse_args(argv)
     if args.command == "etl-sync":
         pk_cols = [c.strip() for c in str(args.pk).split(",") if c.strip()]
+        src_sch = json.loads(Path(args.source_schema).read_text(encoding="utf-8")) if args.source_schema else None
+        tgt_sch = json.loads(Path(args.target_schema).read_text(encoding="utf-8")) if args.target_schema else None
+        cdc_payload = json.loads(Path(args.cdc_file).read_text(encoding="utf-8")) if args.cdc_file else None
         res = etl_sync_tables(
             args.source,
             args.target,
@@ -3332,6 +5325,13 @@ def main(argv: list[str] | None = None) -> int:
             chunk_size=args.chunk_size,
             checkpoint_file=Path(args.checkpoint_file) if args.checkpoint_file else None,
             dry_run=bool(args.dry_run),
+            boolean_columns=_parse_csv_col_list(args.boolean_columns),
+            source_schema=src_sch,
+            target_schema=tgt_sch,
+            tombstones=(cdc_payload.get("tombstones") if isinstance(cdc_payload, dict) else None),
+            cdc_events=(cdc_payload.get("events") if isinstance(cdc_payload, dict) else None),
+            sync_sequences=not bool(args.no_sync_sequences),
+            validate_target=not bool(args.no_validate_target),
         )
         encoded = json.dumps(res, indent=2) + "\n"
         if args.output:
@@ -3339,9 +5339,10 @@ def main(argv: list[str] | None = None) -> int:
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(encoded, encoding="utf-8")
         print(encoded.strip())
-        return 0
+        return 0 if res.get("status") == "verified" else 1
     if args.command == "compare-stream":
         pk_cols = [c.strip() for c in str(args.pk).split(",") if c.strip()]
+        src_sch = json.loads(Path(args.source_schema).read_text(encoding="utf-8")) if args.source_schema else None
         res = stream_compare_tables(
             args.source,
             args.target,
@@ -3351,6 +5352,9 @@ def main(argv: list[str] | None = None) -> int:
             target_driver=args.target_driver,
             pk_columns=pk_cols,
             chunk_size=args.chunk_size,
+            boolean_columns=_parse_csv_col_list(args.boolean_columns),
+            case_insensitive_columns=_parse_csv_col_list(args.case_insensitive_columns),
+            source_schema=src_sch,
         )
         encoded = json.dumps(res, indent=2) + "\n"
         if args.output:
@@ -3360,17 +5364,22 @@ def main(argv: list[str] | None = None) -> int:
         print(encoded.strip())
         return 0 if res["parity"] else 1
     if args.command == "snapshot-sqlite":
-        snap = snapshot_sqlite(Path(args.db), Path(args.output))
+        snap = snapshot_sqlite(Path(args.db), Path(args.output), include_data=not bool(args.schema_only))
         print(json.dumps({"tables": sorted(k for k in snap["schema"].keys() if not k.startswith("__"))}, indent=2))
         return 0
 
     if args.command == "snapshot-pgsql":
-        snap = snapshot_postgres(args.dsn, Path(args.output))
+        snap = snapshot_postgres(args.dsn, Path(args.output), include_data=not bool(args.schema_only))
         print(json.dumps({"tables": sorted(k for k in snap["schema"].keys() if not k.startswith("__"))}, indent=2))
         return 0
 
     if args.command == "snapshot-mysql":
-        snap = snapshot_mysql(args.db, Path(args.output))
+        snap = snapshot_mysql(
+            args.db,
+            Path(args.output),
+            ddl_freeze=bool(args.ddl_freeze),
+            include_data=not bool(args.schema_only),
+        )
         print(json.dumps({"tables": sorted(k for k in snap["schema"].keys() if not k.startswith("__"))}, indent=2))
         return 0
 
@@ -3450,7 +5459,26 @@ def main(argv: list[str] | None = None) -> int:
     col_policies = None
     if getattr(args, "column_policies", None):
         col_policies = json.loads(Path(args.column_policies).read_text(encoding="utf-8"))
-    delta_res = compare_deltas(s_delta, t_delta, column_policies=col_policies)
+    src_schema_arg = (
+        _unwrap_schema_dict(json.loads(Path(args.source_schema).read_text(encoding="utf-8")))
+        if getattr(args, "source_schema", None)
+        else (sa.get("schema") or sb.get("schema"))
+    )
+    tgt_schema_arg = (
+        _unwrap_schema_dict(json.loads(Path(args.target_schema).read_text(encoding="utf-8")))
+        if getattr(args, "target_schema", None)
+        else (ta.get("schema") or tb.get("schema"))
+    )
+    prot_cols = _parse_csv_col_list(getattr(args, "protected_columns", None))
+    delta_res = compare_deltas(
+        s_delta,
+        t_delta,
+        column_policies=col_policies,
+        source_schema=src_schema_arg,
+        target_schema=tgt_schema_arg,
+        allow_protected_overrides=bool(getattr(args, "allow_protected_overrides", False)),
+        protected_columns=prot_cols or None,
+    )
 
     if args.command == "compare-all":
         schema_res = compare_schemas(

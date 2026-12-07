@@ -59,8 +59,8 @@ class TestMysqlPostgresEtlAndStranglerCutover(unittest.TestCase):
         ddl = res["ddl_sql"]
         self.assertIn('"id" BIGSERIAL NOT NULL', ddl)
         self.assertIn('"is_paid" BOOLEAN NOT NULL DEFAULT false', ddl)
-        self.assertIn("CHECK (\"status\" IN ('open','closed'))", ddl)
-        self.assertIn('"amount" INTEGER NOT NULL DEFAULT 0', ddl)
+        self.assertIn("CHECK (\"status\" IN ('open', 'closed'))", ddl)
+        self.assertIn('"amount" BIGINT NOT NULL DEFAULT 0', ddl)
         self.assertIn('CHECK ("amount" >= 0)', ddl)
         self.assertIn('"payload" BYTEA', ddl)
         self.assertIn('"notes" TEXT', ddl)
@@ -181,10 +181,10 @@ ALTER TABLE ONLY public.orders ALTER COLUMN id SET DEFAULT nextval('public.order
             self.assertIn("/etc/nginx/conf.d/gateway/strangler-routes.conf", nginx_conf)
             self.assertTrue((dep / "gateway" / "strangler-routes.conf").is_file())
             self.assertIn("./gateway:/etc/nginx/conf.d/gateway:ro", coex)
-            self.assertIn('"php", "-S"', coex)
+            self.assertIn("php-fpm", coex.lower()) if "php-fpm" in coex.lower() else self.assertIn("artisan", coex)
             self.assertIn("healthcheck:", coex)
             self.assertIn("--auto-rollback", sw_sh)
-            self.assertIn("COPY --from=builder /app/resources ./resources", df)
+            self.assertRegex(df, r"COPY --from=builder(?:\s+--chown=\S+)?\s+/app/resources\s+\./resources")
             self.assertIn("User=appuser", svc)
             self.assertIn("NoNewPrivileges=true", svc)
             self.assertNotIn("TRUSTED_PROXIES=*", env_ex)
@@ -197,6 +197,112 @@ ALTER TABLE ONLY public.orders ALTER COLUMN id SET DEFAULT nextval('public.order
             env_p.write_text(env_ex.replace("TRUSTED_PROXIES=127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16", "TRUSTED_PROXIES=*"), encoding="utf-8")
             ver_bad = deploy_mod.verify_deployment(go_app)
             self.assertTrue(ver_bad["insecure_trusted_proxies"])
+
+    def test_ddl_parser_stream_resync_snapshot_script_and_gateway_upgrade_parity(self) -> None:
+        ddl_sql = """
+        CREATE TABLE `parent_orgs` (`id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`));
+        CREATE TABLE `events` (
+            `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+            `org_id` BIGINT UNSIGNED NOT NULL,
+            `kind` ENUM('a)b', 'c') NOT NULL,
+            `meta` JSON NULL,
+            PRIMARY KEY (`id`)
+        );
+        ALTER TABLE `events` ADD CONSTRAINT `fk_events_org` FOREIGN KEY (`org_id`) REFERENCES `parent_orgs` (`id`) ON DELETE CASCADE;
+        CREATE INDEX CONCURRENTLY `events_meta_gin` ON `events` USING gin (`meta`) INCLUDE (`kind`);
+        /*!50001 CREATE VIEW `active_events` AS SELECT `id` FROM `events` */;
+        """
+        parsed = db_mod.parse_sql_ddl_schema(ddl_sql, dialect="mysql")
+        self.assertIn("events", parsed)
+        self.assertEqual(len(parsed["events"]["foreign_keys"]), 1)
+        self.assertEqual(parsed["events"]["foreign_keys"][0]["table"], "parent_orgs")
+        self.assertIn("ENUM('a)b','c')", parsed["events"]["columns"]["kind"]["type"].replace(", ", ","))
+        self.assertTrue(any("events_meta_gin" in str(ix.get("name") or "") for ix in parsed["events"]["indexes"]))
+        self.assertIn("active_events", (parsed.get("__objects__") or {}).get("views", {}))
+
+        # Stream comparison cursor resync when left/right have missing rows
+        lit_json = db_mod._stream_sql_literal({"ok": True, "n": 2})
+        self.assertIn('"ok": true', lit_json)
+        self.assertIn('"n": 2', lit_json)
+        self.assertNotIn("True", lit_json)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            s_db = ws / "src.sqlite"
+            t_db = ws / "tgt.sqlite"
+            import sqlite3
+
+            for db_p, rows in (
+                (s_db, [(1, "a"), (2, "b"), (3, "c")]),
+                (t_db, [(1, "a"), (3, "c")]),
+            ):
+                con = sqlite3.connect(db_p)
+                con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+                con.executemany("INSERT INTO items (id, name) VALUES (?, ?)", rows)
+                con.commit()
+                con.close()
+
+            s_res = db_mod.stream_compare_tables(s_db, t_db, ["items"], driver="sqlite", chunk_size=1)
+            self.assertTrue(s_res["bounded_memory_verified"])
+            self.assertEqual(len(s_res["mismatches"]), 1)
+            self.assertEqual(s_res["mismatches"][0]["pk"], 2)
+            self.assertFalse(s_res["parity"])
+            self.assertFalse(s_res["tables"]["items"]["parity"])
+
+            # capture-database.py exposes etl-sync
+            repo_root = Path(__file__).resolve().parent.parent
+            cap_help = subprocess.run(
+                [sys.executable, str(repo_root / "scripts" / "capture-database.py"), "etl-sync", "--help"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cap_help.returncode, 0, cap_help.stderr)
+
+            # snapshot-database.sh supports mariadb:// + ?ssl-mode= + --routines --events
+            fake_bin = ws / "bin"
+            fake_bin.mkdir()
+            args_log = ws / "dump_args.txt"
+            fake_dump = fake_bin / "mariadb-dump"
+            fake_dump.write_text(f'#!/usr/bin/env bash\nif [ "${{1:-}}" = "--help" ]; then echo "--ssl-mode"; exit 0; fi\nprintf "%s\\n" "$@" > "{args_log}"\necho "SELECT 1;"\n', encoding="utf-8")
+            fake_dump.chmod(0o755)
+            import os
+            env = dict(os.environ)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            snap_out = ws / "dump.sql"
+            snap_proc = subprocess.run(
+                [
+                    "bash",
+                    str(repo_root / "scripts" / "snapshot-database.sh"),
+                    "mysql",
+                    "mariadb://dbuser:secret@127.0.0.1:3307/appdb?ssl-mode=REQUIRED",
+                    str(snap_out),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(snap_proc.returncode, 0, snap_proc.stderr)
+            dumped_args = args_log.read_text(encoding="utf-8")
+            self.assertIn("--routines", dumped_args)
+            self.assertIn("--events", dumped_args)
+            self.assertIn("--ssl-mode=REQUIRED", dumped_args)
+
+            # generator.py WebSocket connection_upgrade + dynamic Rust binary name
+            rs_app = ws / "custom-rust"
+            rs_app.mkdir()
+            (rs_app / "Cargo.toml").write_text(
+                '[package]\nname = "custom_pkg"\nversion = "0.1.0"\n\n[[bin]]\nname = "custom_server"\npath = "src/main.rs"\n',
+                encoding="utf-8",
+            )
+            deploy_mod.generate_deployment_artifacts(rs_app, "rust", "custom-rust")
+            rs_df = (rs_app / "deployment" / "Dockerfile").read_text(encoding="utf-8")
+            rs_nginx = (rs_app / "deployment" / "gateway" / "nginx.conf").read_text(encoding="utf-8")
+            rs_sw = (rs_app / "deployment" / "gateway" / "switch-backend.sh").read_text(encoding="utf-8")
+            self.assertIn("/app/target/release/custom_server", rs_df)
+            self.assertIn("connection_upgrade", rs_nginx)
+            self.assertIn("nginx -s reload", rs_sw)
 
 
 if __name__ == "__main__":

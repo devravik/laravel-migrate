@@ -331,7 +331,7 @@ class TestPlannerAdaptersAndDeploymentPipeline(unittest.TestCase):
             self.assertIn("cargo test", ci_text)
             self.assertIn("FROM rust:1.87-bookworm", dockerfile_text)
             self.assertIn("AS frontend", dockerfile_text)
-            self.assertIn("COPY --from=builder /app/resources ./resources", dockerfile_text)
+            self.assertRegex(dockerfile_text, r"COPY --from=builder(?:\s+--chown=\S+)?\s+/app/resources\s+\./resources")
             self.assertNotIn("- production.env.example", compose_text)
             self.assertIn("- .env", compose_text)
 

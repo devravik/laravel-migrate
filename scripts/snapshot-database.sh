@@ -48,17 +48,25 @@ case "${DRIVER}" in
     TMP_OUT=""
     ;;
   mysql)
-    command -v mysqldump >/dev/null 2>&1 || { echo "mysqldump not installed" >&2; exit 1; }
+    if [[ "${SOURCE}" == mariadb://* ]]; then
+      DUMP_BIN="$(command -v mariadb-dump || command -v mysqldump || true)"
+    else
+      DUMP_BIN="$(command -v mysqldump || command -v mariadb-dump || true)"
+    fi
+    [ -n "${DUMP_BIN}" ] || { echo "mysqldump or mariadb-dump not installed" >&2; exit 1; }
     TMP_OUT="$(mktemp "${OUT_DIR}/.snapshot.XXXXXX")"
-    if [[ "${SOURCE}" == mysql://* ]]; then
+    if [[ "${SOURCE}" == mysql://* || "${SOURCE}" == mariadb://* ]]; then
       eval "$(python3 -c '
 import shlex, sys, urllib.parse
 u = urllib.parse.urlparse(sys.argv[1])
+qs = urllib.parse.parse_qs(u.query or "")
+ssl_mode = (qs.get("ssl-mode") or qs.get("ssl_mode") or [""])[0]
 print("MYSQL_HOST=" + shlex.quote(u.hostname or "127.0.0.1"))
 print("MYSQL_PORT=" + shlex.quote(str(u.port or 3306)))
 print("MYSQL_USER=" + shlex.quote(urllib.parse.unquote(u.username or "root")))
 print("MYSQL_PASS=" + shlex.quote(urllib.parse.unquote(u.password or "")))
 print("MYSQL_DB=" + shlex.quote(u.path.lstrip("/")))
+print("MYSQL_SSL_MODE=" + shlex.quote(ssl_mode))
 ' "${SOURCE}")"
       EXTRA_ARGS=()
       if [ -n "${MYSQL_PASS}" ]; then
@@ -73,10 +81,19 @@ with open(cnf_path, "w", encoding="utf-8") as fh:
 ' "${MY_CNF}" "${MYSQL_PASS}"
         EXTRA_ARGS+=("--defaults-extra-file=${MY_CNF}")
       fi
-      mysqldump "${EXTRA_ARGS[@]}" --single-transaction --no-data --skip-comments \
+      if [ -n "${MYSQL_SSL_MODE}" ]; then
+        if "${DUMP_BIN}" --help 2>&1 | grep -q -- '--ssl-mode'; then
+          EXTRA_ARGS+=("--ssl-mode=${MYSQL_SSL_MODE}")
+        elif [[ "${MYSQL_SSL_MODE^^}" == "DISABLED" ]]; then
+          EXTRA_ARGS+=("--skip-ssl")
+        else
+          EXTRA_ARGS+=("--ssl")
+        fi
+      fi
+      "${DUMP_BIN}" "${EXTRA_ARGS[@]}" --single-transaction --no-data --routines --events --skip-comments \
         --host="${MYSQL_HOST}" --port="${MYSQL_PORT}" --user="${MYSQL_USER}" "${MYSQL_DB}" > "${TMP_OUT}"
     else
-      mysqldump --single-transaction --no-data --skip-comments "${SOURCE}" > "${TMP_OUT}"
+      "${DUMP_BIN}" --single-transaction --no-data --routines --events --skip-comments "${SOURCE}" > "${TMP_OUT}"
     fi
     mv "${TMP_OUT}" "${OUTPUT}"
     TMP_OUT=""

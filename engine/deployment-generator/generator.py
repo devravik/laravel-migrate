@@ -17,6 +17,10 @@ import subprocess
 import sys
 import tempfile
 import time
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,7 +48,136 @@ REQUIRED_DEPLOYMENT_FILES = (
 SECRET_KEY_RE = re.compile(r"(KEY|SECRET|PASSWORD|PASS|TOKEN|CREDENTIAL|PRIVATE)", re.IGNORECASE)
 
 
-def _detect_toolchain_and_assets(target_dir: Path, kind: str, workspace: Path | None = None) -> dict[str, Any]:
+def _parse_toml_dict(path: Path) -> dict[str, Any]:
+    """Parse a TOML file into a dict using stdlib tomllib with a minimal fallback."""
+    if not path.is_file():
+        return {}
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    if tomllib is not None:
+        try:
+            loaded = tomllib.loads(raw)
+            return loaded if isinstance(loaded, dict) else {}
+        except Exception:
+            return {}
+    pkg_m = re.search(r'(?ms)^\[package\]\s+.*?^\s*name\s*=\s*["\']([^"\']+)["\']', raw)
+    return {"package": {"name": pkg_m.group(1)}} if pkg_m else {}
+
+
+def _detect_rust_cargo_info(target_dir: Path, app_name: str) -> dict[str, Any]:
+    """Detect Rust binary name, workspace layout, and offline sqlx cache from Cargo manifests."""
+    cargo_path = target_dir / "Cargo.toml"
+    data = _parse_toml_dict(cargo_path)
+    is_workspace = isinstance(data.get("workspace"), dict)
+    has_sqlx = (target_dir / ".sqlx").is_dir()
+
+    def _pick_bin_name(cargo_data: dict[str, Any]) -> str | None:
+        bins = cargo_data.get("bin")
+        if isinstance(bins, list):
+            names = [str(b.get("name") or "").strip() for b in bins if isinstance(b, dict) and b.get("name")]
+            if app_name in names:
+                return app_name
+            if names:
+                return names[0]
+        pkg = cargo_data.get("package")
+        if isinstance(pkg, dict) and pkg.get("name"):
+            return str(pkg["name"]).strip()
+        return None
+
+    bin_name = _pick_bin_name(data)
+    if not bin_name and is_workspace:
+        members = (data.get("workspace") or {}).get("members") or []
+        candidate_bins: list[str] = []
+        for pattern in members:
+            for member_dir in sorted(target_dir.glob(str(pattern))):
+                m_cargo = member_dir / "Cargo.toml"
+                if not m_cargo.is_file():
+                    continue
+                m_data = _parse_toml_dict(m_cargo)
+                m_name = _pick_bin_name(m_data)
+                if m_name and (isinstance(m_data.get("bin"), list) or (member_dir / "src" / "main.rs").is_file()):
+                    candidate_bins.append(m_name)
+                if (member_dir / ".sqlx").is_dir():
+                    has_sqlx = True
+        if app_name in candidate_bins:
+            bin_name = app_name
+        elif candidate_bins:
+            bin_name = candidate_bins[0]
+
+    rust_version = None
+    pkg_tbl = data.get("package")
+    if isinstance(pkg_tbl, dict) and pkg_tbl.get("rust-version"):
+        rust_version = str(pkg_tbl["rust-version"]).strip()
+
+    return {
+        "rust_bin_name": bin_name or app_name,
+        "rust_is_workspace": is_workspace,
+        "rust_has_sqlx": has_sqlx,
+        "cargo_rust_version": rust_version,
+    }
+
+
+def _has_go_main_pkg(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    for go_f in directory.glob("*.go"):
+        if go_f.is_file() and re.search(r"^\s*package\s+main\b", go_f.read_text(encoding="utf-8", errors="replace"), re.MULTILINE):
+            return True
+    return False
+
+
+def _detect_go_build_target(target_dir: Path, app_name: str) -> tuple[str, bool]:
+    """Determine Go main package build target ('.' vs './cmd/<service>') without failing on non-cmd layouts."""
+    if _has_go_main_pkg(target_dir):
+        return ".", True
+    cmd_dir = target_dir / "cmd"
+    if cmd_dir.is_dir():
+        if _has_go_main_pkg(cmd_dir):
+            return "./cmd", True
+        main_subs = [sub.name for sub in sorted(cmd_dir.iterdir()) if sub.is_dir() and _has_go_main_pkg(sub)]
+        if main_subs:
+            for preferred in (app_name, "server", "app", "api", "web"):
+                if preferred in main_subs:
+                    return f"./cmd/{preferred}", True
+            return f"./cmd/{main_subs[0]}", True
+        if any(cmd_dir.rglob("*.go")):
+            return "./cmd/...", True
+    return ".", False
+
+
+def _detect_scheduler_command(target_dir: Path, kind: str, workspace: Path | None = None) -> str:
+    """Detect whether the target implements 'schedule:work' or 'schedule:run'."""
+    ext = ".go" if kind == "go" else ".rs"
+    found_work = False
+    found_run = False
+    for path in target_dir.rglob(f"*{ext}"):
+        if not path.is_file() or any(part in ("vendor", "target", ".git", "node_modules") for part in path.parts):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "schedule:work" in text:
+            found_work = True
+        if "schedule:run" in text:
+            found_run = True
+    if found_work:
+        return "schedule:work"
+    if found_run:
+        return "schedule:run"
+    if workspace is not None:
+        fi_dir = workspace / ".laravel-migrate" / "framework-intelligence" / kind
+        if fi_dir.is_dir():
+            for doc in fi_dir.rglob("*"):
+                if doc.is_file() and doc.suffix in (".md", ".json"):
+                    txt = doc.read_text(encoding="utf-8", errors="replace")
+                    if "schedule:run" in txt and "schedule:work" not in txt:
+                        return "schedule:run"
+    return "schedule:work"
+
+
+def _detect_toolchain_and_assets(
+    target_dir: Path,
+    kind: str,
+    workspace: Path | None = None,
+    app_name: str = "app",
+) -> dict[str, Any]:
     """Inspect target manifests & framework intelligence cleanly instead of silently assuming fallback defaults."""
     go_version = "1.25"
     rust_version = "1.85"
@@ -68,6 +201,12 @@ def _detect_toolchain_and_assets(target_dir: Path, kind: str, workspace: Path | 
         except (OSError, json.JSONDecodeError):
             fi_lang_ver = None
 
+    cargo_info = {
+        "rust_bin_name": app_name,
+        "rust_is_workspace": False,
+        "rust_has_sqlx": False,
+        "cargo_rust_version": None,
+    }
     if kind == "go":
         go_mod = target_dir / "go.mod"
         if go_mod.is_file():
@@ -86,12 +225,10 @@ def _detect_toolchain_and_assets(target_dir: Path, kind: str, workspace: Path | 
                     rust_version = m.group(1)
                     rust_source = rt_file.name
                     break
-        cargo = target_dir / "Cargo.toml"
-        if rust_source == "fallback_default" and cargo.is_file():
-            m = re.search(r'rust-version\s*=\s*["\'](\d+\.\d+(?:\.\d+)?)["\']', cargo.read_text(encoding="utf-8", errors="replace"))
-            if m:
-                rust_version = m.group(1)
-                rust_source = "Cargo.toml"
+        cargo_info = _detect_rust_cargo_info(target_dir, app_name=app_name)
+        if rust_source == "fallback_default" and cargo_info.get("cargo_rust_version"):
+            rust_version = str(cargo_info["cargo_rust_version"])
+            rust_source = "Cargo.toml"
         if rust_source == "fallback_default" and fi_lang_ver:
             rust_version = str(fi_lang_ver)
             rust_source = "framework_intelligence"
@@ -129,6 +266,8 @@ def _detect_toolchain_and_assets(target_dir: Path, kind: str, workspace: Path | 
         if "mattn/go-sqlite3" in gomod_text or "CGO_ENABLED=1" in gomod_text:
             cgo_enabled = "1"
 
+    go_build_target, go_source_detected = _detect_go_build_target(target_dir, app_name) if kind == "go" else (".", False)
+    scheduler_command = _detect_scheduler_command(target_dir, kind, workspace=workspace)
     runtime_dirs = [d for d in ("resources", "database", "config", "public") if (target_dir / d).is_dir()]
     active_src = go_source if kind == "go" else rust_source
     return {
@@ -142,6 +281,12 @@ def _detect_toolchain_and_assets(target_dir: Path, kind: str, workspace: Path | 
         "pkg_install": pkg_install,
         "pkg_build": pkg_build,
         "cgo_enabled": cgo_enabled,
+        "go_build_target": go_build_target,
+        "go_source_detected": go_source_detected,
+        "rust_bin_name": cargo_info["rust_bin_name"],
+        "rust_is_workspace": cargo_info["rust_is_workspace"],
+        "rust_has_sqlx": cargo_info["rust_has_sqlx"],
+        "scheduler_command": scheduler_command,
         "runtime_dirs": runtime_dirs,
     }
 
@@ -161,6 +306,11 @@ def _render_dockerfile(
         "pkg_install": "RUN npm ci\n",
         "pkg_build": "RUN npm run build\n",
         "cgo_enabled": "0",
+        "go_build_target": ".",
+        "go_source_detected": True,
+        "rust_bin_name": app_name,
+        "rust_is_workspace": False,
+        "rust_has_sqlx": False,
         "runtime_dirs": [],
     }
     asset_stage = ""
@@ -177,6 +327,8 @@ def _render_dockerfile(
         )
         copy_vite = "COPY --from=frontend /app/public/build ./public/build\n"
 
+    runtime_dirs = list(tc.get("runtime_dirs") or ())
+
     if kind == "go":
         cgo = tc.get("cgo_enabled", "0")
         cgo_builder_setup = (
@@ -186,12 +338,26 @@ def _render_dockerfile(
         )
         runtime_base = (
             "FROM debian:bookworm-slim\n"
-            "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* && groupadd -r -g 10001 app && useradd -r -u 10001 -g app -d /app app\n"
+            "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libsqlite3-0 tzdata && rm -rf /var/lib/apt/lists/* && groupadd -r -g 10001 app && useradd -r -u 10001 -g app -d /app app\n"
             if cgo == "1"
             else "FROM gcr.io/distroless/base-debian12:nonroot\n"
         )
         user_directive = "USER 10001:10001\n" if cgo == "1" else "USER nonroot:nonroot\n"
-        copy_go_dirs = "".join(f"COPY --from=builder /app/{d} ./{d}\n" for d in tc.get("runtime_dirs") or ())
+        chown_flag = "--chown=10001:10001 " if cgo == "1" else "--chown=65532:65532 "
+        copy_go_dirs = "".join(f"COPY --from=builder {chown_flag}/app/{d} ./{d}\n" for d in runtime_dirs)
+        writable_dirs_copy = f"COPY --from=builder {chown_flag}/app/storage ./storage\n"
+        if "database" not in runtime_dirs:
+            writable_dirs_copy += f"COPY --from=builder {chown_flag}/app/database ./database\n"
+
+        go_target = str(tc.get("go_build_target") or ".")
+        if tc.get("go_source_detected", True):
+            go_build_cmd = f"RUN CGO_ENABLED={cgo} go build -o /out/{app_name} {go_target}\n"
+        else:
+            go_build_cmd = (
+                f'RUN target="."; if [ -d cmd ] && ! grep -ql "^package main" *.go 2>/dev/null; then target="./cmd/..."; fi; '
+                f'CGO_ENABLED={cgo} go build -o /out/{app_name} "$target"\n'
+            )
+
         return (
             asset_stage
             + f"FROM golang:{tc['go_version']}-bookworm AS builder\n"
@@ -200,34 +366,44 @@ def _render_dockerfile(
             + "COPY go.mod go.sum* ./\n"
             "RUN go mod download\n"
             "COPY . .\n"
-            f"RUN CGO_ENABLED={cgo} go build -o /out/{app_name} .\n\n"
+            "RUN mkdir -p /app/storage /app/database\n"
+            + go_build_cmd
+            + "\n"
             + runtime_base
             + "WORKDIR /app\n"
             f"COPY --from=builder /out/{app_name} /usr/local/bin/{app_name}\n"
             + copy_go_dirs
+            + writable_dirs_copy
             + copy_vite
             + user_directive
             + "EXPOSE 8080\n"
             f'ENTRYPOINT ["/usr/local/bin/{app_name}"]\n'
         )
 
-    copy_dirs = "".join(f"COPY {d} ./{d}\n" for d in tc.get("runtime_dirs") or ())
-    copy_runtime_dirs = "".join(f"COPY --from=builder /app/{d} ./{d}\n" for d in tc.get("runtime_dirs") or ())
+    rust_bin = str(tc.get("rust_bin_name") or app_name)
+    is_workspace = bool(tc.get("rust_is_workspace"))
+    has_sqlx = bool(tc.get("rust_has_sqlx"))
+    sqlx_env = "ENV SQLX_OFFLINE=true\n" if has_sqlx else ""
+    cargo_build_cmd = f"RUN cargo build --release --bin {rust_bin}\n" if is_workspace else "RUN cargo build --release\n"
+    copy_builder_vite = "COPY --from=frontend /app/public/build ./public/build\n" if copy_vite else ""
+    copy_runtime_dirs = "".join(f"COPY --from=builder --chown=10001:10001 /app/{d} ./{d}\n" for d in runtime_dirs)
     return (
         asset_stage
         + f"FROM rust:{tc['rust_version']}-bookworm AS builder\n"
         "WORKDIR /app\n"
-        "COPY Cargo.toml Cargo.lock* ./\n"
-        "COPY src ./src\n"
-        + copy_dirs
-        + "RUN cargo build --release\n\n"
+        "COPY . .\n"
+        + copy_builder_vite
+        + sqlx_env
+        + cargo_build_cmd
+        + "\n"
         "FROM debian:bookworm-slim\n"
-        "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* && groupadd -r -g 10001 app && useradd -r -u 10001 -g app -d /app app\n"
+        "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libpq5 libssl3 libsqlite3-0 tzdata && rm -rf /var/lib/apt/lists/* && groupadd -r -g 10001 app && useradd -r -u 10001 -g app -d /app app\n"
         "WORKDIR /app\n"
-        f"COPY --from=builder /app/target/release/{app_name} /usr/local/bin/{app_name}\n"
+        f"COPY --from=builder /app/target/release/{rust_bin} /usr/local/bin/{app_name}\n"
         + copy_runtime_dirs
         + copy_vite
-        + "USER 10001:10001\n"
+        + "RUN mkdir -p /app/storage /app/storage/logs /app/storage/framework /app/database && chown -R 10001:10001 /app\n"
+        "USER 10001:10001\n"
         "EXPOSE 8080\n"
         f'ENTRYPOINT ["/usr/local/bin/{app_name}"]\n'
     )
@@ -251,8 +427,17 @@ def _render_dockerignore() -> str:
         "*.p12\n"
         "storage/logs/\n"
         "node_modules/\n"
+        "target/\n"
         "vendor/\n"
     )
+
+
+def _format_queue_names(queues: list[str] | None) -> str:
+    if not queues:
+        return ""
+    ordered = [str(q).strip() for q in queues if str(q).strip() and str(q).strip() != "default"]
+    ordered.append("default")
+    return ",".join(dict.fromkeys(ordered))
 
 
 def _render_compose(
@@ -261,6 +446,9 @@ def _render_compose(
     needs_redis: bool = True,
     needs_worker: bool = True,
     needs_scheduler: bool = True,
+    queues: list[str] | None = None,
+    scheduler_command: str = "schedule:work",
+    has_shell: bool = True,
 ) -> str:
     db_service = ""
     depends_blocks: list[str] = []
@@ -313,6 +501,12 @@ def _render_compose(
         if needs_redis
         else ""
     )
+    queue_csv = _format_queue_names(queues)
+    worker_cmd_yaml = (
+        f'    command: ["queue:work", "--queue={queue_csv}"]\n'
+        if queue_csv
+        else '    command: ["queue:work"]\n'
+    )
     worker_service = (
         "  worker:\n"
         "    build:\n"
@@ -321,11 +515,18 @@ def _render_compose(
         "    env_file:\n"
         "      - .env\n"
         + depends_yaml
-        + '    command: ["queue:work"]\n'
-        "    stop_grace_period: 60s\n"
+        + worker_cmd_yaml
+        + "    stop_grace_period: 60s\n"
         if needs_worker
         else ""
     )
+    if scheduler_command == "schedule:run" and has_shell:
+        scheduler_cmd_yaml = (
+            '    entrypoint: ["/bin/sh", "-c"]\n'
+            f'    command: ["trap \'exit 0\' TERM INT; while true; do /usr/local/bin/{app_name} schedule:run; sleep 60 & wait \\$!; done"]\n'
+        )
+    else:
+        scheduler_cmd_yaml = f'    command: ["{scheduler_command}"]\n'
     scheduler_service = (
         "  scheduler:\n"
         "    build:\n"
@@ -334,8 +535,8 @@ def _render_compose(
         "    env_file:\n"
         "      - .env\n"
         + depends_yaml
-        + '    command: ["schedule:work"]\n'
-        "    stop_grace_period: 30s\n"
+        + scheduler_cmd_yaml
+        + "    stop_grace_period: 30s\n"
         if needs_scheduler
         else ""
     )
@@ -376,8 +577,25 @@ def _render_env_example(
     has_webhooks: bool = False,
     app_timezone: str = "UTC",
     cors_origins: list[str] | None = None,
+    app_name: str = "app",
+    env_metadata: dict[str, str] | None = None,
+    config_policies: dict[str, Any] | None = None,
+    has_sanctum: bool = False,
+    has_vite: bool = False,
+    needs_redis: bool = True,
 ) -> str:
+    env_meta = {str(k): str(v) for k, v in (env_metadata or {}).items() if v is not None}
+    cfg = config_policies or {}
+    session_cfg = cfg.get("session_config") or {}
+    cache_cfg = cfg.get("cache_config") or {}
+    mail_cfg = cfg.get("mail_config") or {}
+    bcast_cfg = cfg.get("broadcasting_config") or {}
+
+    raw_app_name = env_meta.get("APP_NAME") or app_name or "app"
+    slug = re.sub(r"[^a-z0-9]+", "_", raw_app_name.lower()).strip("_") or "app"
+
     extra_keys: set[str] = {
+        "APP_NAME",
         "APP_ENV",
         "APP_KEY",
         "APP_PREVIOUS_KEYS",
@@ -406,48 +624,56 @@ def _render_env_example(
         extra_keys.update({"BROADCAST_CONNECTION", "REVERB_APP_KEY", "REVERB_APP_SECRET"})
     if has_webhooks:
         extra_keys.add("WEBHOOK_SIGNING_SECRET")
-    if cors_origins:
+    if cors_origins or cfg.get("cors_configured"):
         extra_keys.add("CORS_ALLOWED_ORIGINS")
-    keys = sorted(set(env_keys) | extra_keys)
+    if has_sanctum or cfg.get("sanctum_stateful_configured"):
+        extra_keys.add("SANCTUM_STATEFUL_DOMAINS")
+    if has_vite:
+        extra_keys.add("VITE_APP_NAME")
+    if session_cfg.get("lifetime"):
+        extra_keys.add("SESSION_LIFETIME")
+
+    keys = sorted(set(env_keys) | set(env_meta.keys()) | extra_keys)
     lines: list[str] = ["# Production environment contract (populate via secret manager; never commit real secrets)"]
     default_db_port = "3306" if db_driver in ("mysql", "mariadb") else ("5432" if db_driver in ("pgsql", "postgres", "postgresql") else "")
+    defaults: dict[str, str] = {
+        "APP_NAME": raw_app_name,
+        "APP_ENV": "production",
+        "APP_PORT": env_meta.get("APP_PORT") or "8080",
+        "APP_TIMEZONE": app_timezone or env_meta.get("APP_TIMEZONE") or "UTC",
+        "TRUSTED_PROXIES": (
+            env_meta["TRUSTED_PROXIES"]
+            if env_meta.get("TRUSTED_PROXIES") and env_meta.get("TRUSTED_PROXIES") != "*"
+            else "127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+        ),
+        "APP_CIPHER": env_meta.get("APP_CIPHER") or "AES-256-CBC",
+        "REDIS_PREFIX": env_meta.get("REDIS_PREFIX") or f"{slug}_database_",
+        "CACHE_PREFIX": env_meta.get("CACHE_PREFIX") or f"{slug}_cache_",
+        "CACHE_STORE": env_meta.get("CACHE_STORE") or str(cache_cfg.get("default") or ("redis" if needs_redis else "database")),
+        "SESSION_DRIVER": env_meta.get("SESSION_DRIVER") or str(session_cfg.get("driver") or ("redis" if needs_redis else "database")),
+        "SESSION_COOKIE": env_meta.get("SESSION_COOKIE") or f"{slug}_session",
+        "SESSION_LIFETIME": env_meta.get("SESSION_LIFETIME") or str(session_cfg.get("lifetime") or "120"),
+        "QUEUE_CONNECTION": env_meta.get("QUEUE_CONNECTION") or ("redis" if needs_redis else "database"),
+        "BROADCAST_CONNECTION": env_meta.get("BROADCAST_CONNECTION") or str(bcast_cfg.get("default") or "reverb"),
+        "MAIL_MAILER": env_meta.get("MAIL_MAILER") or str(mail_cfg.get("default") or "smtp"),
+        "CORS_ALLOWED_ORIGINS": ",".join(str(o) for o in (cors_origins or [])) or env_meta.get("CORS_ALLOWED_ORIGINS", ""),
+        "SANCTUM_STATEFUL_DOMAINS": env_meta.get("SANCTUM_STATEFUL_DOMAINS") or "localhost,127.0.0.1",
+        "VITE_APP_NAME": env_meta.get("VITE_APP_NAME") or raw_app_name,
+        "DB_CONNECTION": db_driver,
+        "DB_HOST": "db" if db_driver != "sqlite" else "",
+        "DB_PORT": default_db_port,
+        "DB_DATABASE": env_meta.get("DB_DATABASE") or (f"database/{slug}.sqlite" if db_driver == "sqlite" else slug),
+        "DB_USERNAME": env_meta.get("DB_USERNAME") or ("" if db_driver == "sqlite" else slug),
+        "LOG_CHANNEL": "json",
+        "LOG_LEVEL": env_meta.get("LOG_LEVEL") or "info",
+    }
     for k in keys:
-        if k == "APP_ENV":
-            lines.append("APP_ENV=production")
-        elif k == "APP_PORT":
-            lines.append("APP_PORT=8080")
-        elif k == "APP_TIMEZONE":
-            lines.append(f"APP_TIMEZONE={app_timezone or 'UTC'}")
-        elif k == "TRUSTED_PROXIES":
-            lines.append("TRUSTED_PROXIES=127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16")
-        elif k == "APP_CIPHER":
-            lines.append("APP_CIPHER=AES-256-CBC")
-        elif k == "REDIS_PREFIX":
-            lines.append("REDIS_PREFIX=laravel_database_")
-        elif k == "CACHE_PREFIX":
-            lines.append("CACHE_PREFIX=laravel_cache_")
-        elif k == "SESSION_DRIVER":
-            lines.append("SESSION_DRIVER=redis")
-        elif k == "SESSION_COOKIE":
-            lines.append("SESSION_COOKIE=laravel_session")
-        elif k == "CORS_ALLOWED_ORIGINS":
-            lines.append(f"CORS_ALLOWED_ORIGINS={','.join(str(o) for o in (cors_origins or []))}")
-        elif k == "DB_CONNECTION":
-            lines.append(f"DB_CONNECTION={db_driver}")
-        elif k == "DB_HOST":
-            lines.append("DB_HOST=db" if db_driver != "sqlite" else "DB_HOST=")
-        elif k == "DB_PORT":
-            lines.append(f"DB_PORT={default_db_port}")
-        elif k == "DB_DATABASE":
-            lines.append("DB_DATABASE=app")
-        elif k == "DB_USERNAME":
-            lines.append("DB_USERNAME=app")
-        elif k == "LOG_CHANNEL":
-            lines.append("LOG_CHANNEL=json")
-        elif k == "LOG_LEVEL":
-            lines.append("LOG_LEVEL=info")
-        elif SECRET_KEY_RE.search(k):
+        if SECRET_KEY_RE.search(k):
             lines.append(f"{k}=")
+        elif k in defaults:
+            lines.append(f"{k}={defaults[k]}")
+        elif k in env_meta:
+            lines.append(f"{k}={env_meta[k]}")
         else:
             lines.append(f"{k}=")
     return "\n".join(lines) + "\n"
@@ -566,47 +792,204 @@ def _read_json_dict(path: Path | None) -> dict[str, Any] | None:
     return loaded if isinstance(loaded, dict) else None
 
 
+def _render_gateway_proxy_params() -> str:
+    return (
+        "proxy_pass http://$resolved_upstream;\n"
+        "proxy_http_version 1.1;\n"
+        "proxy_connect_timeout 5s;\n"
+        "proxy_read_timeout 60s;\n"
+        "proxy_next_upstream error timeout http_502 http_503;\n"
+        "proxy_set_header Host $http_host;\n"
+        "proxy_set_header X-Real-IP $remote_addr;\n"
+        "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
+        "proxy_set_header X-Forwarded-Proto $scheme;\n"
+        "proxy_set_header X-Forwarded-Host $http_host;\n"
+        "proxy_set_header X-Forwarded-Port $server_port;\n"
+        "proxy_set_header X-Forwarded-Prefix \"\";\n"
+        "proxy_set_header X-Request-Id $lm_request_id;\n"
+        "proxy_set_header Upgrade $http_upgrade;\n"
+        "proxy_set_header Connection $connection_upgrade;\n"
+        "proxy_buffering off;\n"
+    )
+
+
+def _render_gateway_tls_conf(
+    cert_path: str = "/etc/nginx/certs/server.crt",
+    key_path: str = "/etc/nginx/certs/server.key",
+) -> str:
+    return (
+        "# TLS termination server block with upstream header parity.\n"
+        "# Copy to tls-server.conf (or pass tls_cert/tls_key) once certificates are mounted.\n"
+        "server {\n"
+        "    listen 8443 ssl;\n"
+        "    http2 on;\n"
+        "    server_name _;\n"
+        "    resolver 127.0.0.11 valid=10s ipv6=off;\n"
+        "    client_max_body_size 50m;\n\n"
+        f"    ssl_certificate     {cert_path};\n"
+        f"    ssl_certificate_key {key_path};\n"
+        "    ssl_protocols       TLSv1.2 TLSv1.3;\n"
+        "    ssl_ciphers         HIGH:!aNULL:!MD5;\n"
+        '    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;\n\n'
+        "    include /etc/nginx/conf.d/gateway/active-backend.conf;\n"
+        "    include /etc/nginx/conf.d/gateway/strangler-routes.conf;\n"
+        "    set $resolved_backend $active_backend;\n"
+        '    if ($canary_backend != "") {\n'
+        "        set $resolved_backend $canary_backend;\n"
+        "    }\n"
+        '    if ($override_backend != "") {\n'
+        "        set $resolved_backend $override_backend;\n"
+        "    }\n\n"
+        "    location = /gateway/health {\n"
+        "        default_type application/json;\n"
+        "        return 200 '{\"gateway\":\"ok\",\"active_backend\":\"$active_backend\",\"resolved_backend\":\"$resolved_backend\"}';\n"
+        "    }\n\n"
+        "    location ^~ /build/ {\n"
+        "        root /var/www/public;\n"
+        "        try_files $uri @backend;\n"
+        "        access_log off;\n"
+        "        expires 1y;\n"
+        '        add_header Cache-Control "public, immutable";\n'
+        "    }\n\n"
+        "    location ^~ /assets/ {\n"
+        "        root /var/www/public;\n"
+        "        try_files $uri @backend;\n"
+        "        access_log off;\n"
+        "        expires 1y;\n"
+        '        add_header Cache-Control "public, immutable";\n'
+        "    }\n\n"
+        "    location ^~ /storage/ {\n"
+        "        root /var/www/public;\n"
+        "        try_files $uri @backend;\n"
+        "        access_log off;\n"
+        "        expires 7d;\n"
+        '        add_header Cache-Control "public";\n'
+        "    }\n\n"
+        "    location @backend {\n"
+        "        include /etc/nginx/conf.d/gateway/proxy-params.conf;\n"
+        "    }\n\n"
+        "    location / {\n"
+        "        include /etc/nginx/conf.d/gateway/proxy-params.conf;\n"
+        "    }\n"
+        "}\n"
+    )
+
+
 def _render_gateway_nginx_conf(
     app_name: str,
     php_upstream: str = "php:8000",
     go_upstream: str = "go:8080",
     rust_upstream: str = "rust:8080",
+    canary_weights: dict[str, int] | None = None,
+    trusted_proxy_cidrs: list[str] | None = None,
 ) -> str:
     """Render an Nginx coexistence gateway supporting atomic PHP <-> Go <-> Rust switching & strangler-fig canary."""
+    cidrs = trusted_proxy_cidrs or ["127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    real_ip_block = "".join(f"set_real_ip_from {c};\n" for c in cidrs) + (
+        "real_ip_header X-Forwarded-For;\n"
+        "real_ip_recursive on;\n\n"
+    )
+    geo_cidrs = "".join(f"    {c:<16}1;\n" for c in cidrs)
+    if "::1/128" not in cidrs:
+        geo_cidrs += "    ::1/128         1;\n"
+
+    backend_aliases = {
+        "php": "php_backend",
+        "php_backend": "php_backend",
+        "go": "go_backend",
+        "go_backend": "go_backend",
+        "rust": "rust_backend",
+        "rust_backend": "rust_backend",
+    }
+    canary_lines: list[str] = []
+    total_pct = 0
+    for raw_k, raw_pct in (canary_weights or {}).items():
+        b_name = backend_aliases.get(str(raw_k).strip().lower())
+        pct = int(raw_pct)
+        if b_name and pct > 0:
+            if total_pct + pct > 100:
+                pct = max(0, 100 - total_pct)
+            if pct > 0:
+                canary_lines.append(f"    {pct}% {b_name};")
+                total_pct += pct
+    canary_body = "\n".join(canary_lines + (["    *   \"\";"] if total_pct < 100 else []))
+    if not canary_body:
+        canary_body = '    * "";'
+
     return (
         f"# Atomic 3-Way Cutover Gateway for {app_name} (PHP <-> Go <-> Rust)\n"
-        "geo $lm_trusted_override {\n"
+        + real_ip_block
+        + "geo $lm_trusted_override {\n"
         "    default         0;\n"
-        "    127.0.0.1/32    1;\n"
-        "    10.0.0.0/8      1;\n"
-        "    172.16.0.0/12   1;\n"
-        "    192.168.0.0/16  1;\n"
-        "}\n\n"
+        + geo_cidrs
+        + "}\n\n"
         "map \"$lm_trusted_override:$http_x_backend_target\" $override_backend {\n"
         "    default     \"\";\n"
         "    \"1:php\"     php_backend;\n"
         "    \"1:go\"      go_backend;\n"
         "    \"1:rust\"    rust_backend;\n"
         "}\n\n"
-        "upstream php_backend  { server " + php_upstream + " max_fails=3 fail_timeout=10s; }\n"
-        "upstream go_backend   { server " + go_upstream + " max_fails=3 fail_timeout=10s; }\n"
-        "upstream rust_backend { server " + rust_upstream + " max_fails=3 fail_timeout=10s; }\n\n"
+        "map $http_upgrade $connection_upgrade {\n"
+        "    default upgrade;\n"
+        "    ''      close;\n"
+        "}\n\n"
+        "map $http_x_request_id $lm_request_id {\n"
+        "    default $http_x_request_id;\n"
+        "    \"\"      $request_id;\n"
+        "}\n\n"
+        "split_clients \"${remote_addr}${lm_request_id}\" $canary_backend {\n"
+        + canary_body
+        + "\n}\n\n"
+        "map $resolved_backend $resolved_upstream {\n"
+        f"    default       {php_upstream};\n"
+        f"    php_backend   {php_upstream};\n"
+        f"    go_backend    {go_upstream};\n"
+        f"    rust_backend  {rust_upstream};\n"
+        "}\n\n"
         "server {\n"
         "    listen 8080;\n"
         "    server_name _;\n"
+        "    resolver 127.0.0.11 valid=10s ipv6=off;\n"
         "    client_max_body_size 50m;\n\n"
         "    include /etc/nginx/conf.d/gateway/active-backend.conf;\n"
         "    include /etc/nginx/conf.d/gateway/strangler-routes.conf;\n"
         "    set $resolved_backend $active_backend;\n"
+        "    if ($canary_backend != \"\") {\n"
+        "        set $resolved_backend $canary_backend;\n"
+        "    }\n"
         "    if ($override_backend != \"\") {\n"
         "        set $resolved_backend $override_backend;\n"
         "    }\n\n"
         "    location = /gateway/health {\n"
         "        default_type application/json;\n"
-        "        return 200 '{\"gateway\":\"ok\",\"active_backend\":\"'\"$active_backend\"'\"}';\n"
+        "        return 200 '{\"gateway\":\"ok\",\"active_backend\":\"$active_backend\",\"resolved_backend\":\"$resolved_backend\"}';\n"
+        "    }\n\n"
+        "    location ^~ /build/ {\n"
+        "        root /var/www/public;\n"
+        "        try_files $uri @backend;\n"
+        "        access_log off;\n"
+        "        expires 1y;\n"
+        "        add_header Cache-Control \"public, immutable\";\n"
+        "    }\n\n"
+        "    location ^~ /assets/ {\n"
+        "        root /var/www/public;\n"
+        "        try_files $uri @backend;\n"
+        "        access_log off;\n"
+        "        expires 1y;\n"
+        "        add_header Cache-Control \"public, immutable\";\n"
+        "    }\n\n"
+        "    location ^~ /storage/ {\n"
+        "        root /var/www/public;\n"
+        "        try_files $uri @backend;\n"
+        "        access_log off;\n"
+        "        expires 7d;\n"
+        "        add_header Cache-Control \"public\";\n"
+        "    }\n\n"
+        "    location @backend {\n"
+        "        include /etc/nginx/conf.d/gateway/proxy-params.conf;\n"
         "    }\n\n"
         "    location / {\n"
-        "        proxy_pass http://$resolved_backend;\n"
+        "        proxy_pass http://$resolved_upstream;\n"
         "        proxy_http_version 1.1;\n"
         "        proxy_connect_timeout 5s;\n"
         "        proxy_read_timeout 60s;\n"
@@ -616,19 +999,22 @@ def _render_gateway_nginx_conf(
         "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
         "        proxy_set_header X-Forwarded-Proto $scheme;\n"
         "        proxy_set_header X-Forwarded-Host $http_host;\n"
+        "        proxy_set_header X-Forwarded-Port $server_port;\n"
         "        proxy_set_header X-Forwarded-Prefix \"\";\n"
+        "        proxy_set_header X-Request-Id $lm_request_id;\n"
         "        proxy_set_header Upgrade $http_upgrade;\n"
-        "        proxy_set_header Connection $http_connection;\n"
+        "        proxy_set_header Connection $connection_upgrade;\n"
         "        proxy_buffering off;\n"
         "    }\n"
-        "}\n"
+        "}\n\n"
+        "include /etc/nginx/conf.d/gateway/tls-*.conf;\n"
     )
 
 
 def _render_strangler_routes_conf() -> str:
     return (
         "# Optional per-prefix strangler-fig overrides included inside gateway server block.\n"
-        "# Example: location ^~ /api/v2/ { proxy_pass http://go_backend; }\n"
+        "# Example: location ^~ /api/v2/ { set $resolved_backend go_backend; proxy_pass http://$resolved_upstream; }\n"
     )
 
 
@@ -700,20 +1086,58 @@ EOF
 mv -f "$TMP_FILE" "$CONF_FILE"
 
 RELOADED="skipped"
-if [[ "$DRY_RUN" -eq 0 ]]; then
-  if command -v docker >/dev/null 2>&1 && docker compose -f "$SCRIPT_DIR/../docker-compose.coexistence.yml" ps --services --filter "status=running" 2>/dev/null | grep -qx gateway; then
-    docker compose -f "$SCRIPT_DIR/../docker-compose.coexistence.yml" exec -T gateway nginx -s reload >/dev/null 2>&1 && RELOADED="docker-gateway" || true
-  elif command -v nginx >/dev/null 2>&1; then
-    if nginx -t >/dev/null 2>&1; then
-      nginx -s reload >/dev/null 2>&1 && RELOADED="nginx" || true
+reload_gateway() {{
+  local compose_file="$SCRIPT_DIR/../docker-compose.coexistence.yml"
+  if command -v docker >/dev/null 2>&1 && [[ -f "$compose_file" ]] && docker compose -f "$compose_file" ps --services --filter "status=running" 2>/dev/null | grep -qx gateway; then
+    if docker compose -f "$compose_file" exec -T gateway nginx -t >&2 && docker compose -f "$compose_file" exec -T gateway nginx -s reload >&2; then
+      RELOADED="docker-gateway"
+      return 0
     fi
+    echo "Error: failed to reload docker gateway nginx" >&2
+    return 1
+  elif command -v nginx >/dev/null 2>&1; then
+    if nginx -t >&2 && nginx -s reload >&2; then
+      RELOADED="nginx"
+      return 0
+    fi
+    echo "Error: failed to reload nginx" >&2
+    return 1
+  elif [[ -n "${{NGINX_PID_FILE:-}}" && -f "${{NGINX_PID_FILE}}" ]]; then
+    if kill -HUP "$(cat "${{NGINX_PID_FILE}}")"; then
+      RELOADED="hup"
+      return 0
+    fi
+    echo "Error: failed to send HUP signal to nginx" >&2
+    return 1
+  fi
+  RELOADED="skipped"
+  return 0
+}}
+
+restore_previous_conf() {{
+  if [[ -n "$PREV_CONTENT" ]]; then
+    local rb_tmp="${{CONF_FILE}}.rb.$$"
+    printf '%s\n' "$PREV_CONTENT" > "$rb_tmp" && mv -f "$rb_tmp" "$CONF_FILE"
+  fi
+}}
+
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  if ! reload_gateway; then
+    if [[ "$AUTO_ROLLBACK" -eq 1 ]]; then
+      restore_previous_conf
+      reload_gateway || true
+    fi
+    echo "Gateway reload failed during switch to $TARGET" >&2
+    exit 1
   fi
   if [[ "$AUTO_ROLLBACK" -eq 1 && -n "$HEALTH_URL" ]]; then
     if ! curl -fsS --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; then
-      if [[ -n "$PREV_CONTENT" ]]; then
-        printf '%s\n' "$PREV_CONTENT" > "${{TMP_FILE}}" && mv -f "${{TMP_FILE}}" "$CONF_FILE"
+      restore_previous_conf
+      if ! reload_gateway; then
+        echo "Health check failed after switch AND rollback nginx reload failed for $CONF_FILE" >&2
+        exit 1
       fi
-      echo "Health check failed after switch; rolled back $CONF_FILE" >&2
+      echo "Health check failed after switch; rolled back $CONF_FILE and reloaded gateway ($RELOADED)" >&2
       exit 1
     fi
   fi
@@ -724,7 +1148,17 @@ printf '{{"app":"%s","switched_to":"%s","upstream":"%s","conf":"%s","reload":"%s
 """
 
 
-def _render_coexistence_compose(app_name: str, db_driver: str) -> str:
+def _render_coexistence_php_dockerfile() -> str:
+    return (
+        "FROM php:8.3-cli-alpine\n"
+        "COPY --from=mlocati/php-extension-installer:2 /usr/bin/install-php-extensions /usr/local/bin/\n"
+        "RUN install-php-extensions pdo_pgsql pdo_mysql pdo_sqlite redis pcntl opcache\n"
+        "WORKDIR /var/www/php\n"
+        "EXPOSE 8000\n"
+    )
+
+
+def _render_coexistence_compose(app_name: str, db_driver: str, kind: str = "go") -> str:
     if "mysql" in db_driver.lower():
         db_service = (
             "  db:\n"
@@ -740,7 +1174,7 @@ def _render_coexistence_compose(app_name: str, db_driver: str) -> str:
             "      timeout: 3s\n"
             "      retries: 10\n"
             "    ports:\n"
-            "      - \"3306:3306\"\n"
+            '      - "127.0.0.1:${DB_PORT:-3306}:3306"\n'
         )
     else:
         db_service = (
@@ -756,8 +1190,10 @@ def _render_coexistence_compose(app_name: str, db_driver: str) -> str:
             "      timeout: 3s\n"
             "      retries: 10\n"
             "    ports:\n"
-            "      - \"5432:5432\"\n"
+            '      - "127.0.0.1:${DB_PORT:-5432}:5432"\n'
         )
+    go_build_ctx = ".." if kind == "go" else f"${{GO_APP_DIR:-../{app_name}-go}}"
+    rust_build_ctx = ".." if kind == "rust" else f"${{RUST_APP_DIR:-../{app_name}-rust}}"
     return (
         f"# 3-Way Production Coexistence Stack for {app_name} (PHP <-> Go <-> Rust)\n"
         "services:\n"
@@ -770,37 +1206,44 @@ def _render_coexistence_compose(app_name: str, db_driver: str) -> str:
         "      timeout: 3s\n"
         "      retries: 10\n"
         "    ports:\n"
-        "      - \"6379:6379\"\n"
+        '      - "127.0.0.1:${REDIS_PORT:-6379}:6379"\n'
         "  php:\n"
-        "    image: php:8.3-cli-alpine\n"
+        f"    image: ${{PHP_IMAGE:-{app_name}-php:latest}}\n"
+        "    build:\n"
+        "      context: ..\n"
+        "      dockerfile: deployment/gateway/Dockerfile.php\n"
         "    working_dir: /var/www/php\n"
-        '    command: ["php", "-S", "0.0.0.0:8000", "-t", "public"]\n'
+        '    command: ["sh", "-c", "if [ -f artisan ]; then exec php artisan serve --host=0.0.0.0 --port=8000; else exec php -S 0.0.0.0:8000 -t public; fi"]\n'
         "    env_file: .env\n"
         "    volumes:\n"
         "      - ${PHP_APP_DIR:-../legacy-php}:/var/www/php\n"
-        "      - shared-storage:/var/www/storage\n"
+        "      - shared-storage:/var/www/php/storage\n"
         "    depends_on:\n"
         "      db:\n"
         "        condition: service_healthy\n"
         "      redis:\n"
         "        condition: service_healthy\n"
         "  go:\n"
+        f"    image: ${{GO_IMAGE:-{app_name}-go:latest}}\n"
         "    build:\n"
-        "      context: ..\n"
+        f"      context: {go_build_ctx}\n"
         "      dockerfile: deployment/Dockerfile\n"
         "    env_file: .env\n"
         "    volumes:\n"
-        "      - shared-storage:/var/www/storage\n"
+        "      - shared-storage:/app/storage\n"
         "    depends_on:\n"
         "      db:\n"
         "        condition: service_healthy\n"
         "      redis:\n"
         "        condition: service_healthy\n"
         "  rust:\n"
-        f"    image: {app_name}-rust:latest\n"
+        f"    image: ${{RUST_IMAGE:-{app_name}-rust:latest}}\n"
+        "    build:\n"
+        f"      context: {rust_build_ctx}\n"
+        "      dockerfile: deployment/Dockerfile\n"
         "    env_file: .env\n"
         "    volumes:\n"
-        "      - shared-storage:/var/www/storage\n"
+        "      - shared-storage:/app/storage\n"
         "    depends_on:\n"
         "      db:\n"
         "        condition: service_healthy\n"
@@ -809,10 +1252,11 @@ def _render_coexistence_compose(app_name: str, db_driver: str) -> str:
         "  gateway:\n"
         "    image: nginx:1.27-alpine\n"
         "    ports:\n"
-        "      - \"8080:8080\"\n"
+        '      - "${GATEWAY_PORT:-8080}:8080"\n'
         "    volumes:\n"
         "      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro\n"
         "      - ./gateway:/etc/nginx/conf.d/gateway:ro\n"
+        "      - shared-storage:/var/www/public/storage:ro\n"
         "    depends_on:\n"
         "      - php\n"
         "      - go\n"
@@ -829,6 +1273,9 @@ def generate_deployment_artifacts(
     audit_database_json: Path | None = None,
     force: bool = False,
     audit_inventory_json: Path | None = None,
+    canary_weights: dict[str, int] | None = None,
+    tls_cert: str | None = None,
+    tls_key: str | None = None,
 ) -> dict[str, Any]:
     """Generate deployment/ artifacts inside target_dir without clobbering existing files."""
     if kind not in ("go", "rust"):
@@ -836,9 +1283,11 @@ def generate_deployment_artifacts(
 
     db_driver = "pgsql"
     env_keys: list[str] = []
+    env_metadata: dict[str, str] = {}
     db_info = _read_json_dict(audit_database_json)
     if db_info is not None:
-        db_driver = str((db_info.get("env_metadata") or {}).get("DB_CONNECTION", "pgsql") or "pgsql")
+        env_metadata = {str(k): str(v) for k, v in (db_info.get("env_metadata") or {}).items() if v is not None}
+        db_driver = str(env_metadata.get("DB_CONNECTION", "pgsql") or "pgsql")
         env_keys = list(db_info.get("env_keys_present") or [])
 
     schedules: list[dict[str, Any]] = []
@@ -846,6 +1295,7 @@ def generate_deployment_artifacts(
     storage_disks: list[str] = []
     has_broadcast = False
     has_webhooks = False
+    has_sanctum = False
     inv = _read_json_dict(audit_inventory_json)
     if inv is not None:
         schedules = list(inv.get("schedules") or [])
@@ -860,8 +1310,11 @@ def generate_deployment_artifacts(
         has_broadcast = bool(inv.get("broadcast_channels"))
         wh = inv.get("webhooks") or {}
         has_webhooks = bool(wh.get("inbound_routes") or wh.get("signature_verification_files"))
+        auth_tok = ((inv.get("data_compatibility") or {}).get("auth_tokens")) or {}
+        has_sanctum = bool(auth_tok.get("sanctum_detected"))
 
-    queue_flag = f" --queue={','.join(queues)},default" if queues else ""
+    queue_csv = _format_queue_names(queues)
+    queue_flag = f" --queue={queue_csv}" if queue_csv else ""
     sched_comments = "".join(
         f"#   - {s.get('target')} ({', '.join(s.get('frequencies') or ['unspecified'])})\n"
         for s in schedules
@@ -872,7 +1325,7 @@ def generate_deployment_artifacts(
         else "# Schedule runner entrypoint\n"
     )
 
-    toolchain = _detect_toolchain_and_assets(target_dir.resolve(), kind)
+    toolchain = _detect_toolchain_and_assets(target_dir.resolve(), kind, app_name=app_name)
     has_vite = bool(((inv or {}).get("frontend_stack") or {}).get("uses_vite"))
     needs_worker = True if inv is None else bool(queues or inv.get("job_details"))
     needs_scheduler = True if inv is None else bool(schedules)
@@ -887,6 +1340,9 @@ def generate_deployment_artifacts(
     cors_pol = cfg_pol.get("cors_policy") or {}
     app_timezone = str(cfg_pol.get("app_timezone") or "UTC")
     cors_origins = [str(o) for o in (cors_pol.get("allowed_origins") or []) if str(o).strip()]
+    has_shell = kind == "rust" or toolchain.get("cgo_enabled") == "1"
+    scheduler_cmd = str(toolchain.get("scheduler_command") or "schedule:work")
+    effective_app_name = str((inv or {}).get("app_name") or env_metadata.get("APP_NAME") or app_name)
 
     root_dir = target_dir.resolve()
     dep_dir = root_dir / "deployment"
@@ -898,6 +1354,9 @@ def generate_deployment_artifacts(
             needs_redis=needs_redis,
             needs_worker=needs_worker,
             needs_scheduler=needs_scheduler,
+            queues=queues,
+            scheduler_command=scheduler_cmd,
+            has_shell=has_shell,
         ),
         "production.env.example": _render_env_example(
             env_keys,
@@ -907,6 +1366,12 @@ def generate_deployment_artifacts(
             has_webhooks=has_webhooks,
             app_timezone=app_timezone,
             cors_origins=cors_origins,
+            app_name=effective_app_name,
+            env_metadata=env_metadata,
+            config_policies=cfg_pol,
+            has_sanctum=has_sanctum,
+            has_vite=has_vite,
+            needs_redis=needs_redis,
         ),
         f"service/{app_name}.service": (
             "[Unit]\n"
@@ -927,14 +1392,28 @@ def generate_deployment_artifacts(
             "WantedBy=multi-user.target\n"
         ),
         "workers/worker.conf": (
-            f"# Queue worker invocation for {app_name}\n"
-            f"command=/usr/local/bin/{app_name} queue:work{queue_flag}\n"
-            "stop_signal=SIGTERM\n"
-            "stop_wait_secs=60\n"
+            f"; Supervisord configuration for {app_name} queue worker\n"
+            f"[program:{app_name}-worker]\n"
+            "process_name=%(program_name)s_%(process_num)02d\n"
+            f"command=/bin/sh -c 'set -a && [ -f /opt/{app_name}/.env ] && . /opt/{app_name}/.env; set +a && exec /usr/local/bin/{app_name} queue:work{queue_flag}'\n"
+            f"directory=/opt/{app_name}\n"
+            "user=appuser\n"
+            "numprocs=1\n"
+            "autostart=true\n"
+            "autorestart=true\n"
+            "stopasgroup=true\n"
+            "killasgroup=true\n"
+            "stopsignal=SIGTERM\n"
+            "stopwaitsecs=60\n"
+            f'environment=PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",HOME="/opt/{app_name}"\n'
+            "redirect_stderr=true\n"
+            f"stdout_logfile=/var/log/{app_name}-worker.log\n"
         ),
         "scheduler/cron": (
             cron_header
-            + f"* * * * * /usr/local/bin/{app_name} schedule:run >> /var/log/{app_name}-scheduler.log 2>&1\n"
+            + "SHELL=/bin/sh\n"
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+            f"* * * * * appuser cd /opt/{app_name} && set -a && [ -f /opt/{app_name}/.env ] && . /opt/{app_name}/.env; set +a && /usr/local/bin/{app_name} schedule:run >> /var/log/{app_name}-scheduler.log 2>&1\n"
         ),
         "health-checks/verify-health.sh": (
             "#!/usr/bin/env bash\n"
@@ -950,11 +1429,14 @@ def generate_deployment_artifacts(
             queues=queues,
             inv=inv,
         ),
-        "gateway/nginx.conf": _render_gateway_nginx_conf(app_name),
+        "gateway/nginx.conf": _render_gateway_nginx_conf(app_name, canary_weights=canary_weights),
+        "gateway/proxy-params.conf": _render_gateway_proxy_params(),
+        "gateway/tls.conf.example": _render_gateway_tls_conf(),
         "gateway/active-backend.conf": _render_active_backend_conf("php_backend"),
         "gateway/strangler-routes.conf": _render_strangler_routes_conf(),
         "gateway/switch-backend.sh": _render_switch_backend_script(app_name),
-        "docker-compose.coexistence.yml": _render_coexistence_compose(app_name, db_driver),
+        "gateway/Dockerfile.php": _render_coexistence_php_dockerfile(),
+        "docker-compose.coexistence.yml": _render_coexistence_compose(app_name, db_driver, kind=kind),
         "rollback.md": (
             f"# Cutover & Rollback Runbook ({app_name})\n\n"
             "## Safe Production Cutover Sequence\n\n"
@@ -969,6 +1451,8 @@ def generate_deployment_artifacts(
             "3. Inspect failed requests/jobs before attempting another cutover.\n"
         ),
     }
+    if tls_cert and tls_key:
+        files_to_write["gateway/tls-server.conf"] = _render_gateway_tls_conf(tls_cert, tls_key)
 
     written: list[str] = []
     skipped_existing: list[str] = []
@@ -1020,7 +1504,7 @@ def _scan_observability(root: Path, dep_dir: Path) -> dict[str, Any]:
             has_structured_logging = True
         if "queue:work" in text or "go.laravel.com/queue" in text or "laravel::queue" in text:
             has_queue_work = True
-        if "schedule:run" in text or "go.laravel.com/schedule" in text or "laravel::schedule" in text:
+        if "schedule:run" in text or "schedule:work" in text or "go.laravel.com/schedule" in text or "laravel::schedule" in text:
             has_schedule_run = True
 
     return {
@@ -1032,6 +1516,73 @@ def _scan_observability(root: Path, dep_dir: Path) -> dict[str, Any]:
     }
 
 
+def _validate_gateway_config(dep_dir: Path) -> dict[str, Any]:
+    """Validate gateway Nginx directives, proxy trust, WebSocket upgrade map, and coexistence bindings."""
+    gw_files = ("gateway/nginx.conf", "gateway/active-backend.conf", "gateway/switch-backend.sh", "docker-compose.coexistence.yml")
+    gw_present = {rel: (dep_dir / rel).is_file() for rel in gw_files}
+    sw_script = dep_dir / "gateway" / "switch-backend.sh"
+    sw_exec = sw_script.is_file() and os.access(sw_script, os.X_OK)
+    gw_text = (dep_dir / "gateway" / "nginx.conf").read_text(encoding="utf-8", errors="replace") if gw_present["gateway/nginx.conf"] else ""
+    gw_upstreams_ok = all(u in gw_text for u in ("php_backend", "go_backend", "rust_backend"))
+
+    errors: list[str] = []
+    if not all(gw_present.values()):
+        missing_gw = [k for k, ok in gw_present.items() if not ok]
+        errors.append(f"missing gateway artifacts: {missing_gw}")
+    if gw_present["gateway/switch-backend.sh"] and not sw_exec:
+        errors.append("gateway/switch-backend.sh is not executable")
+    if gw_present["gateway/nginx.conf"]:
+        if not gw_upstreams_ok:
+            errors.append("gateway/nginx.conf missing one or more backend targets (php_backend, go_backend, rust_backend)")
+        if re.search(r"""'[^'\n]*"\$[A-Za-z_][A-Za-z0-9_]*"'""", gw_text):
+            errors.append("gateway/nginx.conf contains invalid shell-style quote concatenation")
+        if gw_text.count("{") != gw_text.count("}"):
+            errors.append("gateway/nginx.conf has unbalanced curly braces")
+        if "geo $lm_trusted_override" in gw_text and (
+            "set_real_ip_from" not in gw_text or "real_ip_header" not in gw_text
+        ):
+            errors.append("gateway/nginx.conf uses geo $lm_trusted_override without set_real_ip_from/real_ip_header")
+        if "proxy_set_header Connection $http_connection" in gw_text:
+            errors.append("gateway/nginx.conf uses raw $http_connection instead of $connection_upgrade map")
+        if "proxy_set_header Upgrade" in gw_text and "map $http_upgrade $connection_upgrade" not in gw_text:
+            errors.append("gateway/nginx.conf missing map $http_upgrade $connection_upgrade")
+        if "proxy_pass" not in gw_text or "active-backend.conf" not in gw_text:
+            errors.append("gateway/nginx.conf missing proxy_pass or active-backend.conf include")
+
+    coex_path = dep_dir / "docker-compose.coexistence.yml"
+    if coex_path.is_file():
+        coex_txt = coex_path.read_text(encoding="utf-8", errors="replace")
+        if re.search(r'^\s*-\s*["\']?(?:0\.0\.0\.0:)?(?:3306|5432|6379):(?:3306|5432|6379)["\']?', coex_txt, re.MULTILINE):
+            errors.append("docker-compose.coexistence.yml exposes database/redis ports on 0.0.0.0 instead of 127.0.0.1")
+
+    return {
+        "configured": len(errors) == 0,
+        "files_present": gw_present,
+        "executable_switch_script": sw_exec,
+        "upstreams_defined": ["php_backend", "go_backend", "rust_backend"] if gw_upstreams_ok else [],
+        "errors": errors,
+    }
+
+
+def _scan_env_file_for_security(env_path: Path) -> tuple[set[str], list[str], bool]:
+    present_keys: set[str] = set()
+    leaked_secrets: list[str] = []
+    insecure_proxies = False
+    if not env_path.is_file():
+        return present_keys, leaked_secrets, insecure_proxies
+    for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if "=" in line and not line.strip().startswith("#"):
+            k, v = line.split("=", 1)
+            key_name = k.strip()
+            val = v.strip().strip("'\"")
+            present_keys.add(key_name)
+            if SECRET_KEY_RE.search(key_name) and val:
+                leaked_secrets.append(key_name)
+            if key_name == "TRUSTED_PROXIES" and val == "*":
+                insecure_proxies = True
+    return present_keys, leaked_secrets, insecure_proxies
+
+
 def verify_deployment(
     target_dir: Path,
     audit_inventory_json: Path | None = None,
@@ -1041,21 +1592,23 @@ def verify_deployment(
     dep_dir = root / "deployment"
     missing = [rel for rel in REQUIRED_DEPLOYMENT_FILES if not (dep_dir / rel).is_file()]
     php_check = check_php_independence(root)
+    filtered_php_findings = [
+        f
+        for f in (php_check.get("findings") or [])
+        if str(f.get("file") or "") != "deployment/docker-compose.coexistence.yml"
+    ]
+    php_check = {
+        "independent": len(filtered_php_findings) == 0,
+        "findings": filtered_php_findings,
+    }
 
-    leaked_secrets: list[str] = []
-    present_env_keys: set[str] = set()
     env_ex = dep_dir / "production.env.example"
-    insecure_trusted_proxies = False
-    if env_ex.is_file():
-        for line in env_ex.read_text(encoding="utf-8").splitlines():
-            if "=" in line and not line.strip().startswith("#"):
-                k, v = line.split("=", 1)
-                key_name = k.strip()
-                present_env_keys.add(key_name)
-                if SECRET_KEY_RE.search(key_name) and v.strip():
-                    leaked_secrets.append(key_name)
-                if key_name == "TRUSTED_PROXIES" and v.strip() == "*":
-                    insecure_trusted_proxies = True
+    present_env_keys, leaked_secrets, insecure_trusted_proxies = _scan_env_file_for_security(env_ex)
+    live_env = dep_dir / ".env"
+    if live_env.is_file():
+        _, _, live_insecure_proxies = _scan_env_file_for_security(live_env)
+        if live_insecure_proxies:
+            insecure_trusted_proxies = True
 
     compose_uses_example_env = False
     compose_file = dep_dir / "docker-compose.yml"
@@ -1104,18 +1657,7 @@ def verify_deployment(
         user_directives = re.findall(r"^\s*USER\s+([^\s#]+)", dockerfile_path.read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
         dockerfile_non_root = bool(user_directives) and user_directives[-1].lower() not in ("root", "0", "root:root", "0:0")
 
-    gw_files = ("gateway/nginx.conf", "gateway/active-backend.conf", "gateway/switch-backend.sh", "docker-compose.coexistence.yml")
-    gw_present = {rel: (dep_dir / rel).is_file() for rel in gw_files}
-    sw_script = dep_dir / "gateway" / "switch-backend.sh"
-    sw_exec = sw_script.is_file() and os.access(sw_script, os.X_OK)
-    gw_text = (dep_dir / "gateway" / "nginx.conf").read_text(encoding="utf-8", errors="replace") if gw_present["gateway/nginx.conf"] else ""
-    gw_upstreams_ok = all(u in gw_text for u in ("php_backend", "go_backend", "rust_backend"))
-    gateway_switcher = {
-        "configured": all(gw_present.values()) and sw_exec and gw_upstreams_ok,
-        "files_present": gw_present,
-        "executable_switch_script": sw_exec,
-        "upstreams_defined": ["php_backend", "go_backend", "rust_backend"] if gw_upstreams_ok else [],
-    }
+    gateway_switcher = _validate_gateway_config(dep_dir)
 
     ready = (
         not missing
@@ -1123,10 +1665,12 @@ def verify_deployment(
         and dockerfile_non_root
         and php_check["independent"]
         and not leaked_secrets
+        and not insecure_trusted_proxies
         and not missing_required_env_keys
         and not compose_uses_example_env
         and observability["health_check_script_configured"]
         and not missing_entrypoints
+        and bool(gateway_switcher["configured"])
     )
     return {
         "ready": ready,
@@ -1216,6 +1760,100 @@ def _is_non_root_docker_user(docker_bin: str, container_name_or_id: str) -> tupl
     if id_p.returncode == 0 and id_p.stdout.strip() == "0":
         return False, f"container '{container_name_or_id}' reported effective UID 0"
     return True, cfg_user
+
+
+def _verify_compose_background_service(
+    docker_bin: str,
+    proj: str,
+    compose_file: Path,
+    compose_env: dict[str, str],
+    svc_name: str,
+    cid: str | None,
+    expected_cmd_tokens: tuple[str, ...],
+) -> tuple[str, str | None]:
+    """Verify a compose background service container stays running with expected command and zero panics."""
+    if not cid:
+        return "failed", f"compose service '{svc_name}' has no running container ID"
+    insp = subprocess.run(
+        [
+            docker_bin,
+            "inspect",
+            "-f",
+            "{{.State.Status}}|{{.State.Restarting}}|{{.RestartCount}}|{{.State.ExitCode}}|{{join .Config.Cmd \" \"}}|{{join .Args \" \"}}",
+            cid,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if insp.returncode != 0:
+        return "failed", f"docker inspect failed for {svc_name}: {insp.stderr.strip()}"
+    parts = insp.stdout.strip().split("|", 5)
+    if len(parts) < 6:
+        return "failed", f"unexpected docker inspect output for {svc_name}: {insp.stdout.strip()!r}"
+    status_s, restarting_s, restart_cnt_s, exit_s, cfg_cmd, args_s = parts
+    if status_s != "running" or restarting_s.lower() == "true" or int(restart_cnt_s or "0") > 0:
+        return (
+            "failed",
+            f"compose service '{svc_name}' unstable (status={status_s}, restarting={restarting_s}, restarts={restart_cnt_s}, exit={exit_s})",
+        )
+    combined_cmd = f"{cfg_cmd} {args_s}"
+    if expected_cmd_tokens and not any(tok in combined_cmd for tok in expected_cmd_tokens):
+        return "failed", f"compose service '{svc_name}' command {combined_cmd!r} missing expected tokens {expected_cmd_tokens}"
+    logs_p = subprocess.run(
+        [docker_bin, "compose", "-p", proj, "-f", str(compose_file), "logs", "--tail=50", svc_name],
+        env=compose_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    log_text = (logs_p.stdout + "\n" + logs_p.stderr).lower()
+    for err_tok in ("panic:", "fatal error:", "unknown command", "unrecognized subcommand", "segmentation fault"):
+        if err_tok in log_text:
+            return "failed", f"compose service '{svc_name}' logged fatal error ({err_tok})"
+    return "passed", None
+
+
+def _verify_compose_graceful_shutdown(
+    docker_bin: str,
+    proj: str,
+    compose_file: Path,
+    compose_env: dict[str, str],
+    app_cids: list[str],
+) -> tuple[str, list[str]]:
+    """Send SIGTERM via docker compose stop and verify every target container exits with code 0."""
+    if not app_cids:
+        return "failed", ["no target containers recorded for graceful SIGTERM shutdown check"]
+    stop_p = subprocess.run(
+        [docker_bin, "compose", "-p", proj, "-f", str(compose_file), "stop", "-t", "10"],
+        env=compose_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    errors: list[str] = []
+    if stop_p.returncode != 0:
+        errors.append(f"docker compose stop failed (rc={stop_p.returncode}): {stop_p.stderr.strip() or stop_p.stdout.strip()}")
+    for cid in app_cids:
+        insp = subprocess.run(
+            [docker_bin, "inspect", "-f", "{{.Name}}|{{.State.Status}}|{{.State.ExitCode}}|{{.State.OOMKilled}}", cid],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if insp.returncode != 0:
+            errors.append(f"docker inspect failed after stop for {cid}: {insp.stderr.strip()}")
+            continue
+        parts = insp.stdout.strip().split("|", 3)
+        if len(parts) < 4:
+            errors.append(f"unexpected inspect output after stop for {cid}: {insp.stdout.strip()!r}")
+            continue
+        cname, status_s, exit_s, oom_s = parts
+        if status_s != "exited" or exit_s != "0" or oom_s.lower() == "true":
+            errors.append(
+                f"container {cname.lstrip('/')} failed graceful SIGTERM exit (status={status_s}, exit_code={exit_s}, oom={oom_s})"
+            )
+    return ("passed", []) if not errors else ("failed", errors)
 
 
 def _free_port() -> int:
@@ -1359,6 +1997,7 @@ def verify_deployment_runtime(
                         )
                         running_svcs: set[str] = set()
                         app_cids: list[str] = []
+                        svc_cids: dict[str, str] = {}
                         for ln in ps_p.stdout.splitlines():
                             ln_s = ln.strip()
                             if not ln_s:
@@ -1372,7 +2011,9 @@ def verify_deployment_runtime(
                                     if svc_name and "running" in state_s:
                                         running_svcs.add(svc_name)
                                     if svc_name in ("app", "worker", "scheduler") and it.get("ID"):
-                                        app_cids.append(str(it["ID"]))
+                                        cid_s = str(it["ID"])
+                                        app_cids.append(cid_s)
+                                        svc_cids[svc_name] = cid_s
                             except json.JSONDecodeError:
                                 continue
                         missing_running = sorted(expected_services - running_svcs)
@@ -1386,10 +2027,6 @@ def verify_deployment_runtime(
                                 non_root_ok = False
                                 probe_errors.append(nr_info)
                         statuses["non_root_container_verified"] = "passed" if non_root_ok else "failed"
-                        if "worker" in running_svcs and statuses["worker_execution_verified"] in ("not_run", "not_applicable"):
-                            statuses["worker_execution_verified"] = "passed"
-                        if "scheduler" in running_svcs and statuses["scheduler_execution_verified"] in ("not_run", "not_applicable"):
-                            statuses["scheduler_execution_verified"] = "passed"
                         eff_health_url = health_url or f"http://127.0.0.1:{compose_env['APP_PORT']}/up"
                         h_deadline = time.monotonic() + 15.0
                         h_ok = False
@@ -1427,15 +2064,41 @@ def verify_deployment_runtime(
                             except Exception as exc:
                                 statuses["business_endpoint_verified"] = "failed"
                                 probe_errors.append(f"compose business check failed ({eff_biz_url}): {exc}")
-                        down_p = subprocess.run(
+
+                        if "worker" in expected_services and worker_cmd is None:
+                            w_status, w_err = _verify_compose_background_service(
+                                docker_bin, proj, compose_file, compose_env, "worker", svc_cids.get("worker"), ("queue:work",)
+                            )
+                            statuses["worker_execution_verified"] = w_status
+                            if w_err:
+                                probe_errors.append(w_err)
+                        if "scheduler" in expected_services and scheduler_cmd is None:
+                            s_status, s_err = _verify_compose_background_service(
+                                docker_bin,
+                                proj,
+                                compose_file,
+                                compose_env,
+                                "scheduler",
+                                svc_cids.get("scheduler"),
+                                ("schedule:work", "schedule:run"),
+                            )
+                            statuses["scheduler_execution_verified"] = s_status
+                            if s_err:
+                                probe_errors.append(s_err)
+
+                        gs_status, gs_errs = _verify_compose_graceful_shutdown(
+                            docker_bin, proj, compose_file, compose_env, app_cids
+                        )
+                        statuses["graceful_shutdown_verified"] = gs_status
+                        probe_errors.extend(gs_errs)
+
+                        subprocess.run(
                             [docker_bin, "compose", "-p", proj, "-f", str(compose_file), "down", "-v", "--remove-orphans"],
                             env=compose_env,
                             capture_output=True,
                             text=True,
                             check=False,
                         )
-                        if down_p.returncode == 0 and statuses["compose_stack_start_verified"] == "passed":
-                            statuses["graceful_shutdown_verified"] = "passed"
                     else:
                         statuses["compose_stack_start_verified"] = "failed"
                         probe_errors.append(f"docker compose up failed: {up_p.stderr.strip() or up_p.stdout.strip()}")
@@ -1697,14 +2360,14 @@ def _workspace_artifact_context(workspace: Path | None, target_dir: Path | None 
     return ws_target, audit_fp, source_fp, plan_fp
 
 
-def _http_json_probe(
+def _http_probe_with_headers(
     opener: urllib.request.OpenerDirector,
     url: str,
     method: str = "GET",
     payload: dict[str, Any] | None = None,
     timeout: float = 5.0,
     extra_headers: dict[str, str] | None = None,
-) -> tuple[int, Any]:
+) -> tuple[int, Any, dict[str, list[str]]]:
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Accept": "application/json"}
     if extra_headers:
@@ -1719,7 +2382,10 @@ def _http_json_probe(
                 parsed = json.loads(raw) if raw.strip() else {}
             except ValueError:
                 parsed = {"raw": raw}
-            return int(resp.status), parsed
+            hdr_map: dict[str, list[str]] = {}
+            for k, v in resp.headers.items():
+                hdr_map.setdefault(k.lower(), []).append(v)
+            return int(resp.status), parsed, hdr_map
     except urllib.error.HTTPError as exc:
         try:
             raw = exc.read().decode("utf-8", errors="replace")
@@ -1727,9 +2393,26 @@ def _http_json_probe(
                 parsed = json.loads(raw) if raw.strip() else {}
             except ValueError:
                 parsed = {"raw": raw}
-            return int(exc.code), parsed
+            hdr_map = {}
+            for k, v in exc.headers.items():
+                hdr_map.setdefault(k.lower(), []).append(v)
+            return int(exc.code), parsed, hdr_map
         finally:
             exc.close()
+
+
+def _http_json_probe(
+    opener: urllib.request.OpenerDirector,
+    url: str,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    timeout: float = 5.0,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[int, Any]:
+    status, parsed, _ = _http_probe_with_headers(
+        opener, url, method=method, payload=payload, timeout=timeout, extra_headers=extra_headers
+    )
+    return status, parsed
 
 
 def _redis_resp_cmd(host: str, port: int, *args: str, password: str | None = None, db: int | None = None, timeout: float = 3.0) -> str:
@@ -1777,13 +2460,32 @@ def _redis_resp_cmd(host: str, port: int, *args: str, password: str | None = Non
         return _read_reply(sock)
 
 
-def _probe_redis_coexistence(redis_url: str) -> dict[str, Any]:
+def _read_env_prefix_hints(target_dir: Path | None) -> tuple[str, str]:
+    if target_dir is None:
+        return "lm:coexist:", "lm:cache:"
+    env_ex = target_dir.resolve() / "deployment" / "production.env.example"
+    if not env_ex.is_file():
+        return "lm:coexist:", "lm:cache:"
+    redis_prefix = "lm:coexist:"
+    cache_prefix = "lm:cache:"
+    for line in env_ex.read_text(encoding="utf-8", errors="replace").splitlines():
+        if "=" not in line or line.strip().startswith("#"):
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() == "REDIS_PREFIX" and v.strip():
+            redis_prefix = v.strip()
+        elif k.strip() == "CACHE_PREFIX" and v.strip():
+            cache_prefix = v.strip()
+    return redis_prefix, cache_prefix
+
+
+def _probe_redis_coexistence(redis_url: str, key_prefix: str = "lm:coexist:") -> dict[str, Any]:
     parsed = urllib.parse.urlparse(redis_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 6379
     db_num = int(parsed.path.lstrip("/") or "0") if parsed.path.lstrip("/").isdigit() else 0
     password = urllib.parse.unquote(parsed.password) if parsed.password else None
-    key = f"lm:coexist:probe:{os.getpid()}:{int(time.time() * 1000)}"
+    key = f"{key_prefix}probe:{os.getpid()}:{int(time.time() * 1000)}"
     val = json.dumps({"writer": "target", "ts": int(time.time())})
     pong = _redis_resp_cmd(host, port, "PING", password=password, db=db_num)
     if "+PONG" not in pong:
@@ -1795,7 +2497,150 @@ def _probe_redis_coexistence(redis_url: str) -> dict[str, Any]:
     _redis_resp_cmd(host, port, "DEL", key, password=password, db=db_num)
     if got != val:
         raise RuntimeError(f"Redis coexistence GET mismatch: expected {val!r}, got {got!r}")
-    return {"checked": True, "passed": True, "host": host, "port": port, "db": db_num}
+    return {"checked": True, "passed": True, "host": host, "port": port, "db": db_num, "key_prefix": key_prefix}
+
+
+def _extract_cookie_header(set_cookie_values: list[str]) -> str:
+    pairs: list[str] = []
+    for raw in set_cookie_values:
+        first = raw.split(";", 1)[0].strip()
+        if "=" in first:
+            pairs.append(first)
+    return "; ".join(pairs)
+
+
+def _cleanup_coexistence_probe_rows(
+    opener: urllib.request.OpenerDirector,
+    php_url: str,
+    target_url: str,
+    write_route: str,
+    row_ids: list[int],
+    *,
+    cleanup_route_template: str | None = None,
+    cleanup_fn: Any = None,
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "attempted": bool(row_ids),
+        "cleaned_ids": [],
+        "unsupported_ids": [],
+        "errors": [],
+    }
+    if not row_ids:
+        return info
+    if cleanup_fn is not None:
+        try:
+            cleanup_fn(list(row_ids))
+            info["cleaned_ids"] = list(row_ids)
+        except Exception as exc:
+            info["errors"].append(f"cleanup_fn failed: {exc}")
+        return info
+
+    base_route = write_route.rstrip("/")
+    for rid in row_ids:
+        del_path = cleanup_route_template.format(id=rid) if cleanup_route_template else f"{base_route}/{rid}"
+        deleted = False
+        unsupported = False
+        for base_u in (php_url.rstrip("/"), target_url.rstrip("/")):
+            try:
+                st, _ = _http_json_probe(opener, f"{base_u}{del_path}", method="DELETE", extra_headers=extra_headers)
+                if st in (200, 202, 204):
+                    deleted = True
+                    break
+                if st == 404:
+                    # Endpoint may return 404 when route is absent or row was already deleted.
+                    unsupported = True
+                elif st in (405, 501):
+                    unsupported = True
+                else:
+                    info["errors"].append(f"DELETE {base_u}{del_path} returned status {st}")
+            except Exception as exc:
+                info["errors"].append(f"DELETE {base_u}{del_path} failed: {exc}")
+        if deleted:
+            info["cleaned_ids"].append(rid)
+        elif unsupported:
+            info["unsupported_ids"].append(rid)
+    return info
+
+
+def _probe_app_session_coexistence(
+    opener: urllib.request.OpenerDirector,
+    php_url: str,
+    target_url: str,
+    session_probe_route: str,
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Verify application-level session/cookie continuity across PHP and Target endpoints."""
+    route = "/" + session_probe_route.lstrip("/")
+    st_p, body_p, hdrs_p = _http_probe_with_headers(
+        opener, f"{php_url.rstrip('/')}{route}", method="GET", extra_headers=extra_headers
+    )
+    if st_p != 200:
+        return {"checked": True, "passed": False, "error": f"PHP session probe {route} returned {st_p}: {body_p}"}
+    cookie_hdr = _extract_cookie_header(hdrs_p.get("set-cookie") or [])
+    tgt_headers = dict(extra_headers or {})
+    if cookie_hdr:
+        tgt_headers["Cookie"] = f"{tgt_headers['Cookie']}; {cookie_hdr}" if "Cookie" in tgt_headers else cookie_hdr
+    st_t, body_t, _ = _http_probe_with_headers(
+        opener, f"{target_url.rstrip('/')}{route}", method="GET", extra_headers=tgt_headers
+    )
+    if st_t != 200:
+        return {"checked": True, "passed": False, "error": f"Target session probe {route} returned {st_t}: {body_t}"}
+    if isinstance(body_p, dict) and isinstance(body_t, dict):
+        for k in ("user_id", "session_id", "email"):
+            if k in body_p and k in body_t and body_p[k] != body_t[k]:
+                return {
+                    "checked": True,
+                    "passed": False,
+                    "error": f"Session probe mismatch on {k}: php={body_p[k]!r} vs target={body_t[k]!r}",
+                }
+    return {"checked": True, "passed": True, "route": route, "cookie_forwarded": bool(cookie_hdr)}
+
+
+def _probe_app_cache_coexistence(
+    opener: urllib.request.OpenerDirector,
+    php_url: str,
+    target_url: str,
+    cache_probe_route: str,
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Verify application-level cache read/write parity across PHP and Target endpoints."""
+    route = "/" + cache_probe_route.lstrip("/")
+    probe_key = f"lm_cache_probe_{os.getpid()}_{int(time.time() * 1000)}"
+    probe_val = f"coex-{int(time.time() * 1000)}"
+    st_w, body_w = _http_json_probe(
+        opener,
+        f"{php_url.rstrip('/')}{route}",
+        method="POST",
+        payload={"key": probe_key, "value": probe_val},
+        extra_headers=extra_headers,
+    )
+    if st_w not in (200, 201):
+        return {"checked": True, "passed": False, "error": f"PHP cache write {route} returned {st_w}: {body_w}"}
+    sep = "&" if "?" in route else "?"
+    st_r, body_r = _http_json_probe(
+        opener,
+        f"{target_url.rstrip('/')}{route}{sep}key={urllib.parse.quote(probe_key)}",
+        method="GET",
+        extra_headers=extra_headers,
+    )
+    # Best-effort cleanup of probe cache entry via DELETE
+    try:
+        _http_json_probe(
+            opener,
+            f"{php_url.rstrip('/')}{route}{sep}key={urllib.parse.quote(probe_key)}",
+            method="DELETE",
+            extra_headers=extra_headers,
+        )
+    except Exception:
+        pass
+    if st_r != 200 or not _response_contains_marker(body_r, "value", probe_val):
+        return {
+            "checked": True,
+            "passed": False,
+            "error": f"Target cache readback mismatch on {route} for {probe_key}: status={st_r}, body={body_r}",
+        }
+    return {"checked": True, "passed": True, "route": route, "key": probe_key}
 
 
 def _extract_row_id(payload: Any) -> int | None:
@@ -1833,6 +2678,13 @@ def verify_coexistence_and_rollback(
     target_dir: Path | None = None,
     workspace: Path | None = None,
     extra_headers: dict[str, str] | None = None,
+    cleanup_probe_rows: bool = True,
+    cleanup_route_template: str | None = None,
+    cleanup_fn: Any = None,
+    session_probe_route: str | None = None,
+    cache_probe_route: str | None = None,
+    session_check_fn: Any = None,
+    cache_check_fn: Any = None,
 ) -> dict[str, Any]:
     """M41: Verify live PHP/target dual-traffic coexistence on shared DB/Redis and rollback safety after target writes."""
     r_route = read_route or write_route
@@ -1866,103 +2718,153 @@ def verify_coexistence_and_rollback(
     php_post_rollback_ok = False
     sequence_monotonic = False
     redis_info: dict[str, Any] = {"checked": False, "passed": True}
+    session_info: dict[str, Any] = {"checked": False, "passed": True}
+    cache_info: dict[str, Any] = {"checked": False, "passed": True}
+    cleanup_info: dict[str, Any] = {"attempted": False, "cleaned_ids": [], "unsupported_ids": [], "errors": []}
     all_ids: list[int] = []
     target_cutover_id: int | None = None
     php_rollback_id: int | None = None
 
     if not errors:
-        # 1. PHP write -> Target reads from shared DB
-        p1 = _mk_php("pre")
-        p1_marker = str(p1.get(marker_field) or "")
-        st, body = probe(f"{php_url.rstrip('/')}{write_route}", method="POST", payload=p1)
-        if st in (200, 201):
-            php_write_ok = True
-            rid = _extract_row_id(body)
-            if rid is not None:
-                all_ids.append(rid)
-        else:
-            errors.append(f"PHP pre-coexistence write returned status {st}: {body}")
-
-        if php_write_ok:
-            st_r, body_r = probe(f"{target_url.rstrip('/')}{r_route}")
-            if st_r == 200 and _response_contains_marker(body_r, marker_field, p1_marker):
-                target_reads_php = True
+        try:
+            # 1. PHP write -> Target reads from shared DB
+            p1 = _mk_php("pre")
+            p1_marker = str(p1.get(marker_field) or "")
+            st, body = probe(f"{php_url.rstrip('/')}{write_route}", method="POST", payload=p1)
+            if st in (200, 201):
+                php_write_ok = True
+                rid = _extract_row_id(body)
+                if rid is not None:
+                    all_ids.append(rid)
             else:
-                errors.append(f"Target failed to read PHP-written '{p1_marker}' (status={st_r})")
+                errors.append(f"PHP pre-coexistence write returned status {st}: {body}")
 
-        # 2. Concurrent interleaved writes from PHP and Target on shared DB
-        concurrent_ok_cnt = 0
-        concurrent_tasks: list[tuple[str, str, dict[str, Any]]] = []
-        for idx in range(max(1, concurrent_pairs)):
-            concurrent_tasks.append(("php", f"{php_url.rstrip('/')}{write_route}", _mk_php(f"c{idx}")))
-            concurrent_tasks.append(("target", f"{target_url.rstrip('/')}{write_route}", _mk_tgt(f"c{idx}")))
-        with ThreadPoolExecutor(max_workers=min(4, len(concurrent_tasks))) as pool:
-            futs = [
-                (who, pool.submit(probe, url, "POST", payload))
-                for who, url, payload in concurrent_tasks
-            ]
-            for who, fut in futs:
-                cst, cbody = fut.result()
-                if cst in (200, 201):
-                    concurrent_ok_cnt += 1
-                    rid = _extract_row_id(cbody)
-                    if rid is not None:
-                        all_ids.append(rid)
+            if php_write_ok:
+                st_r, body_r = probe(f"{target_url.rstrip('/')}{r_route}")
+                if st_r == 200 and _response_contains_marker(body_r, marker_field, p1_marker):
+                    target_reads_php = True
                 else:
-                    errors.append(f"Concurrent {who} write failed with status {cst}: {cbody}")
-        concurrent_writes_ok = concurrent_ok_cnt == len(concurrent_tasks)
+                    errors.append(f"Target failed to read PHP-written '{p1_marker}' (status={st_r})")
 
-        # 3. Cutover phase: Target writes record -> Rollback phase: PHP reads Target-written record
-        t_cut = _mk_tgt("cutover")
-        t_marker = str(t_cut.get(marker_field) or "")
-        st_tc, body_tc = probe(f"{target_url.rstrip('/')}{write_route}", method="POST", payload=t_cut)
-        if st_tc in (200, 201):
-            target_write_ok = True
-            target_cutover_id = _extract_row_id(body_tc)
-            if target_cutover_id is not None:
-                all_ids.append(target_cutover_id)
-        else:
-            errors.append(f"Target cutover write failed with status {st_tc}: {body_tc}")
+            # 2. Concurrent interleaved writes from PHP and Target on shared DB
+            concurrent_ok_cnt = 0
+            concurrent_tasks: list[tuple[str, str, dict[str, Any]]] = []
+            for idx in range(max(1, concurrent_pairs)):
+                concurrent_tasks.append(("php", f"{php_url.rstrip('/')}{write_route}", _mk_php(f"c{idx}")))
+                concurrent_tasks.append(("target", f"{target_url.rstrip('/')}{write_route}", _mk_tgt(f"c{idx}")))
+            with ThreadPoolExecutor(max_workers=min(4, len(concurrent_tasks))) as pool:
+                futs = [
+                    (who, pool.submit(probe, url, "POST", payload))
+                    for who, url, payload in concurrent_tasks
+                ]
+                for who, fut in futs:
+                    cst, cbody = fut.result()
+                    if cst in (200, 201):
+                        concurrent_ok_cnt += 1
+                        rid = _extract_row_id(cbody)
+                        if rid is not None:
+                            all_ids.append(rid)
+                    else:
+                        errors.append(f"Concurrent {who} write failed with status {cst}: {cbody}")
+            concurrent_writes_ok = concurrent_ok_cnt == len(concurrent_tasks)
 
-        if target_write_ok:
-            st_pr, body_pr = probe(f"{php_url.rstrip('/')}{r_route}")
-            if st_pr == 200 and _response_contains_marker(body_pr, marker_field, t_marker):
-                php_reads_target = True
+            # 3. Cutover phase: Target writes record -> Rollback phase: PHP reads Target-written record
+            t_cut = _mk_tgt("cutover")
+            t_marker = str(t_cut.get(marker_field) or "")
+            st_tc, body_tc = probe(f"{target_url.rstrip('/')}{write_route}", method="POST", payload=t_cut)
+            if st_tc in (200, 201):
+                target_write_ok = True
+                target_cutover_id = _extract_row_id(body_tc)
+                if target_cutover_id is not None:
+                    all_ids.append(target_cutover_id)
             else:
-                errors.append(f"Post-rollback PHP failed to read target-written '{t_marker}' (status={st_pr})")
+                errors.append(f"Target cutover write failed with status {st_tc}: {body_tc}")
 
-        # 4. Post-rollback PHP write must succeed with monotonic sequence ID > target write ID
-        p_rb = _mk_php("rollback")
-        p_rb_marker = str(p_rb.get(marker_field) or "")
-        st_rb, body_rb = probe(f"{php_url.rstrip('/')}{write_route}", method="POST", payload=p_rb)
-        if st_rb in (200, 201):
-            php_post_rollback_ok = True
-            php_rollback_id = _extract_row_id(body_rb)
-            if php_rollback_id is not None:
-                all_ids.append(php_rollback_id)
-            st_chk, body_chk = probe(f"{php_url.rstrip('/')}{r_route}")
-            if st_chk != 200 or not _response_contains_marker(body_chk, marker_field, p_rb_marker):
-                php_post_rollback_ok = False
-                errors.append(f"PHP post-rollback row '{p_rb_marker}' missing on immediate readback")
-        else:
-            errors.append(f"PHP post-rollback write failed with status {st_rb}: {body_rb}")
+            if target_write_ok:
+                st_pr, body_pr = probe(f"{php_url.rstrip('/')}{r_route}")
+                if st_pr == 200 and _response_contains_marker(body_pr, marker_field, t_marker):
+                    php_reads_target = True
+                else:
+                    errors.append(f"Post-rollback PHP failed to read target-written '{t_marker}' (status={st_pr})")
 
-        if target_cutover_id is not None and php_rollback_id is not None:
-            sequence_monotonic = (php_rollback_id > target_cutover_id) and (len(all_ids) == len(set(all_ids)))
-            if not sequence_monotonic:
-                errors.append(
-                    f"Shared sequence regression detected: target_cutover_id={target_cutover_id}, php_rollback_id={php_rollback_id}, ids={all_ids}"
+            # 4. Post-rollback PHP write must succeed with monotonic sequence ID > target write ID
+            p_rb = _mk_php("rollback")
+            p_rb_marker = str(p_rb.get(marker_field) or "")
+            st_rb, body_rb = probe(f"{php_url.rstrip('/')}{write_route}", method="POST", payload=p_rb)
+            if st_rb in (200, 201):
+                php_post_rollback_ok = True
+                php_rollback_id = _extract_row_id(body_rb)
+                if php_rollback_id is not None:
+                    all_ids.append(php_rollback_id)
+                st_chk, body_chk = probe(f"{php_url.rstrip('/')}{r_route}")
+                if st_chk != 200 or not _response_contains_marker(body_chk, marker_field, p_rb_marker):
+                    php_post_rollback_ok = False
+                    errors.append(f"PHP post-rollback row '{p_rb_marker}' missing on immediate readback")
+            else:
+                errors.append(f"PHP post-rollback write failed with status {st_rb}: {body_rb}")
+
+            if target_cutover_id is not None and php_rollback_id is not None:
+                sequence_monotonic = (php_rollback_id > target_cutover_id) and (len(all_ids) == len(set(all_ids)))
+                if not sequence_monotonic:
+                    errors.append(
+                        f"Shared sequence regression detected: target_cutover_id={target_cutover_id}, php_rollback_id={php_rollback_id}, ids={all_ids}"
+                    )
+            elif php_post_rollback_ok and target_write_ok:
+                sequence_monotonic = True
+
+            # 5. Optional shared Redis + application-level session/cache coexistence checks
+            if redis_url:
+                try:
+                    redis_prefix, _ = _read_env_prefix_hints(target_dir)
+                    redis_info = _probe_redis_coexistence(redis_url, key_prefix=redis_prefix)
+                except Exception as exc:
+                    redis_info = {"checked": True, "passed": False, "error": str(exc)}
+                    errors.append(str(exc))
+
+            if session_check_fn is not None:
+                try:
+                    s_ok = bool(session_check_fn())
+                    session_info = {"checked": True, "passed": s_ok}
+                    if not s_ok:
+                        errors.append("Application session coexistence check returned False")
+                except Exception as exc:
+                    session_info = {"checked": True, "passed": False, "error": str(exc)}
+                    errors.append(f"Application session coexistence check failed: {exc}")
+            elif session_probe_route:
+                session_info = _probe_app_session_coexistence(
+                    opener, php_url, target_url, session_probe_route, extra_headers=extra_headers
                 )
-        elif php_post_rollback_ok and target_write_ok:
-            sequence_monotonic = True
+                if not session_info.get("passed"):
+                    errors.append(str(session_info.get("error") or "Application session probe failed"))
 
-        # 5. Optional shared Redis coexistence check
-        if redis_url:
-            try:
-                redis_info = _probe_redis_coexistence(redis_url)
-            except Exception as exc:
-                redis_info = {"checked": True, "passed": False, "error": str(exc)}
-                errors.append(str(exc))
+            if cache_check_fn is not None:
+                try:
+                    c_ok = bool(cache_check_fn())
+                    cache_info = {"checked": True, "passed": c_ok}
+                    if not c_ok:
+                        errors.append("Application cache coexistence check returned False")
+                except Exception as exc:
+                    cache_info = {"checked": True, "passed": False, "error": str(exc)}
+                    errors.append(f"Application cache coexistence check failed: {exc}")
+            elif cache_probe_route:
+                cache_info = _probe_app_cache_coexistence(
+                    opener, php_url, target_url, cache_probe_route, extra_headers=extra_headers
+                )
+                if not cache_info.get("passed"):
+                    errors.append(str(cache_info.get("error") or "Application cache probe failed"))
+        finally:
+            if cleanup_probe_rows or cleanup_fn is not None:
+                cleanup_info = _cleanup_coexistence_probe_rows(
+                    opener,
+                    php_url,
+                    target_url,
+                    write_route,
+                    all_ids,
+                    cleanup_route_template=cleanup_route_template,
+                    cleanup_fn=cleanup_fn,
+                    extra_headers=extra_headers,
+                )
+                errors.extend(cleanup_info.get("errors") or [])
 
     checks_bools = [
         ("php_write_shared_db", php_write_ok),
@@ -1975,6 +2877,10 @@ def verify_coexistence_and_rollback(
     ]
     if redis_info.get("checked"):
         checks_bools.append(("shared_redis_coexistence", bool(redis_info.get("passed"))))
+    if session_info.get("checked"):
+        checks_bools.append(("app_session_coexistence", bool(session_info.get("passed"))))
+    if cache_info.get("checked"):
+        checks_bools.append(("app_cache_coexistence", bool(cache_info.get("passed"))))
 
     passed_checks = [name for name, ok in checks_bools if ok]
     total_cnt = len(checks_bools)
@@ -2008,6 +2914,10 @@ def verify_coexistence_and_rollback(
         "php_post_rollback_write_ok": php_post_rollback_ok,
         "sequence_monotonic": sequence_monotonic,
         "shared_redis": redis_info,
+        "app_session_continuity": session_info,
+        "app_cache_continuity": cache_info,
+        "cleanup": cleanup_info,
+        "probe_rows_cleaned": bool(cleanup_info.get("cleaned_ids")),
         "observed_ids": all_ids,
         "status": "verified" if all_ok else "failed",
         "errors": errors,
@@ -2029,12 +2939,20 @@ def rehearse_full_production_rollback(
     verify_session_fn: Any | None = None,
     verify_schema_revert_fn: Any | None = None,
     redis_url: str | None = None,
+    gateway_url: str | None = None,
+    allow_remote_url: bool = False,
     marker_field: str = "sku",
     workspace: Path | None = None,
     target_dir: Path | None = None,
 ) -> dict[str, Any]:
     """M57: Execute full cutover -> target write -> stop target -> restore PHP routing -> reconcile queues/sessions -> PHP mutate target row."""
     errors: list[str] = []
+    for label, u in (("php_url", php_url), ("target_url", target_url), ("gateway_url", gateway_url)):
+        if u:
+            u_err = _validate_probe_url(u, allow_remote=allow_remote_url)
+            if u_err:
+                errors.append(f"{label}: {u_err}")
+
     steps: dict[str, bool] = {
         "cutover_to_target_routing": False,
         "target_accepts_write": False,
@@ -2048,6 +2966,9 @@ def rehearse_full_production_rollback(
     }
     if redis_url:
         steps["shared_redis_continuity"] = False
+    if gateway_url:
+        steps["gateway_routes_to_target"] = False
+        steps["gateway_rolled_back_to_php"] = False
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     target_row_id: int | None = None
@@ -2066,6 +2987,16 @@ def rehearse_full_production_rollback(
         target_row_id = _extract_row_id(body_tw)
     else:
         errors.append(f"Target cutover write failed ({st_tw}): {body_tw}")
+
+    if gateway_url and steps["cutover_to_target_routing"] and steps["target_accepts_write"]:
+        try:
+            st_gw, body_gw = _http_json_probe(opener, f"{gateway_url.rstrip('/')}{read_route}")
+            if st_gw == 200 and _response_contains_marker(body_gw, marker_field, t_marker):
+                steps["gateway_routes_to_target"] = True
+            else:
+                errors.append(f"Gateway failed to serve target row '{t_marker}' after cutover (status={st_gw})")
+        except Exception as exc:
+            errors.append(f"Gateway cutover probe failed: {exc}")
 
     # 2. Stop target app and workers
     try:
@@ -2087,6 +3018,17 @@ def rehearse_full_production_rollback(
         steps["php_routing_restored"] = bool(switch_routing_fn("php"))
     except Exception as exc:
         errors.append(f"switch_routing_fn('php') failed: {exc}")
+
+    gw_rb_pre_ok = False
+    if gateway_url and steps["php_routing_restored"]:
+        try:
+            st_gw_rb, body_gw_rb = _http_json_probe(opener, f"{gateway_url.rstrip('/')}{read_route}")
+            if st_gw_rb == 200 and (not steps["target_accepts_write"] or _response_contains_marker(body_gw_rb, marker_field, t_marker)):
+                gw_rb_pre_ok = True
+            else:
+                errors.append(f"Gateway failed to route back to PHP after rollback (status={st_gw_rb})")
+        except Exception as exc:
+            errors.append(f"Gateway rollback probe failed: {exc}")
 
     missing_callbacks: list[str] = []
 
@@ -2150,6 +3092,17 @@ def rehearse_full_production_rollback(
         seq_ok = True if (target_row_id is None or php_row_id is None) else (php_row_id > target_row_id)
         if st_chk == 200 and _response_contains_marker(body_chk, marker_field, p_marker) and seq_ok:
             steps["php_post_rollback_write_monotonic"] = True
+            if gateway_url and gw_rb_pre_ok:
+                try:
+                    st_gw_post, body_gw_post = _http_json_probe(opener, f"{gateway_url.rstrip('/')}{read_route}")
+                    if st_gw_post == 200 and _response_contains_marker(body_gw_post, marker_field, p_marker):
+                        steps["gateway_rolled_back_to_php"] = True
+                    else:
+                        errors.append(
+                            f"Gateway failed to return post-rollback PHP row '{p_marker}' (status={st_gw_post})"
+                        )
+                except Exception as exc:
+                    errors.append(f"Gateway post-rollback read probe failed: {exc}")
         else:
             errors.append(f"Post-rollback PHP write/sequence check failed (seq_ok={seq_ok}, target_id={target_row_id}, php_id={php_row_id})")
     else:
@@ -2361,10 +3314,14 @@ def main(argv: list[str] | None = None) -> int:
     p_gen.add_argument("--app-name", required=True)
     p_gen.add_argument("--audit-db")
     p_gen.add_argument("--audit-inventory")
+    p_gen.add_argument("--canary-weight", action="append", default=[], help="Canary weight override (e.g. go=10).")
+    p_gen.add_argument("--tls-cert", help="Optional TLS certificate path inside gateway container.")
+    p_gen.add_argument("--tls-key", help="Optional TLS private key path inside gateway container.")
     p_gen.add_argument("--force", action="store_true")
 
     p_ver = sub.add_parser("verify", help="Verify deployment readiness & PHP independence.")
     p_ver.add_argument("--target", required=True)
+    p_ver.add_argument("--kind", choices=["go", "rust"], help="Optional target kind (go or rust).")
     p_ver.add_argument("--audit-inventory")
     p_ver.add_argument("--verify-runtime", action="store_true", help="Require live runtime deployment verification probes to pass.")
     p_ver.add_argument("--binary", help="Compiled target binary to launch and probe /up + SIGTERM shutdown.")
@@ -2388,6 +3345,9 @@ def main(argv: list[str] | None = None) -> int:
     p_coex.add_argument("--read-route")
     p_coex.add_argument("--marker-field", default="sku")
     p_coex.add_argument("--redis-url")
+    p_coex.add_argument("--session-probe-route")
+    p_coex.add_argument("--cache-probe-route")
+    p_coex.add_argument("--no-cleanup", action="store_true", help="Keep temporary coexistence probe rows instead of deleting them.")
     p_coex.add_argument("--workspace")
     p_coex.add_argument("--target")
     p_coex.add_argument("--allow-remote-url", action="store_true")
@@ -2405,6 +3365,9 @@ def main(argv: list[str] | None = None) -> int:
             allow_remote_url=args.allow_remote_url,
             target_dir=Path(args.target) if args.target else None,
             workspace=Path(args.workspace) if args.workspace else None,
+            cleanup_probe_rows=not args.no_cleanup,
+            session_probe_route=args.session_probe_route,
+            cache_probe_route=args.cache_probe_route,
         )
         encoded = json.dumps(res, indent=2) + "\n"
         if args.output:
@@ -2414,6 +3377,11 @@ def main(argv: list[str] | None = None) -> int:
         print(encoded.strip())
         return 0 if res["coexistence_verified"] else 1
     if args.command == "generate":
+        canary_weights: dict[str, int] = {}
+        for item in args.canary_weight:
+            if "=" in str(item):
+                bk, pct_s = str(item).split("=", 1)
+                canary_weights[bk.strip()] = int(pct_s.strip())
         res = generate_deployment_artifacts(
             Path(args.target),
             args.kind,
@@ -2421,6 +3389,9 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.audit_db) if args.audit_db else None,
             force=args.force,
             audit_inventory_json=Path(args.audit_inventory) if args.audit_inventory else None,
+            canary_weights=canary_weights or None,
+            tls_cert=args.tls_cert,
+            tls_key=args.tls_key,
         )
         print(json.dumps(res, indent=2))
         return 0
