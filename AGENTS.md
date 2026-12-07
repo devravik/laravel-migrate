@@ -47,6 +47,12 @@ This repository supports **Claude Code**, **Antigravity**, **Gemini CLI**, **Her
 - **Hooks**: `hooks.json` (Antigravity) & `hooks/hooks.json` (Claude Code) backed by `hooks/scripts/safety-guard.py`
 - **Deterministic Engine & Scripts**: `engine/` and `scripts/` (standard Python 3 + POSIX Bash, zero external server dependency)
 
+## Naming, Code Style & Writing Hygiene
+
+- **Practical Domain Naming Only**: Name files, test modules, test methods, functions, fixtures, CLI options, and code comments after the domain capability or behavior they implement or test (for example, `tests/test_static_php_audit_parity.py` and `def test_multiline_route_group_prefixes()`), NOT after roadmap/milestone/ticket identifiers (`test_m95`, `M101:`, `Phase 17`). Keep milestone tracking strictly inside `ROADMAP.md`, commit summaries, or PR notes.
+- **No AI Slop or Decorative Punctuation**: Avoid emdashes (`—`), en-dashes (`–`), decorative emojis, and conversational narration/filler (`Wait:`, `Whoa:`, `Now let's`) in code comments, docstrings, CLI help strings, reports, skills, and documentation. Prefer plain ASCII punctuation (`-`, `:`, `,`, `;`, or short direct sentences).
+- **Focused Comments**: Explain non-obvious invariants or why a constraint exists, not stream-of-consciousness reasoning.
+
 ## Development & Validation Commands
 
 When modifying this toolkit repository itself:

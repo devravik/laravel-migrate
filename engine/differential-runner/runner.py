@@ -1438,7 +1438,7 @@ def verify_streaming_inertia_proxy_parity(
     locale_header: str = "es",
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    """M48/M104: Verify SSE framing, Inertia 200 + 409 X-Inertia-Location, trusted proxy URLs, and localized HTTP parity."""
+    """Verify SSE framing, Inertia 200 + 409 X-Inertia-Location, trusted proxy URLs, and localized HTTP parity."""
     php_client = HttpSessionClient()
     tgt_client = HttpSessionClient()
     mismatches: list[str] = []
@@ -1519,7 +1519,7 @@ def verify_websocket_handshake_and_broadcast_parity(
     *,
     timeout: float = 5.0,
 ) -> dict[str, Any]:
-    """M104: Verify RFC 6455 HTTP 101 Switching Protocols WebSocket upgrade and Sec-WebSocket-Accept checksum."""
+    """Verify RFC 6455 HTTP 101 Switching Protocols WebSocket upgrade and Sec-WebSocket-Accept checksum."""
     parsed = urllib.parse.urlparse(ws_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if parsed.scheme == "wss" else 80)
@@ -1562,7 +1562,7 @@ def verify_livewire_snapshot_parity(
     php_payload: dict[str, Any],
     target_payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """M104: Compare Livewire /livewire/update component snapshots and effects parity."""
+    """Compare Livewire /livewire/update component snapshots and effects parity."""
     diffs = _diff_laravel_values(
         php_payload,
         target_payload,
@@ -1576,7 +1576,7 @@ def verify_outbound_vcr_cassette_parity(
     php_calls: list[dict[str, Any]],
     target_calls: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """M104: Compare outbound third-party HTTP VCR cassette interactions between PHP and Target."""
+    """Compare outbound third-party HTTP VCR cassette interactions between PHP and Target."""
     diffs: list[str] = []
     if len(php_calls) != len(target_calls):
         diffs.append(f"outbound call count mismatch: php={len(php_calls)}, target={len(target_calls)}")
@@ -1597,7 +1597,7 @@ def verify_latency_and_query_budget_gates(
     target_query_counts: dict[str, int] | None = None,
     max_query_ratio: float = 1.5,
 ) -> dict[str, Any]:
-    """M104: Compute p95 latency regression and N+1 SQL query count parity gates."""
+    """Compute p95 latency regression and N+1 SQL query count parity gates."""
     def _p95(samples: list[float]) -> float:
         if not samples:
             return 0.0

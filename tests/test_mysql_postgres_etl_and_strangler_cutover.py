@@ -1,4 +1,4 @@
-"""Regression and feature tests for Phase 18 milestones M101-M102 (DB ETL & Production Cutover)."""
+"""Tests for MySQL-to-PostgreSQL DDL normalization, chunked ETL backfill, and strangler cutover safety."""
 
 from __future__ import annotations
 
@@ -23,12 +23,12 @@ def _load(name: str, rel: str):
     return mod
 
 
-db_mod = _load("m101_db", "engine/database-comparator/compare_database.py")
-deploy_mod = _load("m102_deploy", "engine/deployment-generator/generator.py")
+db_mod = _load("etl_db", "engine/database-comparator/compare_database.py")
+deploy_mod = _load("etl_deploy", "engine/deployment-generator/generator.py")
 
 
-class TestM101ToM102DbEtlAndCutover(unittest.TestCase):
-    def test_m101_mysql_to_postgres_ddl_normalization_and_sql_parser_hardening(self) -> None:
+class TestMysqlPostgresEtlAndStranglerCutover(unittest.TestCase):
+    def test_mysql_to_postgres_ddl_normalization_and_sql_parser_hardening(self) -> None:
         eff_schema = {
             "invoices": {
                 "primary_key": ["id"],
@@ -100,7 +100,7 @@ ALTER TABLE ONLY public.orders ALTER COLUMN id SET DEFAULT nextval('public.order
         self.assertIn("pg_inherits", db_mod.POSTGRES_CATALOG_SQL)
         self.assertNotIn("s.EXPRESSION", db_mod.MYSQL_CATALOG_SQL_LEGACY)
 
-    def test_m101_chunked_resumable_etl_sync_cli_and_zero_date_sanitization(self) -> None:
+    def test_chunked_resumable_etl_sync_cli_and_zero_date_sanitization(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             src_db = ws / "src.sqlite"
@@ -160,7 +160,7 @@ ALTER TABLE ONLY public.orders ALTER COLUMN id SET DEFAULT nextval('public.order
             chk = sqlite3.connect(dst_db).execute("SELECT id, happened_at FROM events ORDER BY id").fetchall()
             self.assertEqual(chk, [(3, None), (4, "2026-02-02 00:00:00")])
 
-    def test_m102_cutover_security_strangler_directory_mount_and_health_checks(self) -> None:
+    def test_cutover_security_strangler_directory_mount_and_health_checks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             go_app = ws / "cutover-go"

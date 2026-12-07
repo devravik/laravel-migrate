@@ -1,4 +1,4 @@
-"""Regression and feature tests for Phase 17 milestones M97-M100 (Codegen Parity & Security Hardening)."""
+"""Tests for Go and Rust codegen parity, security scanning, target registry, and adapter gates."""
 
 from __future__ import annotations
 
@@ -22,15 +22,15 @@ def _load(name: str, rel: str):
     return mod
 
 
-audit_mod = _load("m97_audit", "engine/source-analysis/audit_laravel.py")
-scaffold_mod = _load("m97_scaffold", "engine/target-adapters/scaffold_target.py")
-sec_mod = _load("m97_sec", "engine/target-adapters/security_scan.py")
-reg_mod = _load("m97_reg", "engine/target-adapters/target_registry.py")
-adapter_mod = _load("m97_adapter", "engine/target-adapters/adapter.py")
+audit_mod = _load("cg_audit", "engine/source-analysis/audit_laravel.py")
+scaffold_mod = _load("cg_scaffold", "engine/target-adapters/scaffold_target.py")
+sec_mod = _load("cg_sec", "engine/target-adapters/security_scan.py")
+reg_mod = _load("cg_reg", "engine/target-adapters/target_registry.py")
+adapter_mod = _load("cg_adapter", "engine/target-adapters/adapter.py")
 
 
-class TestM97ToM100CodegenAndSecurity(unittest.TestCase):
-    def test_m97_to_m99_go_and_rust_codegen_parity_hardening(self) -> None:
+class TestCodegenParityAndSecurityGates(unittest.TestCase):
+    def test_go_and_rust_codegen_parity_hardening(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             php = ws / "legacy-php"
@@ -198,7 +198,7 @@ class StoreAccountRequest {
             rs_rbac = (rs_dir / "src" / "http" / "middleware" / "rbac.rs").read_text(encoding="utf-8")
             self.assertIn("mhr.model_type = {mtype}", rs_rbac)
 
-    def test_m100_security_scan_registry_and_adapter_hardening(self) -> None:
+    def test_security_scan_registry_and_adapter_hardening(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             go_dir = ws / "go-target"

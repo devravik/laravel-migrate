@@ -1233,7 +1233,7 @@ def build_parity_report(
             md_lines.append(
                 f"| `{sb.get('boundary_id', '')}` | `{sb.get('source_format', '')}` -> `{sb.get('target_format', '')}` "
                 f"| `{sb.get('target_reads_old', False)}` | `{sb.get('old_reads_new', False)}` "
-                f"| `{sb.get('strategy_selected', sb.get('strategy', ''))}` | `{sb.get('verification_status', 'unverified')}` (rollback=`{sb.get('rollback_verified', False)}`) — {sb.get('cutover_requirement', '')} |"
+                f"| `{sb.get('strategy_selected', sb.get('strategy', ''))}` | `{sb.get('verification_status', 'unverified')}` (rollback=`{sb.get('rollback_verified', False)}`): {sb.get('cutover_requirement', '')} |"
             )
 
     md_lines.extend(["", "## Feature Statuses", ""])

@@ -3116,7 +3116,7 @@ def etl_sync_tables(
     sanitize_zero_dates: bool = True,
     boolean_columns: set[str] | None = None,
 ) -> dict[str, Any]:
-    """M101: Chunked, crash-resumable zero-downtime keyset ETL backfill/sync with SHA-256 verification."""
+    """Chunked, crash-resumable zero-downtime keyset ETL backfill/sync with SHA-256 verification."""
     if not tables:
         raise ValueError("tables list cannot be empty for etl_sync_tables.")
     src_drv = source_driver.strip().lower()
@@ -3309,7 +3309,7 @@ def main(argv: list[str] | None = None) -> int:
     p_stream.add_argument("--chunk-size", type=int, default=250)
     p_stream.add_argument("--output")
 
-    p_etl = sub.add_parser("etl-sync", help="M101: Chunked crash-resumable keyset ETL sync/backfill with zero-date sanitization.")
+    p_etl = sub.add_parser("etl-sync", help="Chunked crash-resumable keyset ETL sync/backfill with zero-date sanitization.")
     p_etl.add_argument("--source", required=True)
     p_etl.add_argument("--target", required=True)
     p_etl.add_argument("--source-driver", default="mysql", choices=["mysql", "pgsql", "sqlite"])

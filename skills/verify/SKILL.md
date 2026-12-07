@@ -43,7 +43,7 @@ Validate that the migrated target application compiles cleanly, passes native ch
      python3 <plugin-root>/scripts/compare-database.py compare-migrations --source-dir <source_path> --target-dir <target_path> --output .laravel-migrate/verification/<go|rust>/migration-history.json
      python3 <plugin-root>/scripts/compare-database.py compare-applied-migrations --source <src_before.json> --target <tgt_before.json> --source-dir <source_path> --output .laravel-migrate/verification/<go|rust>/applied-migrations.json
      ```
-   - Capture JSON snapshots (`scripts/capture-database.py snapshot-sqlite|snapshot-pgsql|snapshot-mysql` or `scripts/snapshot-database.sh sqlite|pgsql-json|mysql-json` — or DDL SQL via `pgsql`/`mysql`) and compare schemas/transitions:
+   - Capture JSON snapshots (`scripts/capture-database.py snapshot-sqlite|snapshot-pgsql|snapshot-mysql` or `scripts/snapshot-database.sh sqlite|pgsql-json|mysql-json`, or DDL SQL via `pgsql`/`mysql`) and compare schemas/transitions:
      ```bash
      python3 <plugin-root>/scripts/compare-database.py compare-all \
        --source-before <src_before.json> --source-after <src_after.json> \

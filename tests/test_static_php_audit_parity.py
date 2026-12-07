@@ -1,4 +1,4 @@
-"""Regression and feature tests for Phase 16 milestones M95-M96 (Static Audit Parity)."""
+"""Tests for static Laravel PHP source auditing across routes, validation, models, config, and SQL schemas."""
 
 from __future__ import annotations
 
@@ -20,11 +20,11 @@ def _load(name: str, rel: str):
     return mod
 
 
-audit_mod = _load("m95_audit", "engine/source-analysis/audit_laravel.py")
+audit_mod = _load("static_php_audit", "engine/source-analysis/audit_laravel.py")
 
 
-class TestM95ToM96AuditParity(unittest.TestCase):
-    def test_m95_routes_validation_models_policies_resources_async_and_tests(self) -> None:
+class TestStaticPhpAuditParity(unittest.TestCase):
+    def test_routes_validation_models_policies_resources_async_and_tests(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             app = Path(tmp) / "legacy-php"
             for rel in (
@@ -228,7 +228,7 @@ class Order extends Model {
             self.assertIn("SmsChannel", inv["notification_details"][0]["channels"])
             self.assertEqual(inv["tests"]["cases"][0]["name"], "creates_order_ok")
 
-    def test_m96_database_env_collations_blueprint_and_hashing_comments(self) -> None:
+    def test_database_env_collations_blueprint_and_hashing_comments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             app = Path(tmp) / "shop-php"
             for rel in ("app/Models", "app/Providers", "config", "database/migrations", "database/seeders", "routes"):

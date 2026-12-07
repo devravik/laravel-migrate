@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 
-# Capability profiles keyed by observed behavioural domain / package signals — NOT Go/Rust library mappings.
+# Capability profiles keyed by observed behavioural domain and package signals, not Go/Rust library mappings.
 _DOMAIN_RULES: list[dict[str, Any]] = [
     {
         "match_tokens": ("cashier", "stripe", "paddle", "billable", "subscription"),

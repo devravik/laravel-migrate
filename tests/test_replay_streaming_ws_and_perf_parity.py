@@ -1,4 +1,4 @@
-"""Tests for M103-M104 behavioural replay, SSE/Inertia 409, WS handshake, Livewire, VCR, and p95/query gates."""
+"""Tests for multipart/HMAC replay, SSE streaming, Inertia 409, WebSocket handshakes, Livewire, VCR, and latency gates."""
 
 from __future__ import annotations
 
@@ -29,9 +29,9 @@ def _load_module(name: str, rel_path: str):
     return mod
 
 
-contracts_mod = _load_module("contract_store_m103", "engine/contract-store/contracts.py")
-capture_mod = _load_module("behaviour_capture_m103", "engine/behaviour-capture/capture.py")
-runner_mod = _load_module("diff_runner_m103", "engine/differential-runner/runner.py")
+contracts_mod = _load_module("contract_store_replay", "engine/contract-store/contracts.py")
+capture_mod = _load_module("behaviour_capture_replay", "engine/behaviour-capture/capture.py")
+runner_mod = _load_module("diff_runner_replay", "engine/differential-runner/runner.py")
 
 
 class _MockParityHandler(BaseHTTPRequestHandler):
@@ -157,7 +157,7 @@ class _RustMockHandler(_MockParityHandler):
     role = "rust"
 
 
-class TestM103M104ReplayAndParity(unittest.TestCase):
+class TestReplayStreamingWsAndPerfParity(unittest.TestCase):
     def setUp(self) -> None:
         self.php_srv = ThreadingHTTPServer(("127.0.0.1", 0), _PhpMockHandler)
         self.go_srv = ThreadingHTTPServer(("127.0.0.1", 0), _GoMockHandler)
@@ -233,7 +233,7 @@ class TestM103M104ReplayAndParity(unittest.TestCase):
         self.assertEqual(contracts_mod._lookup_dotpath({"items": [{"name": "first"}, {"name": "second"}]}, "items.1.name"), "second")
 
     def test_capture_broadcast_and_multi_resource_three_way_spec(self) -> None:
-        tmp = Path(tempfile.mkdtemp(prefix="lm_m103_cap_"))
+        tmp = Path(tempfile.mkdtemp(prefix="lm_replay_cap_"))
         try:
             audit_dir = tmp / "audit"
             src_dir = tmp / "src"

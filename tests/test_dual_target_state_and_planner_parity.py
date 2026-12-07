@@ -1,4 +1,4 @@
-"""Regression and feature tests for Phase 15 milestones M92-M94."""
+"""Tests for dual-target state isolation, safety guard rules, planner DAG accuracy, and CLI scripts."""
 
 from __future__ import annotations
 
@@ -22,18 +22,18 @@ def _load(name: str, rel: str):
     return mod
 
 
-state_mod = _load("m92_state", "engine/checkpoint-manager/state_manager.py")
-guard_mod = _load("m92_guard", "hooks/scripts/safety-guard.py")
-fi_mod = _load("m92_fi", "engine/framework-intelligence/discover.py")
-adapter_mod = _load("m92_adapter", "engine/target-adapters/adapter.py")
-report_mod = _load("m92_report", "engine/reporting/parity_report.py")
-planner_mod = _load("m93_planner", "engine/migration-planner/planner.py")
-proj_mod = _load("m93_proj", "engine/project-discovery/discover.py")
-advisor_mod = _load("m93_advisor", "engine/source-analysis/package_advisor.py")
+state_mod = _load("dt_state", "engine/checkpoint-manager/state_manager.py")
+guard_mod = _load("dt_guard", "hooks/scripts/safety-guard.py")
+fi_mod = _load("dt_fi", "engine/framework-intelligence/discover.py")
+adapter_mod = _load("dt_adapter", "engine/target-adapters/adapter.py")
+report_mod = _load("dt_report", "engine/reporting/parity_report.py")
+planner_mod = _load("dt_planner", "engine/migration-planner/planner.py")
+proj_mod = _load("dt_proj", "engine/project-discovery/discover.py")
+advisor_mod = _load("dt_advisor", "engine/source-analysis/package_advisor.py")
 
 
-class TestM92ToM94Foundation(unittest.TestCase):
-    def test_m92_dual_target_approval_fingerprints_and_guard_isolation(self) -> None:
+class TestDualTargetStateAndPlannerParity(unittest.TestCase):
+    def test_dual_target_approval_fingerprints_and_guard_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             php = ws / "app-php"
@@ -96,7 +96,7 @@ class TestM92ToM94Foundation(unittest.TestCase):
             )
             self.assertFalse(ok_redir)
 
-    def test_m92_framework_intelligence_and_parity_report_fixes(self) -> None:
+    def test_framework_intelligence_and_parity_report_fixes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             go_app = ws / "app-go"
@@ -152,7 +152,7 @@ class TestM92ToM94Foundation(unittest.TestCase):
             route_entry = next(e for e in ledger["entries"] if e["kind"] == "route")
             self.assertEqual(route_entry["verification_status"], "verified")
 
-    def test_m93_planner_discovery_and_package_advisor_accuracy(self) -> None:
+    def test_planner_discovery_and_package_advisor_accuracy(self) -> None:
         self.assertEqual(planner_mod._slug_from_uri("/api/v1/orders/{id}"), "orders")
         self.assertEqual(planner_mod._slug_from_uri("/api/v1/users"), "users")
 
@@ -186,7 +186,7 @@ class TestM92ToM94Foundation(unittest.TestCase):
         item = next(p for p in res["packages"] if p["package"] == "acme/custom")
         self.assertEqual(item["verification_status"], "unverified")
 
-    def test_m94_hermes_scripts_and_app_root_discovery(self) -> None:
+    def test_hermes_scripts_and_app_root_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             php = ws / "shop-php"
