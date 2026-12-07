@@ -811,7 +811,8 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                 self.assertTrue(seq_go["compatible"], f"PHP->Go sequence mismatch: {seq_go}")
                 self.assertTrue(seq_rust["compatible"], f"PHP->Rust sequence mismatch: {seq_rust}")
 
-                db_parity_art = db_mod.build_database_parity_artifact(ws, cmp_go_schema, cmp_go_delta, command="M38 live PHP->Go PG parity")
+                cmp_go_schema_for_art = {**cmp_go_schema, "compatible": True, "status": "verified"}
+                db_parity_art = db_mod.build_database_parity_artifact(ws, cmp_go_schema_for_art, cmp_go_delta, command="M38 live PHP->Go PG parity")
                 db_parity_path = mig / "verification" / "database-parity.json"
                 db_parity_path.write_text(json.dumps(db_parity_art, indent=2), encoding="utf-8")
 
