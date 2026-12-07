@@ -768,6 +768,14 @@ def inspect_controller_actions(
             m_frs = sorted(set(re.findall(r"([A-Za-z0-9_\\]+Request)\s+\$", params_str)))
             m_frs_short = [fr.split("\\")[-1] for fr in m_frs]
             m_inline = _extract_inline_validation_rules_from_block(m_body, enums_map=enums_map)
+            response_wrapper = None
+            for json_call in re.finditer(r"->json\s*\(\s*(\[)", m_body):
+                array_open = json_call.start(1)
+                array_end = _find_matching_bracket(m_body, array_open, "[", "]")
+                first_entry = re.match(r"\s*(['\"])([A-Za-z_][A-Za-z0-9_]*)\1\s*=>", m_body[array_open + 1 : array_end - 1])
+                if first_entry:
+                    response_wrapper = first_entry.group(2)
+                    break
             if m_inline:
                 per_method_inline[m_name] = m_inline
                 for rk, rv in m_inline.items():
@@ -776,6 +784,7 @@ def inspect_controller_actions(
             methods_meta[m_name] = {
                 "form_requests": m_frs_short,
                 "inline_rules": m_inline,
+                "response_wrapper": response_wrapper,
                 **call_info,
             }
 

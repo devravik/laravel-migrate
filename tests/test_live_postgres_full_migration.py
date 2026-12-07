@@ -213,12 +213,30 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                     '\tif !hmac.Equal([]byte(expected), []byte(sig)) {\n'
                     '\t\treturn web.JSON(map[string]string{"message": "Invalid signature"}).WithStatus(403)\n'
                     '\t}\n'
-                    '\tdata, err := os.ReadFile(filepath.Join("storage", "app", rel))\n'
+                    '\tfull, ok := resolveSafeDownloadPath(rel)\n'
+                    '\tif !ok { return web.JSON(map[string]string{"message": "Not found"}).WithStatus(404) }\n'
+                    '\tdata, err := os.ReadFile(full)\n'
                     '\tif err != nil {\n'
                     '\t\treturn web.JSON(map[string]string{"message": "Not found"}).WithStatus(404)\n'
                     '\t}\n'
                     '\tsum := sha256.Sum256(data)\n'
                     '\treturn web.Attachment(filepath.Base(rel), bytes.NewReader(data)).WithHeader("X-File-SHA256", hex.EncodeToString(sum[:]))\n'
+                    '}\n\n'
+                    'func resolveSafeDownloadPath(rel string) (string, bool) {\n'
+                    '\tcleaned := filepath.Clean("/" + strings.TrimSpace(rel))\n'
+                    '\ttrimmed := strings.TrimPrefix(cleaned, "/")\n'
+                    '\tif trimmed == "" || trimmed == "." || strings.Contains(trimmed, "..") { return "", false }\n'
+                    '\troot, err := filepath.Abs(filepath.Join("storage", "app"))\n'
+                    '\tif err != nil { return "", false }\n'
+                    '\tevalRoot, err := filepath.EvalSymlinks(root)\n'
+                    '\tif err != nil { return "", false }\n'
+                    '\tfull, err := filepath.EvalSymlinks(filepath.Join(root, trimmed))\n'
+                    '\tif err != nil { return "", false }\n'
+                    '\trelCheck, err := filepath.Rel(evalRoot, full)\n'
+                    '\tif err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) { return "", false }\n'
+                    '\tinfo, err := os.Stat(full)\n'
+                    '\tif err != nil || info.IsDir() { return "", false }\n'
+                    '\treturn full, true\n'
                     '}\n',
                     encoding="utf-8",
                 )
@@ -521,11 +539,11 @@ class TestLivePostgresFullMigration(unittest.TestCase):
 
                 # 4. Run native Go & Rust Postgres migrations + native feature tests
                 (go_app / ".env").write_text(
-                    f"APP_NAME=OrdersGo\nAPP_ENV=local\nAPP_DEBUG=true\nAPP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nWEBHOOK_SECRET=whsec_m38_live_secret\nDATABASE_URL={go_dsn}\n",
+                    "APP_NAME=OrdersGo\nAPP_ENV=local\nAPP_DEBUG=true\nAPP_KEY=replace_me_at_runtime\nWEBHOOK_SECRET=replace_me_at_runtime\nDATABASE_URL=\n",
                     encoding="utf-8",
                 )
                 (rust_app / ".env").write_text(
-                    f"APP_NAME=OrdersRust\nAPP_ENV=local\nAPP_DEBUG=true\nAPP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nWEBHOOK_SECRET=whsec_m38_live_secret\nDATABASE_URL={rust_dsn}\n",
+                    "APP_NAME=OrdersRust\nAPP_ENV=local\nAPP_DEBUG=true\nAPP_KEY=replace_me_at_runtime\nWEBHOOK_SECRET=replace_me_at_runtime\nDATABASE_URL=\n",
                     encoding="utf-8",
                 )
 
