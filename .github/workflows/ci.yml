@@ -237,7 +237,10 @@ jobs:
       - name: Install MySQL client & Laravel CLI
         run: |
           echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends mysql-client
+          if ! command -v mysql >/dev/null 2>&1 || ! command -v mysqldump >/dev/null 2>&1; then
+            sudo apt-mark hold mysql-server mysql-server-core 2>/dev/null || true
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends mysql-client
+          fi
           curl -fsSL https://laravel.com/install.sh | LARAVEL_CLI_NO_MODIFY_PATH=1 sh
           echo "$HOME/.laravel/bin" >> "$GITHUB_PATH"
           "$HOME/.laravel/bin/laravel" --version
