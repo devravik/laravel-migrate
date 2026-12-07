@@ -10,6 +10,7 @@ import http.cookiejar
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -124,37 +125,51 @@ def parse_set_cookie_attributes(set_cookies: list[str]) -> dict[str, dict[str, A
     return attrs
 
 
+def _mp_escape(val: str) -> str:
+    return val.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
+
+
 def _encode_multipart(
     fields: dict[str, Any] | None,
     files: dict[str, Any],
 ) -> tuple[bytes, str]:
-    """Encode multipart/form-data fields and file specs into bytes + Content-Type header."""
+    """Encode multipart/form-data fields (including repeated arrays) and file specs safely into bytes + Content-Type header."""
     boundary = f"----laravelMigrateBoundary{uuid.uuid4().hex}"
     chunks: list[bytes] = []
 
     for k, v in (fields or {}).items():
-        chunks.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8")
-        )
+        if v is None:
+            continue
+        vals = v if isinstance(v, (list, tuple)) else [v]
+        esc_k = _mp_escape(str(k))
+        for item_v in vals:
+            if item_v is None:
+                continue
+            chunks.append(
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{esc_k}"\r\n\r\n{item_v}\r\n'.encode("utf-8")
+            )
 
     for field_name, file_spec in files.items():
-        spec_d = file_spec if isinstance(file_spec, dict) else {"content": str(file_spec)}
-        filename = str(spec_d.get("filename") or f"{field_name}.bin")
-        ctype = str(spec_d.get("content_type") or "application/octet-stream")
-        if spec_d.get("content_base64"):
-            raw_content = base64.b64decode(str(spec_d["content_base64"]))
-        elif spec_d.get("path"):
-            raw_content = Path(str(spec_d["path"])).read_bytes()
-        else:
-            raw_val = spec_d.get("content", "")
-            raw_content = raw_val if isinstance(raw_val, bytes) else str(raw_val).encode("utf-8")
-        chunks.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\nContent-Type: {ctype}\r\n\r\n'.encode(
-                "utf-8"
+        file_list = file_spec if isinstance(file_spec, list) else [file_spec]
+        esc_fn = _mp_escape(str(field_name))
+        for item_spec in file_list:
+            spec_d = item_spec if isinstance(item_spec, dict) else {"content": str(item_spec)}
+            filename = _mp_escape(str(spec_d.get("filename") or f"{field_name}.bin"))
+            ctype = _mp_escape(str(spec_d.get("content_type") or "application/octet-stream"))
+            if spec_d.get("content_base64"):
+                raw_content = base64.b64decode(str(spec_d["content_base64"]))
+            elif spec_d.get("path"):
+                raw_content = Path(str(spec_d["path"])).read_bytes()
+            else:
+                raw_val = spec_d.get("content", "")
+                raw_content = raw_val if isinstance(raw_val, bytes) else str(raw_val).encode("utf-8")
+            chunks.append(
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{esc_fn}"; filename="{filename}"\r\nContent-Type: {ctype}\r\n\r\n'.encode(
+                    "utf-8"
+                )
+                + raw_content
+                + b"\r\n"
             )
-            + raw_content
-            + b"\r\n"
-        )
 
     chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
     return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
@@ -165,6 +180,8 @@ def _lookup_dotpath(obj: Any, path: str) -> Any:
     for part in path.split("."):
         if isinstance(cur, dict) and part in cur:
             cur = cur[part]
+        elif isinstance(cur, list) and part.isdigit() and 0 <= int(part) < len(cur):
+            cur = cur[int(part)]
         else:
             return None
     return cur
@@ -219,8 +236,11 @@ class HttpSessionClient:
             body_bytes = json.dumps(spec["json_body"]).encode("utf-8")
             headers.setdefault("Content-Type", "application/json")
         elif spec.get("form_body") is not None:
-            body_bytes = urllib.parse.urlencode(spec["form_body"]).encode("utf-8")
+            body_bytes = urllib.parse.urlencode(spec["form_body"], doseq=True).encode("utf-8")
             headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+        elif spec.get("body") is not None:
+            raw_b = spec["body"]
+            body_bytes = raw_b if isinstance(raw_b, bytes) else str(raw_b).encode("utf-8")
 
         hmac_cfg = spec.get("hmac")
         if isinstance(hmac_cfg, dict):
@@ -230,23 +250,65 @@ class HttpSessionClient:
             elif hmac_cfg.get("secret") and hmac_cfg.get("secret") != "<redacted>":
                 secret = str(hmac_cfg["secret"])
             if secret:
-                digest = hmac.new(secret.encode("utf-8"), body_bytes or b"", hashlib.sha256).hexdigest()
-                sig_hdr = str(hmac_cfg.get("header") or "X-Webhook-Signature")
-                sig_prefix = str(hmac_cfg.get("prefix") or "")
-                headers[sig_hdr] = f"{sig_prefix}{digest}"
+                scheme = str(hmac_cfg.get("scheme") or "plain").lower()
+                alg_name = str(hmac_cfg.get("algorithm") or "sha256").lower()
+                hash_fn = {"sha256": hashlib.sha256, "sha512": hashlib.sha512, "sha1": hashlib.sha1}.get(alg_name, hashlib.sha256)
+                ts_val = str(hmac_cfg.get("timestamp") or int(time.time()))
+                payload_b = body_bytes or b""
+                if scheme == "stripe":
+                    signed_payload = f"{ts_val}.".encode("utf-8") + payload_b
+                    digest = hmac.new(secret.encode("utf-8"), signed_payload, hash_fn).hexdigest()
+                    sig_hdr = str(hmac_cfg.get("header") or "Stripe-Signature")
+                    headers[sig_hdr] = f"t={ts_val},v1={digest}"
+                elif scheme == "slack":
+                    signed_payload = f"v0:{ts_val}:".encode("utf-8") + payload_b
+                    digest = hmac.new(secret.encode("utf-8"), signed_payload, hash_fn).hexdigest()
+                    headers[str(hmac_cfg.get("timestamp_header") or "X-Slack-Request-Timestamp")] = ts_val
+                    headers[str(hmac_cfg.get("header") or "X-Slack-Signature")] = f"v0={digest}"
+                elif scheme == "svix":
+                    msg_id = str(hmac_cfg.get("msg_id") or f"msg_{uuid.uuid4().hex[:12]}")
+                    signed_payload = f"{msg_id}.{ts_val}.".encode("utf-8") + payload_b
+                    b64 = base64.b64encode(hmac.new(secret.encode("utf-8"), signed_payload, hash_fn).digest()).decode("ascii")
+                    headers.setdefault("webhook-id", msg_id)
+                    headers.setdefault("webhook-timestamp", ts_val)
+                    headers[str(hmac_cfg.get("header") or "webhook-signature")] = f"v1,{b64}"
+                else:
+                    mac_raw = hmac.new(secret.encode("utf-8"), payload_b, hash_fn).digest()
+                    digest = base64.b64encode(mac_raw).decode("ascii") if hmac_cfg.get("encoding") == "base64" else mac_raw.hex()
+                    sig_hdr = str(hmac_cfg.get("header") or "X-Webhook-Signature")
+                    sig_prefix = str(hmac_cfg.get("prefix") or "")
+                    headers[sig_hdr] = f"{sig_prefix}{digest}"
 
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
         set_cookies: list[str] = []
+        t_start = time.monotonic()
         try:
             with opener.open(req, timeout=timeout) as resp:
                 status = resp.status
                 resp_headers, set_cookies = _extract_headers_and_cookies(resp.headers)
-                raw_body = resp.read()
+                ctype_low = resp_headers.get("content-type", "").lower()
+                if "text/event-stream" in ctype_low:
+                    max_sse_bytes = int(spec.get("sse_max_bytes") or 65536)
+                    raw_chunks: list[bytes] = []
+                    total_b = 0
+                    while total_b < max_sse_bytes:
+                        line = resp.readline(8192)
+                        if not line:
+                            break
+                        raw_chunks.append(line)
+                        total_b += len(line)
+                        if spec.get("sse_stop_on_blank") and line in (b"\n", b"\r\n"):
+                            if total_b > 2:
+                                break
+                    raw_body = b"".join(raw_chunks)
+                else:
+                    raw_body = resp.read()
         except urllib.error.HTTPError as err:
             with err:
                 status = err.code
                 resp_headers, set_cookies = _extract_headers_and_cookies(err.headers)
                 raw_body = err.read()
+        elapsed_ms = round((time.monotonic() - t_start) * 1000.0, 2)
 
         text_body = raw_body.decode("utf-8", errors="replace")
         parsed_json: Any = None
@@ -299,6 +361,7 @@ class HttpSessionClient:
             "byte_length": len(raw_body),
             "raw_sha256": hashlib.sha256(raw_body).hexdigest(),
             "json": parsed_json,
+            "elapsed_ms": elapsed_ms,
         }
 
 

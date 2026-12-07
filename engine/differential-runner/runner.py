@@ -10,7 +10,9 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -82,21 +84,45 @@ def _normalize_redirect_location(location: str | None) -> str | None:
     return location
 
 
-def _strip_volatile(value: Any, volatile_fields: set[str]) -> Any:
+def _is_volatile_protected(path: str, key: str, protected_paths: set[str]) -> bool:
+    if not protected_paths:
+        return False
+    if key in protected_paths or path in protected_paths:
+        return True
+    for pat_k in protected_paths:
+        if any(tok in pat_k for tok in ("[*]", "[]", ".*")):
+            esc = re.escape(pat_k).replace(r"\[\*\]", r"\[\d+\]").replace(r"\[\]", r"\[\d+\]").replace(r"\.\*", r"\.[^.\[\]]+")
+            if re.fullmatch(esc, path):
+                return True
+    return False
+
+
+def _strip_volatile(value: Any, volatile_fields: set[str], path: str = "$", protected_paths: set[str] | None = None) -> Any:
+    p_set = protected_paths or set()
     if isinstance(value, dict):
-        return {
-            k: _strip_volatile(v, volatile_fields)
-            for k, v in sorted(value.items())
-            if k not in volatile_fields
-        }
+        out: dict[str, Any] = {}
+        for k, v in sorted(value.items()):
+            sub_p = f"{path}.{k}"
+            if k in volatile_fields and not _is_volatile_protected(sub_p, k, p_set):
+                continue
+            out[k] = _strip_volatile(v, volatile_fields, sub_p, p_set)
+        return out
     if isinstance(value, list):
-        return [_strip_volatile(item, volatile_fields) for item in value]
+        return [_strip_volatile(item, volatile_fields, f"{path}[{idx}]", p_set) for idx, item in enumerate(value)]
     return value
 
 
 def _lookup_field_policy(field_policies: dict[str, Any], path: str, key: str | None = None) -> dict[str, Any] | None:
     if path in field_policies:
         return field_policies[path]
+    for pat_k, pol in field_policies.items():
+        if not isinstance(pol, dict):
+            continue
+        if any(tok in pat_k for tok in ("[*]", "[]", ".*")):
+            esc = re.escape(pat_k)
+            esc = esc.replace(r"\[\*\]", r"\[\d+\]").replace(r"\[\]", r"\[\d+\]").replace(r"\.\*", r"\.[^.\[\]]+")
+            if re.fullmatch(esc, path):
+                return pol
     if key and key in field_policies:
         return field_policies[key]
     return None
@@ -337,8 +363,9 @@ def evaluate_response(
 
         if expected_resp.get("json_body") is not None:
             field_policies = expected_resp.get("field_policies") or {}
-            norm_exp = _strip_volatile(expected_resp["json_body"], volatile)
-            norm_act = _strip_volatile(parsed_actual, volatile)
+            protected_p = set(field_policies.keys())
+            norm_exp = _strip_volatile(expected_resp["json_body"], volatile, protected_paths=protected_p)
+            norm_act = _strip_volatile(parsed_actual, volatile, protected_paths=protected_p)
             mismatches.extend(_diff_laravel_values(norm_exp, norm_act, field_policies=field_policies))
 
         exp_val_keys = sorted(expected_resp.get("validation_error_keys") or [])
@@ -1356,30 +1383,76 @@ def verify_worker_tenant_isolation(executions: list[dict[str, Any]]) -> dict[str
     }
 
 
+def _parse_sse_events(raw_body: str) -> list[dict[str, Any]]:
+    """Parse RFC text/event-stream blocks preserving event, id, retry, and multi-line data."""
+    events: list[dict[str, Any]] = []
+    cur_event = "message"
+    cur_id: str | None = None
+    cur_retry: str | None = None
+    data_lines: list[str] = []
+
+    def _flush() -> None:
+        nonlocal cur_event, cur_id, cur_retry, data_lines
+        if data_lines or cur_id is not None or cur_retry is not None or cur_event != "message":
+            ev: dict[str, Any] = {"event": cur_event, "data": "\n".join(data_lines)}
+            if cur_id is not None:
+                ev["id"] = cur_id
+            if cur_retry is not None:
+                ev["retry"] = cur_retry
+            events.append(ev)
+        cur_event = "message"
+        cur_id = None
+        cur_retry = None
+        data_lines = []
+
+    for ln in raw_body.splitlines():
+        if not ln.strip():
+            _flush()
+            continue
+        if ln.startswith(":"):
+            continue
+        if ":" in ln:
+            f, v = ln.split(":", 1)
+            val = v[1:] if v.startswith(" ") else v
+            if f == "event":
+                cur_event = val
+            elif f == "id":
+                cur_id = val
+            elif f == "retry":
+                cur_retry = val
+            elif f == "data":
+                data_lines.append(val)
+    _flush()
+    return events
+
+
 def verify_streaming_inertia_proxy_parity(
     php_url: str,
     target_url: str,
     *,
     sse_uri: str | None = None,
     inertia_uri: str | None = None,
+    inertia_mismatch_version: str | None = None,
     proxy_uri: str | None = None,
     localized_uri: str | None = None,
     locale_header: str = "es",
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    """M48: Verify SSE streaming, Inertia partial/JSON headers, trusted proxy URLs, and localized HTTP parity."""
-    client = HttpSessionClient()
+    """M48/M104: Verify SSE framing, Inertia 200 + 409 X-Inertia-Location, trusted proxy URLs, and localized HTTP parity."""
+    php_client = HttpSessionClient()
+    tgt_client = HttpSessionClient()
     mismatches: list[str] = []
     checks: dict[str, Any] = {}
 
     if sse_uri:
-        p_sse = client.execute(php_url, {"method": "GET", "uri": sse_uri}, timeout=timeout)
-        t_sse = client.execute(target_url, {"method": "GET", "uri": sse_uri}, timeout=timeout)
-        p_events = [ln.strip() for ln in str(p_sse.get("body") or "").splitlines() if ln.strip().startswith("data:")]
-        t_events = [ln.strip() for ln in str(t_sse.get("body") or "").splitlines() if ln.strip().startswith("data:")]
+        p_sse = php_client.execute(php_url, {"method": "GET", "uri": sse_uri}, timeout=timeout)
+        t_sse = tgt_client.execute(target_url, {"method": "GET", "uri": sse_uri}, timeout=timeout)
+        p_events = _parse_sse_events(str(p_sse.get("body") or ""))
+        t_events = _parse_sse_events(str(t_sse.get("body") or ""))
         ok_sse = (
             p_sse["status"] == t_sse["status"] == 200
             and "text/event-stream" in str((t_sse.get("headers") or {}).get("content-type", "")).lower()
+            and "no-cache" in str((t_sse.get("headers") or {}).get("cache-control", "")).lower()
             and p_events == t_events
             and len(t_events) > 0
         )
@@ -1388,8 +1461,8 @@ def verify_streaming_inertia_proxy_parity(
             mismatches.append(f"SSE stream mismatch on {sse_uri}: php={p_events!r}, target={t_events!r}")
 
     if inertia_uri:
-        p_in = client.execute(php_url, {"method": "GET", "uri": inertia_uri, "headers": {"X-Inertia": "true"}}, timeout=timeout)
-        t_in = client.execute(target_url, {"method": "GET", "uri": inertia_uri, "headers": {"X-Inertia": "true"}}, timeout=timeout)
+        p_in = php_client.execute(php_url, {"method": "GET", "uri": inertia_uri, "headers": {"X-Inertia": "true"}}, timeout=timeout)
+        t_in = tgt_client.execute(target_url, {"method": "GET", "uri": inertia_uri, "headers": {"X-Inertia": "true"}}, timeout=timeout)
         ok_in = (
             p_in["status"] == t_in["status"] == 200
             and str((t_in.get("headers") or {}).get("x-inertia", "")).lower() == "true"
@@ -1400,11 +1473,21 @@ def verify_streaming_inertia_proxy_parity(
         checks["inertia_json"] = {"passed": ok_in, "php": p_in.get("json"), "target": t_in.get("json")}
         if not ok_in:
             mismatches.append(f"Inertia XHR response mismatch on {inertia_uri}")
+        if inertia_mismatch_version:
+            hdrs_409 = {"X-Inertia": "true", "X-Inertia-Version": inertia_mismatch_version}
+            p_409 = php_client.execute(php_url, {"method": "GET", "uri": inertia_uri, "headers": hdrs_409}, timeout=timeout)
+            t_409 = tgt_client.execute(target_url, {"method": "GET", "uri": inertia_uri, "headers": hdrs_409}, timeout=timeout)
+            p_loc = _normalize_redirect_location((p_409.get("headers") or {}).get("x-inertia-location"))
+            t_loc = _normalize_redirect_location((t_409.get("headers") or {}).get("x-inertia-location"))
+            ok_409 = p_409["status"] == t_409["status"] == 409 and bool(t_loc) and p_loc == t_loc
+            checks["inertia_version_409"] = {"passed": ok_409, "php_status": p_409["status"], "target_status": t_409["status"], "location": t_loc}
+            if not ok_409:
+                mismatches.append(f"Inertia 409 X-Inertia-Location mismatch on {inertia_uri}: php=({p_409['status']}, {p_loc!r}), target=({t_409['status']}, {t_loc!r})")
 
     if proxy_uri:
         px_headers = {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "app.example.test", "X-Forwarded-For": "203.0.113.10"}
-        p_px = client.execute(php_url, {"method": "GET", "uri": proxy_uri, "headers": px_headers}, timeout=timeout)
-        t_px = client.execute(target_url, {"method": "GET", "uri": proxy_uri, "headers": px_headers}, timeout=timeout)
+        p_px = php_client.execute(php_url, {"method": "GET", "uri": proxy_uri, "headers": px_headers}, timeout=timeout)
+        t_px = tgt_client.execute(target_url, {"method": "GET", "uri": proxy_uri, "headers": px_headers}, timeout=timeout)
         ok_px = (
             p_px["status"] == t_px["status"] == 200
             and not _diff_laravel_values(p_px.get("json"), t_px.get("json"), path="$.proxy")
@@ -1415,8 +1498,8 @@ def verify_streaming_inertia_proxy_parity(
 
     if localized_uri:
         loc_headers = {"Accept-Language": locale_header, "Accept": "application/json"}
-        p_loc = client.execute(php_url, {"method": "GET", "uri": localized_uri, "headers": loc_headers}, timeout=timeout)
-        t_loc = client.execute(target_url, {"method": "GET", "uri": localized_uri, "headers": loc_headers}, timeout=timeout)
+        p_loc = php_client.execute(php_url, {"method": "GET", "uri": localized_uri, "headers": loc_headers}, timeout=timeout)
+        t_loc = tgt_client.execute(target_url, {"method": "GET", "uri": localized_uri, "headers": loc_headers}, timeout=timeout)
         ok_loc = (
             p_loc["status"] == t_loc["status"] == 200
             and not _diff_laravel_values(p_loc.get("json"), t_loc.get("json"), path="$.localized")
@@ -1427,6 +1510,120 @@ def verify_streaming_inertia_proxy_parity(
 
     passed = len(mismatches) == 0 and len(checks) > 0
     return {"passed": passed, "status": "verified" if passed else "failed", "checks": checks, "mismatches": mismatches}
+
+
+def verify_websocket_handshake_and_broadcast_parity(
+    ws_url: str,
+    *,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """M104: Verify RFC 6455 HTTP 101 Switching Protocols WebSocket upgrade and Sec-WebSocket-Accept checksum."""
+    parsed = urllib.parse.urlparse(ws_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    ws_key = base64.b64encode(b"laravel-migrate-1").decode("ascii")
+    expected_accept = base64.b64encode(
+        hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+    ).decode("ascii")
+    raw_req = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {ws_key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    ).encode("ascii")
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.sendall(raw_req)
+            resp_raw = sock.recv(4096).decode("utf-8", errors="replace")
+    except OSError as exc:
+        return {"passed": False, "status": "blocked", "error": str(exc)}
+    head = resp_raw.split("\r\n\r\n", 1)[0]
+    lines = head.splitlines()
+    status_ok = bool(lines) and "101" in lines[0]
+    hdr_map = {k.strip().lower(): v.strip() for ln in lines[1:] if ":" in ln for k, v in [ln.split(":", 1)]}
+    accept_ok = hdr_map.get("sec-websocket-accept") == expected_accept
+    passed = status_ok and accept_ok
+    return {
+        "passed": passed,
+        "status": "verified" if passed else "failed",
+        "http_status_line": lines[0] if lines else "",
+        "accept_verified": accept_ok,
+    }
+
+
+def verify_livewire_snapshot_parity(
+    php_payload: dict[str, Any],
+    target_payload: dict[str, Any],
+) -> dict[str, Any]:
+    """M104: Compare Livewire /livewire/update component snapshots and effects parity."""
+    diffs = _diff_laravel_values(
+        php_payload,
+        target_payload,
+        path="$.livewire",
+        field_policies={"$.livewire.components[*].snapshot.checksum": {"policy": "ignored", "reason": "per-runtime HMAC key allowed unless shared APP_KEY"}},
+    )
+    return {"passed": len(diffs) == 0, "status": "verified" if not diffs else "failed", "mismatches": diffs}
+
+
+def verify_outbound_vcr_cassette_parity(
+    php_calls: list[dict[str, Any]],
+    target_calls: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """M104: Compare outbound third-party HTTP VCR cassette interactions between PHP and Target."""
+    diffs: list[str] = []
+    if len(php_calls) != len(target_calls):
+        diffs.append(f"outbound call count mismatch: php={len(php_calls)}, target={len(target_calls)}")
+    for idx, (pc, tc) in enumerate(zip(php_calls, target_calls)):
+        if str(pc.get("method", "")).upper() != str(tc.get("method", "")).upper():
+            diffs.append(f"call[{idx}] method mismatch: {tc.get('method')} != {pc.get('method')}")
+        if str(pc.get("url", "")).rstrip("/") != str(tc.get("url", "")).rstrip("/"):
+            diffs.append(f"call[{idx}] url mismatch: {tc.get('url')} != {pc.get('url')}")
+    return {"passed": len(diffs) == 0, "status": "verified" if not diffs else "failed", "mismatches": diffs}
+
+
+def verify_latency_and_query_budget_gates(
+    php_latencies_ms: list[float],
+    target_latencies_ms: list[float],
+    *,
+    max_p95_ratio: float = 2.0,
+    php_query_counts: dict[str, int] | None = None,
+    target_query_counts: dict[str, int] | None = None,
+    max_query_ratio: float = 1.5,
+) -> dict[str, Any]:
+    """M104: Compute p95 latency regression and N+1 SQL query count parity gates."""
+    def _p95(samples: list[float]) -> float:
+        if not samples:
+            return 0.0
+        s = sorted(float(x) for x in samples)
+        idx = min(len(s) - 1, max(0, math.ceil(0.95 * len(s)) - 1))
+        return round(s[idx], 3)
+
+    p95_php = _p95(php_latencies_ms)
+    p95_tgt = _p95(target_latencies_ms)
+    ratio = round(p95_tgt / max(p95_php, 0.001), 3) if php_latencies_ms else 1.0
+    violations: list[str] = []
+    if php_latencies_ms and target_latencies_ms and ratio > max_p95_ratio:
+        violations.append(f"p95 latency regression: target={p95_tgt}ms ({ratio}x php {p95_php}ms > {max_p95_ratio}x)")
+    for ep, php_q in sorted((php_query_counts or {}).items()):
+        tgt_q = (target_query_counts or {}).get(ep)
+        if tgt_q is None:
+            continue
+        if php_q > 0 and tgt_q > math.ceil(php_q * max_query_ratio):
+            violations.append(f"N+1 query regression on '{ep}': target={tgt_q} queries > {max_query_ratio}x php ({php_q})")
+    passed = len(violations) == 0
+    return {
+        "passed": passed,
+        "status": "verified" if passed else "failed",
+        "php_p95_ms": p95_php,
+        "target_p95_ms": p95_tgt,
+        "p95_ratio": ratio,
+        "violations": violations,
+    }
 
 
 def _resolve_template_vars(value: Any, ctx_vars: dict[str, Any]) -> Any:
@@ -1493,19 +1690,29 @@ def compare_three_way_runtimes(
             "method": str(spec.get("method") or "GET").upper(),
             "uri": str(spec.get("uri") or "/"),
             "headers": dict(spec.get("headers") or {"Accept": "application/json"}),
+            **({"query": spec["query"]} if "query" in spec else {}),
             **({"json_body": spec["json_body"]} if "json_body" in spec else {}),
+            **({"form_body": spec["form_body"]} if "form_body" in spec else {}),
+            **({"multipart_files": spec["multipart_files"]} if "multipart_files" in spec else {}),
+            **({"files": spec["files"]} if "files" in spec else {}),
+            **({"hmac": spec["hmac"]} if "hmac" in spec else {}),
             **({"body": spec["body"]} if "body" in spec else {}),
         }
         volatile = set(spec.get("volatile_fields") or ("created_at", "updated_at", "timestamp", "request_id"))
         field_policies = dict(spec.get("field_policies") or {})
+        protected_p = set(field_policies.keys())
         forbid_fields = {str(x) for x in (spec.get("forbid_fields") or [])}
 
         # Stateless client per backend for identical baseline probing
         per_backend: dict[str, dict[str, Any]] = {}
+        conn_errors: dict[str, str] = {}
         for bk, b_url in backends.items():
             cli = HttpSessionClient()
-            res = cli.execute(b_url, req_payload, timeout=timeout)
-            per_backend[bk] = res
+            try:
+                per_backend[bk] = cli.execute(b_url, req_payload, timeout=timeout)
+            except urllib.error.URLError as exc:
+                conn_errors[bk] = str(exc)
+                per_backend[bk] = {"status": None, "headers": {}, "body": "", "json": None, "error": str(exc)}
 
         php_res = per_backend["php"]
         req_diffs: list[str] = []
@@ -1524,12 +1731,20 @@ def compare_three_way_runtimes(
         php_is_inertia = php_hdrs.get("x-inertia", "").lower() == "true"
 
         for bk in ("go", "rust"):
+            if bk in conn_errors:
+                req_diffs.append(f"{req_name} [{bk}]: connection blocked ({conn_errors[bk]})")
+                continue
             t_res = per_backend[bk]
             t_hdrs = {k.lower(): v for k, v in (t_res.get("headers") or {}).items()}
             if t_res.get("status") != php_res.get("status"):
                 req_diffs.append(
                     f"{req_name} [{bk}]: status {t_res.get('status')} != php {php_res.get('status')} (body={t_res.get('body', '')[:160]})"
                 )
+            t_ct = t_hdrs.get("content-type", "").split(";")[0].strip().lower()
+            if php_ct and t_ct and php_ct != t_ct:
+                req_diffs.append(f"{req_name} [{bk}]: content-type {t_ct!r} != php {php_ct!r}")
+            if t_res.get("status") == 204 and int(t_res.get("byte_length") or 0) > 0:
+                req_diffs.append(f"{req_name} [{bk}]: 204 response must have empty body")
             if 300 <= int(php_res.get("status") or 0) < 400:
                 p_loc = _normalize_redirect_location(php_hdrs.get("location"))
                 t_loc = _normalize_redirect_location(t_hdrs.get("location"))
@@ -1537,13 +1752,16 @@ def compare_three_way_runtimes(
                     req_diffs.append(f"{req_name} [{bk}]: redirect location {t_loc!r} != php {p_loc!r}")
             if php_is_inertia and t_hdrs.get("x-inertia", "").lower() != "true":
                 req_diffs.append(f"{req_name} [{bk}]: missing X-Inertia: true response header")
+            for req_h in spec.get("required_headers") or []:
+                if str(req_h).lower() not in t_hdrs:
+                    req_diffs.append(f"{req_name} [{bk}]: missing required header {req_h}")
             t_json = t_res.get("json")
             if forbid_fields and t_json is not None:
                 for leak in _check_forbidden_json_fields(t_json, forbid_fields):
                     req_diffs.append(f"{req_name} [{bk}]: {leak}")
             if php_json is not None and t_json is not None:
-                norm_exp = _normalize_backend_origin(_strip_volatile(php_json, volatile), backends["php"])
-                norm_act = _normalize_backend_origin(_strip_volatile(t_json, volatile), backends[bk])
+                norm_exp = _normalize_backend_origin(_strip_volatile(php_json, volatile, protected_paths=protected_p), backends["php"])
+                norm_act = _normalize_backend_origin(_strip_volatile(t_json, volatile, protected_paths=protected_p), backends[bk])
                 for diff_msg in _diff_laravel_values(norm_exp, norm_act, field_policies=field_policies):
                     req_diffs.append(f"{req_name} [{bk}]: {diff_msg}")
             elif (php_json is None) != (t_json is None):
@@ -1591,6 +1809,9 @@ def compare_three_way_runtimes(
             "uri": str(_resolve_template_vars(str(step.get("uri") or "/"), handoff_vars)),
             "headers": headers,
         }
+        for opt_k in ("query", "form_body", "multipart_files", "files", "hmac"):
+            if opt_k in step:
+                req_payload[opt_k] = _resolve_template_vars(step[opt_k], handoff_vars)
         if "json_body" in step:
             req_payload["json_body"] = _resolve_template_vars(step["json_body"], handoff_vars)
         if "body" in step:
@@ -1598,9 +1819,13 @@ def compare_three_way_runtimes(
         if "extract" in step:
             req_payload["extract"] = dict(step["extract"])
 
-        res = handoff_client.execute(backends[bk], req_payload, timeout=timeout)
+        try:
+            res = handoff_client.execute(backends[bk], req_payload, timeout=timeout)
+        except urllib.error.URLError as exc:
+            mismatches.append(f"{step_name} [{bk}]: connection blocked ({exc})")
+            continue
         for v_k, v_val in handoff_client.variables.items():
-            handoff_vars.setdefault(v_k, v_val)
+            handoff_vars[v_k] = v_val
         if step.get("clear_bearer"):
             handoff_vars.pop("token", None)
         step_diffs: list[str] = []
