@@ -3555,6 +3555,7 @@ def generate_from_audit(
             soft_deletes_rs: bool = traits_rs["soft_deletes"]
             pagination_mode_rs: str | None = traits_rs["pagination_mode"]
             uses_api_resource_rs: bool = traits_rs["uses_api_resource"]
+            index_wrapper_rs: str | None = traits_rs.get("response_wrapper")
             resource_wire_keys_rs: list[str] = list(traits_rs.get("resource_wire_keys") or [])
             json_without_wrapping_rs: bool = bool(traits_rs.get("json_without_wrapping"))
             has_wire_proj_rs: bool = bool(resource_wire_keys_rs)
@@ -4058,10 +4059,20 @@ def generate_from_audit(
                         "                }",
                         "            }",
                         "        }",
-                        "        return Ok(Json(pv).into_response());",
+                        (
+                            f'        return Ok(Json(json!({{ {_go_escape(index_wrapper_rs)}: pv }})).into_response());'
+                            if index_wrapper_rs
+                            else "        return Ok(Json(pv).into_response());"
+                        ),
                     ]
                     if has_wire_proj_rs
-                    else ["        return Ok(Json(page).into_response());"]
+                    else [
+                        (
+                            f'        return Ok(Json(json!({{ {_go_escape(index_wrapper_rs)}: page }})).into_response());'
+                            if index_wrapper_rs
+                            else "        return Ok(Json(page).into_response());"
+                        )
+                    ]
                 ),
                 "    }",
                 f"    let items: Vec<{m_name}> = q.get().await?;",
@@ -4069,16 +4080,16 @@ def generate_from_audit(
                     [
                         "    let projected: Vec<serde_json::Value> = items.iter().map(to_resource_value).collect();",
                         (
-                            '    Ok(Json(json!({ "data": projected })).into_response())'
-                            if (uses_api_resource_rs and not json_without_wrapping_rs)
+                            f'    Ok(Json(json!({{ {_go_escape(index_wrapper_rs)}: projected }})).into_response())'
+                            if index_wrapper_rs
                             else "    Ok(Json(projected).into_response())"
                         ),
                     ]
                     if has_wire_proj_rs
                     else [
                         (
-                            '    Ok(Json(json!({ "data": items })).into_response())'
-                            if (uses_api_resource_rs and not json_without_wrapping_rs)
+                            f'    Ok(Json(json!({{ {_go_escape(index_wrapper_rs)}: items }})).into_response())'
+                            if index_wrapper_rs
                             else "    Ok(Json(items).into_response())"
                         )
                     ]
