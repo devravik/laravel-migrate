@@ -1449,10 +1449,12 @@ def verify_streaming_inertia_proxy_parity(
         t_sse = tgt_client.execute(target_url, {"method": "GET", "uri": sse_uri}, timeout=timeout)
         p_events = _parse_sse_events(str(p_sse.get("body") or ""))
         t_events = _parse_sse_events(str(t_sse.get("body") or ""))
+        p_cc = str((p_sse.get("headers") or {}).get("cache-control", "")).lower()
+        t_cc = str((t_sse.get("headers") or {}).get("cache-control", "")).lower()
         ok_sse = (
             p_sse["status"] == t_sse["status"] == 200
             and "text/event-stream" in str((t_sse.get("headers") or {}).get("content-type", "")).lower()
-            and "no-cache" in str((t_sse.get("headers") or {}).get("cache-control", "")).lower()
+            and ("no-cache" not in p_cc or "no-cache" in t_cc)
             and p_events == t_events
             and len(t_events) > 0
         )
