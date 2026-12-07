@@ -1150,12 +1150,16 @@ def _collect_model_traits(
     ctrl_api_resources: list[str] = []
     controller_filters: list[str] = []
     controller_sorts: list[str] = []
+    response_wrapper: str | None = None
     has_restore_action = False
+    sing_norm = sing.replace("_", "")
+    tbl_norm = tbl.lower().replace("_", "")
     for c_name, c_meta in (inventory.get("controller_actions") or {}).items():
         if not isinstance(c_meta, dict):
             continue
         c_low = str(c_name).lower()
-        if sing in c_low or tbl.lower() in c_low:
+        c_norm = c_low.replace("_", "")
+        if sing in c_low or tbl.lower() in c_low or (sing_norm and sing_norm in c_norm) or (tbl_norm and tbl_norm in c_norm):
             modes = c_meta.get("pagination_modes") or []
             if modes and pagination_mode is None:
                 pagination_mode = str(modes[0])
@@ -1165,6 +1169,13 @@ def _collect_model_traits(
                 ctrl_api_resources.extend(c_res)
             controller_filters.extend(str(x) for x in (c_meta.get("query_filters") or []))
             controller_sorts.extend(str(x) for x in (c_meta.get("allowed_sorts") or []))
+            method_meta = c_meta.get("methods") or {}
+            if isinstance(method_meta, dict):
+                for method_name in ("index", "list"):
+                    method_entry = method_meta.get(method_name) or {}
+                    if isinstance(method_entry, dict) and method_entry.get("response_wrapper"):
+                        response_wrapper = str(method_entry["response_wrapper"])
+                        break
             if c_meta.get("has_restore_action") or c_meta.get("uses_soft_deletes_queries"):
                 has_restore_action = True
 
@@ -1183,6 +1194,8 @@ def _collect_model_traits(
     if resource_wire_keys:
         uses_api_resource = True
     json_without_wrapping = bool((inventory.get("config_policies") or {}).get("json_without_wrapping"))
+    if not response_wrapper and uses_api_resource and not json_without_wrapping:
+        response_wrapper = "data"
 
     inbound_wh_uris = {
         str(w.get("uri") or "").strip("/")
@@ -1264,6 +1277,7 @@ def _collect_model_traits(
         "soft_deletes": soft_deletes,
         "pagination_mode": pagination_mode,
         "uses_api_resource": uses_api_resource,
+        "response_wrapper": response_wrapper,
         "resource_wire_keys": resource_wire_keys,
         "json_without_wrapping": json_without_wrapping,
         "per_page": per_page,
@@ -2111,6 +2125,7 @@ def generate_from_audit(
             soft_deletes: bool = traits["soft_deletes"]
             pagination_mode: str | None = traits["pagination_mode"]
             uses_api_resource: bool = traits["uses_api_resource"]
+            response_wrapper: str | None = traits.get("response_wrapper")
             resource_wire_keys: list[str] = list(traits.get("resource_wire_keys") or [])
             json_without_wrapping: bool = bool(traits.get("json_without_wrapping"))
             has_wire_proj: bool = bool(resource_wire_keys)
@@ -2591,7 +2606,7 @@ def generate_from_audit(
                     else "q.Paginate(r, r.Page(perPage))"
                 )
             )
-            go_index_wrap = '"data"' if uses_api_resource else f'"{tbl}"'
+            index_wrapper = response_wrapper
             go_from_route = (
                 f'q.FromRouteBy(r, "id", {_go_escape(route_key)})'
                 if route_key
@@ -2667,9 +2682,17 @@ def generate_from_audit(
                     "\t\t\treturn web.Fail(err)",
                     "\t\t}",
                     (
-                        f"\t\treturn web.JSON(page.Map(func(it models.{m_name}) map[string]any {{ return toResourceMap(it) }}).WithQueryString())"
-                        if has_wire_proj
-                        else "\t\treturn web.JSON(page.WithQueryString())"
+                        f'\t\treturn web.JSON(map[string]any{{{_go_escape(index_wrapper)}: page.Map(func(it models.{m_name}) map[string]any {{ return toResourceMap(it) }}).WithQueryString()}})'
+                        if index_wrapper and has_wire_proj
+                        else (
+                            f'\t\treturn web.JSON(map[string]any{{{_go_escape(index_wrapper)}: page.WithQueryString()}})'
+                            if index_wrapper
+                            else (
+                                f"\t\treturn web.JSON(page.Map(func(it models.{m_name}) map[string]any {{ return toResourceMap(it) }}).WithQueryString())"
+                                if has_wire_proj
+                                else "\t\treturn web.JSON(page.WithQueryString())"
+                            )
+                        )
                     ),
                     "\t}",
                     "\titems, err := q.Get(r)",
@@ -2681,8 +2704,8 @@ def generate_from_audit(
                     "\t}",
                     *_go_slice_fix_lines("items", is_slice=True),
                     (
-                        f'\treturn web.JSON(map[string]any{{"data": {"toResourceList(items)" if has_wire_proj else "items"}}})'
-                        if (uses_api_resource and not json_without_wrapping)
+                        f'\treturn web.JSON(map[string]any{{{_go_escape(index_wrapper)}: {"toResourceList(items)" if has_wire_proj else "items"}}})'
+                        if index_wrapper
                         else f'\treturn web.JSON({"toResourceList(items)" if has_wire_proj else "items"})'
                     ),
                     "}",
@@ -3532,6 +3555,7 @@ def generate_from_audit(
             soft_deletes_rs: bool = traits_rs["soft_deletes"]
             pagination_mode_rs: str | None = traits_rs["pagination_mode"]
             uses_api_resource_rs: bool = traits_rs["uses_api_resource"]
+            index_wrapper_rs: str | None = traits_rs.get("response_wrapper")
             resource_wire_keys_rs: list[str] = list(traits_rs.get("resource_wire_keys") or [])
             json_without_wrapping_rs: bool = bool(traits_rs.get("json_without_wrapping"))
             has_wire_proj_rs: bool = bool(resource_wire_keys_rs)
@@ -4035,10 +4059,20 @@ def generate_from_audit(
                         "                }",
                         "            }",
                         "        }",
-                        "        return Ok(Json(pv).into_response());",
+                        (
+                            f'        return Ok(Json(json!({{ {_go_escape(index_wrapper_rs)}: pv }})).into_response());'
+                            if index_wrapper_rs
+                            else "        return Ok(Json(pv).into_response());"
+                        ),
                     ]
                     if has_wire_proj_rs
-                    else ["        return Ok(Json(page).into_response());"]
+                    else [
+                        (
+                            f'        return Ok(Json(json!({{ {_go_escape(index_wrapper_rs)}: page }})).into_response());'
+                            if index_wrapper_rs
+                            else "        return Ok(Json(page).into_response());"
+                        )
+                    ]
                 ),
                 "    }",
                 f"    let items: Vec<{m_name}> = q.get().await?;",
@@ -4046,16 +4080,16 @@ def generate_from_audit(
                     [
                         "    let projected: Vec<serde_json::Value> = items.iter().map(to_resource_value).collect();",
                         (
-                            '    Ok(Json(json!({ "data": projected })).into_response())'
-                            if (uses_api_resource_rs and not json_without_wrapping_rs)
+                            f'    Ok(Json(json!({{ {_go_escape(index_wrapper_rs)}: projected }})).into_response())'
+                            if index_wrapper_rs
                             else "    Ok(Json(projected).into_response())"
                         ),
                     ]
                     if has_wire_proj_rs
                     else [
                         (
-                            '    Ok(Json(json!({ "data": items })).into_response())'
-                            if (uses_api_resource_rs and not json_without_wrapping_rs)
+                            f'    Ok(Json(json!({{ {_go_escape(index_wrapper_rs)}: items }})).into_response())'
+                            if index_wrapper_rs
                             else "    Ok(Json(items).into_response())"
                         )
                     ]

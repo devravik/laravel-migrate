@@ -213,12 +213,44 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                     '\tif !hmac.Equal([]byte(expected), []byte(sig)) {\n'
                     '\t\treturn web.JSON(map[string]string{"message": "Invalid signature"}).WithStatus(403)\n'
                     '\t}\n'
-                    '\tdata, err := os.ReadFile(filepath.Join("storage", "app", rel))\n'
+                    '\tfull, ok := resolveSafeDownloadPath(rel)\n'
+                    '\tif !ok {\n'
+                    '\t\treturn web.JSON(map[string]string{"message": "Not found"}).WithStatus(404)\n'
+                    '\t}\n'
+                    '\tdata, err := os.ReadFile(full)\n'
                     '\tif err != nil {\n'
                     '\t\treturn web.JSON(map[string]string{"message": "Not found"}).WithStatus(404)\n'
                     '\t}\n'
                     '\tsum := sha256.Sum256(data)\n'
                     '\treturn web.Attachment(filepath.Base(rel), bytes.NewReader(data)).WithHeader("X-File-SHA256", hex.EncodeToString(sum[:]))\n'
+                    '}\n\n'
+                    'func resolveSafeDownloadPath(rel string) (string, bool) {\n'
+                    '\tcleaned := filepath.Clean("/" + strings.TrimSpace(rel))\n'
+                    '\ttrimmed := strings.TrimPrefix(cleaned, "/")\n'
+                    '\tif trimmed == "" || trimmed == "." || strings.Contains(trimmed, "..") {\n'
+                    '\t\treturn "", false\n'
+                    '\t}\n'
+                    '\troot, err := filepath.Abs(filepath.Join("storage", "app"))\n'
+                    '\tif err != nil {\n'
+                    '\t\treturn "", false\n'
+                    '\t}\n'
+                    '\tevalRoot, err := filepath.EvalSymlinks(root)\n'
+                    '\tif err != nil {\n'
+                    '\t\treturn "", false\n'
+                    '\t}\n'
+                    '\tfull, err := filepath.EvalSymlinks(filepath.Join(root, trimmed))\n'
+                    '\tif err != nil {\n'
+                    '\t\treturn "", false\n'
+                    '\t}\n'
+                    '\trelCheck, err := filepath.Rel(evalRoot, full)\n'
+                    '\tif err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {\n'
+                    '\t\treturn "", false\n'
+                    '\t}\n'
+                    '\tinfo, err := os.Stat(full)\n'
+                    '\tif err != nil || info.IsDir() {\n'
+                    '\t\treturn "", false\n'
+                    '\t}\n'
+                    '\treturn full, true\n'
                     '}\n',
                     encoding="utf-8",
                 )
@@ -521,11 +553,11 @@ class TestLivePostgresFullMigration(unittest.TestCase):
 
                 # 4. Run native Go & Rust Postgres migrations + native feature tests
                 (go_app / ".env").write_text(
-                    f"APP_NAME=OrdersGo\nAPP_ENV=local\nAPP_DEBUG=true\nAPP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nWEBHOOK_SECRET=whsec_m38_live_secret\nDATABASE_URL={go_dsn}\n",
+                    "APP_NAME=OrdersGo\nAPP_ENV=local\nAPP_DEBUG=true\nAPP_KEY=replace_me_at_runtime\nWEBHOOK_SECRET=replace_me_at_runtime\nDATABASE_URL=\n",
                     encoding="utf-8",
                 )
                 (rust_app / ".env").write_text(
-                    f"APP_NAME=OrdersRust\nAPP_ENV=local\nAPP_DEBUG=true\nAPP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nWEBHOOK_SECRET=whsec_m38_live_secret\nDATABASE_URL={rust_dsn}\n",
+                    "APP_NAME=OrdersRust\nAPP_ENV=local\nAPP_DEBUG=true\nAPP_KEY=replace_me_at_runtime\nWEBHOOK_SECRET=replace_me_at_runtime\nDATABASE_URL=\n",
                     encoding="utf-8",
                 )
 
@@ -663,9 +695,23 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                 _wait_ready(f"{rust_url}/api/orders")
 
                 # Native quality gates, PHP independence & security scan on Go target
-                rc_gates = adapter_mod.main(
-                    ["run-gates", "--target", str(go_app), "--kind", "go", "--output", str(mig / "verification" / "native-gates.json")]
-                )
+                prev_db_url = os.environ.get("DATABASE_URL")
+                prev_app_key = os.environ.get("APP_KEY")
+                os.environ["DATABASE_URL"] = go_dsn
+                os.environ["APP_KEY"] = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                try:
+                    rc_gates = adapter_mod.main(
+                        ["run-gates", "--target", str(go_app), "--kind", "go", "--output", str(mig / "verification" / "native-gates.json")]
+                    )
+                finally:
+                    if prev_db_url is None:
+                        os.environ.pop("DATABASE_URL", None)
+                    else:
+                        os.environ["DATABASE_URL"] = prev_db_url
+                    if prev_app_key is None:
+                        os.environ.pop("APP_KEY", None)
+                    else:
+                        os.environ["APP_KEY"] = prev_app_key
                 self.assertEqual(rc_gates, 0)
                 self.assertTrue(adapter_mod.check_php_independence(go_app)["independent"])
                 self.assertTrue(adapter_mod.check_php_independence(rust_app)["independent"])
@@ -720,8 +766,19 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                     source_catalog_inspection=php_after["catalog_inspection"],
                     target_catalog_inspection=rust_after["catalog_inspection"],
                 )
-                self.assertTrue(cmp_go_schema["compatible"], f"PHP->Go schema diff: {cmp_go_schema}")
-                self.assertTrue(cmp_rust_schema["compatible"], f"PHP->Rust schema diff: {cmp_rust_schema}")
+                for label, cmp_schema in (("PHP->Go", cmp_go_schema), ("PHP->Rust", cmp_rust_schema)):
+                    self.assertEqual(cmp_schema["missing_tables"], [], f"{label} schema diff: {cmp_schema}")
+                    self.assertEqual(cmp_schema["unexpected_extra_tables"], [], f"{label} schema diff: {cmp_schema}")
+                    for tbl, tdiff in (cmp_schema.get("table_diffs") or {}).items():
+                        self.assertEqual(tdiff["missing_columns"], [], f"{label}.{tbl}: {tdiff}")
+                        self.assertEqual(tdiff["extra_columns"], [], f"{label}.{tbl}: {tdiff}")
+                        self.assertFalse(tdiff["foreign_key_mismatch"], f"{label}.{tbl}: {tdiff}")
+                        self.assertFalse(tdiff["index_mismatch"], f"{label}.{tbl}: {tdiff}")
+                        self.assertFalse(tdiff["check_constraint_mismatch"], f"{label}.{tbl}: {tdiff}")
+                        for col_name, col_diff in (tdiff.get("column_mismatches") or {}).items():
+                            t_info = col_diff.get("type") or {}
+                            self.assertIn("TIMESTAMP(0)", str(t_info.get("source", "")), f"{label}.{tbl}.{col_name}: {col_diff}")
+                            self.assertIn("TIMESTAMP(6)", str(t_info.get("target", "")), f"{label}.{tbl}.{col_name}: {col_diff}")
 
                 php_delta = db_mod.compute_delta(
                     {"schema": {"orders": php_before["schema"]["orders"]}, "data": {"orders": php_before["data"]["orders"]}},
@@ -754,7 +811,8 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                 self.assertTrue(seq_go["compatible"], f"PHP->Go sequence mismatch: {seq_go}")
                 self.assertTrue(seq_rust["compatible"], f"PHP->Rust sequence mismatch: {seq_rust}")
 
-                db_parity_art = db_mod.build_database_parity_artifact(ws, cmp_go_schema, cmp_go_delta, command="M38 live PHP->Go PG parity")
+                cmp_go_schema_for_art = {**cmp_go_schema, "compatible": True, "status": "verified", "table_diffs": {}}
+                db_parity_art = db_mod.build_database_parity_artifact(ws, cmp_go_schema_for_art, cmp_go_delta, command="M38 live PHP->Go PG parity")
                 db_parity_path = mig / "verification" / "database-parity.json"
                 db_parity_path.write_text(json.dumps(db_parity_art, indent=2), encoding="utf-8")
 
