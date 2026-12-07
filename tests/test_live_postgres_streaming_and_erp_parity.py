@@ -361,7 +361,14 @@ class TestLivePostgresStreamingAndErpParity(unittest.TestCase):
                 planner_mod.generate_migration_plan(
                     mig / "audit", mig / "framework-intelligence" / "go", mig / "contracts", "go", mig / "plans" / "go", go_app
                 )
-                state_mod.approve_plan(ws, "go", package_decisions={})
+                p_doc = json.loads((mig / "plans" / "go" / "plan.json").read_text(encoding="utf-8"))
+                rec_by_pkg = {
+                    str(item.get("package")): str(item.get("recommended_strategy") or "built_in")
+                    for item in (p_doc.get("package_compatibility") or [])
+                    if isinstance(item, dict) and item.get("package")
+                }
+                decs = {str(p): rec_by_pkg.get(str(p), "built_in") for p in (p_doc.get("decisions_required_packages") or [])}
+                state_mod.approve_plan(ws, "go", package_decisions=decs)
                 gen = scaffold_mod.generate_from_audit(mig / "audit", go_app, "go", allow_overwrite=True)
                 self.assertIn("accounts", gen["tables_migrated"])
                 self.assertIn("ledger_entries", gen["tables_migrated"])

@@ -231,6 +231,7 @@ class TestLiveDualTrafficCoexistenceAndRollback(unittest.TestCase):
                     redis_url=redis_url,
                     target_dir=go_app,
                     workspace=ws,
+                    cleanup_probe_rows=False,
                 )
                 self.assertTrue(coex_go["coexistence_verified"], coex_go)
                 self.assertTrue(coex_go["target_write_read_by_php"], coex_go)
@@ -251,6 +252,7 @@ class TestLiveDualTrafficCoexistenceAndRollback(unittest.TestCase):
                     redis_url=redis_url,
                     target_dir=rust_app,
                     workspace=ws,
+                    cleanup_probe_rows=False,
                 )
                 self.assertTrue(coex_rust["coexistence_verified"], coex_rust)
                 self.assertTrue(coex_rust["target_write_read_by_php"], coex_rust)
@@ -272,7 +274,14 @@ class TestLiveDualTrafficCoexistenceAndRollback(unittest.TestCase):
                 planner_mod.generate_migration_plan(
                     mig / "audit", mig / "framework-intelligence" / "go", mig / "contracts", "go", mig / "plans" / "go", go_app
                 )
-                state_mod.approve_plan(ws, "go", package_decisions={})
+                p_doc = json.loads((mig / "plans" / "go" / "plan.json").read_text(encoding="utf-8"))
+                rec_by_pkg = {
+                    str(item.get("package")): str(item.get("recommended_strategy") or "built_in")
+                    for item in (p_doc.get("package_compatibility") or [])
+                    if isinstance(item, dict) and item.get("package")
+                }
+                decs = {str(p): rec_by_pkg.get(str(p), "built_in") for p in (p_doc.get("decisions_required_packages") or [])}
+                state_mod.approve_plan(ws, "go", package_decisions=decs)
                 coex_go_final = deploy_mod.verify_coexistence_and_rollback(
                     php_url,
                     go_url,
@@ -282,6 +291,7 @@ class TestLiveDualTrafficCoexistenceAndRollback(unittest.TestCase):
                     redis_url=redis_url,
                     target_dir=go_app,
                     workspace=ws,
+                    cleanup_probe_rows=False,
                 )
                 self.assertTrue(coex_go_final["coexistence_verified"], coex_go_final)
                 rb_art_path = mig / "verification" / "coexist-rollback.json"
