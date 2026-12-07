@@ -359,11 +359,6 @@ def _render_compose(
         + ("    volumes:\n" + sqlite_vol if sqlite_vol else "")
         + "    ports:\n"
         '      - "127.0.0.1:${APP_PORT:-8080}:8080"\n'
-        "    healthcheck:\n"
-        '      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/up >/dev/null 2>&1 || exit 1"]\n'
-        "      interval: 10s\n"
-        "      timeout: 3s\n"
-        "      retries: 5\n"
         "    stop_grace_period: 30s\n"
         + worker_service
         + scheduler_service

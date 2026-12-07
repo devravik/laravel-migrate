@@ -2594,6 +2594,7 @@ def generate_from_audit(
                 _write,
                 has_csrf_cookie=runtime_caps["has_csrf_cookie"],
                 has_storage_compat=runtime_caps["has_storage_compat"],
+                existing_root=t_root,
             )
 
         _emit_go_async_artifacts(inventory, _write, existing_root=t_root)
@@ -4235,8 +4236,9 @@ def _emit_go_web_routes(
     *,
     has_csrf_cookie: bool = False,
     has_storage_compat: bool = False,
+    existing_root: Path | None = None,
 ) -> None:
-    """M83/M88/M89: Emit Go web/redirect/fallback/csrf-cookie/storage routes safely."""
+    """Emit Go web/redirect/fallback/csrf-cookie/storage routes while preserving existing root routes when unmapped."""
     web_custom = route_groups_meta.get("web_custom", [])
     redirects = route_groups_meta.get("redirects", [])
     fallbacks = route_groups_meta.get("fallbacks", [])
@@ -4307,6 +4309,24 @@ def _emit_go_web_routes(
         lines.append('\troute.Fallback(func(*web.Request) *web.Response { return web.JSON(map[string]string{"message": "Not Found."}).WithStatus(404) })')
     lines.append("}")
     _write("routes/laravel_migrate_web_generated.go", "\n".join(lines) + "\n")
+
+    has_root_override = any(
+        (wc.get("uri") or "").strip("/") == "" and wc.get("method", "GET") == "GET" for wc in web_custom
+    ) or any((rd.get("from") or "").strip("/") == "" for rd in redirects)
+    existing_web_path = existing_root / "routes" / "web.go" if existing_root is not None else None
+    if existing_web_path is not None and existing_web_path.is_file() and not has_root_override:
+        existing_web = existing_web_path.read_text(encoding="utf-8")
+        if "RegisterGeneratedWeb(" not in existing_web and re.search(r"\bfunc\s+Web\s*\(", existing_web):
+            patched_web = re.sub(
+                r"(func\s+Web\s*\([^)]*\)\s*\{\s*\n?)",
+                r"\1\tRegisterGeneratedWeb(route)\n",
+                existing_web,
+                count=1,
+            )
+            _write("routes/web.go", patched_web)
+            return
+        if "RegisterGeneratedWeb(" in existing_web:
+            return
 
     web_file_lines = [
         "package routes",

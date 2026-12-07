@@ -306,6 +306,12 @@ return new class {
             self.assertEqual(tbl["foreign_keys"][0]["table"], "categories")
             self.assertEqual(tbl["foreign_keys"][0]["on_delete"], "CASCADE")
 
+            # Native pgsql apps must NOT attach UNSIGNED to foreignId / bigIncrements (Postgres has no UNSIGNED type)
+            (app / ".env").write_text("DB_CONNECTION=pgsql\n", encoding="utf-8")
+            pg_res = audit_mod.audit_laravel_app(app, run_artisan=False)
+            pg_cols = pg_res["database"]["effective_schema"]["items"]["columns"]
+            self.assertEqual(pg_cols["category_id"]["type"], "BIGINT")
+
 
 if __name__ == "__main__":
     unittest.main()

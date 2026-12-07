@@ -2215,10 +2215,16 @@ def _parse_fk_actions(stmt: str) -> tuple[str, str]:
     return on_del, on_upd
 
 
-def _parse_blueprint_operations(block: str, *, default_str_len: int | None = None) -> list[dict[str, Any]]:
+def _parse_blueprint_operations(
+    block: str,
+    *,
+    default_str_len: int | None = None,
+    allow_unsigned: bool = True,
+) -> list[dict[str, Any]]:
     """Extract ordered column/index/FK/collation operations from a Blueprint closure."""
     ops: list[dict[str, Any]] = []
     str_len_default = str(default_str_len or 255)
+    u_sfx = " UNSIGNED" if allow_unsigned else ""
     bp_charset_m = re.search(r"\$table->charset\s*=\s*['\"]([^'\"]+)['\"]", block)
     bp_coll_m = re.search(r"\$table->collation\s*=\s*['\"]([^'\"]+)['\"]", block)
     if bp_charset_m or bp_coll_m:
@@ -2244,9 +2250,9 @@ def _parse_blueprint_operations(block: str, *, default_str_len: int | None = Non
         if m := re.search(r"\$table->(bigIncrements|increments|mediumIncrements|smallIncrements|tinyIncrements)\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", stmt):
             inc_kind, inc_col = m.groups()
             inc_type = (
-                "BIGINT UNSIGNED"
+                f"BIGINT{u_sfx}"
                 if inc_kind == "bigIncrements"
-                else ("SMALLINT UNSIGNED" if inc_kind in ("smallIncrements", "tinyIncrements") else "INTEGER UNSIGNED")
+                else (f"SMALLINT{u_sfx}" if inc_kind in ("smallIncrements", "tinyIncrements") else f"INTEGER{u_sfx}")
             )
             ops.append({"op": "add_column", "name": inc_col, "type": inc_type, "pk": True, "notnull": True})
             continue
@@ -2289,7 +2295,7 @@ def _parse_blueprint_operations(block: str, *, default_str_len: int | None = Non
             col_n = m.group(2) or (snake + "_id")
             null_m = re.search(r"->nullable\s*\(\s*(true|false)?\s*\)", stmt, re.IGNORECASE)
             notnull = not (null_m and (null_m.group(1) is None or null_m.group(1).lower() == "true"))
-            ops.append({"op": "add_column", "name": col_n, "type": "BIGINT UNSIGNED", "notnull": notnull})
+            ops.append({"op": "add_column", "name": col_n, "type": f"BIGINT{u_sfx}", "notnull": notnull})
             if "->index(" in stmt:
                 ops.append({"op": "add_index", "kind": "index", "columns": [col_n]})
             if "->constrained" in stmt:
@@ -2375,7 +2381,7 @@ def _parse_blueprint_operations(block: str, *, default_str_len: int | None = Non
             extra = arg_m.group(2).strip() if arg_m.group(2) else None
             null_m = re.search(r"->nullable\s*\(\s*(true|false)?\s*\)", stmt, re.IGNORECASE)
             notnull = not (null_m and (null_m.group(1) is None or null_m.group(1).lower() == "true"))
-            is_unsigned = lar_type.startswith("unsigned") or "->unsigned()" in stmt
+            is_unsigned = allow_unsigned and (lar_type.startswith("unsigned") or "->unsigned()" in stmt)
             enum_vals = re.findall(r"['\"]([^'\"]+)['\"]", extra) if (lar_type in ("enum", "set") and extra) else []
             enum_sql = ("SET(" if lar_type == "set" else "ENUM(") + ",".join(f"'{v}'" for v in enum_vals) + ")" if enum_vals else f"VARCHAR({str_len_default})"
 
@@ -2394,17 +2400,17 @@ def _parse_blueprint_operations(block: str, *, default_str_len: int | None = Non
                     dec_spec = f"{nums[0]},2"
 
             type_map = {
-                "foreignId": "BIGINT UNSIGNED",
-                "bigInteger": "BIGINT UNSIGNED" if is_unsigned else "BIGINT",
-                "unsignedBigInteger": "BIGINT UNSIGNED",
-                "integer": "INTEGER UNSIGNED" if is_unsigned else "INTEGER",
-                "mediumInteger": "INTEGER UNSIGNED" if is_unsigned else "INTEGER",
-                "unsignedInteger": "INTEGER UNSIGNED",
-                "unsignedMediumInteger": "INTEGER UNSIGNED",
-                "smallInteger": "SMALLINT UNSIGNED" if is_unsigned else "SMALLINT",
-                "unsignedSmallInteger": "SMALLINT UNSIGNED",
-                "tinyInteger": "TINYINT UNSIGNED" if is_unsigned else "TINYINT",
-                "unsignedTinyInteger": "TINYINT UNSIGNED",
+                "foreignId": f"BIGINT{u_sfx}",
+                "bigInteger": f"BIGINT{u_sfx}" if is_unsigned else "BIGINT",
+                "unsignedBigInteger": f"BIGINT{u_sfx}",
+                "integer": f"INTEGER{u_sfx}" if is_unsigned else "INTEGER",
+                "mediumInteger": f"INTEGER{u_sfx}" if is_unsigned else "INTEGER",
+                "unsignedInteger": f"INTEGER{u_sfx}",
+                "unsignedMediumInteger": f"INTEGER{u_sfx}",
+                "smallInteger": f"SMALLINT{u_sfx}" if is_unsigned else "SMALLINT",
+                "unsignedSmallInteger": f"SMALLINT{u_sfx}",
+                "tinyInteger": f"TINYINT{u_sfx}" if is_unsigned else "TINYINT",
+                "unsignedTinyInteger": f"TINYINT{u_sfx}",
                 "string": f"VARCHAR({len_arg or str_len_default})",
                 "char": f"CHAR({len_arg or str_len_default})",
                 "text": "TEXT",
@@ -2496,6 +2502,7 @@ def parse_migration_timeline(
     initial_schema: dict[str, Any] | None = None,
     *,
     default_str_len: int | None = None,
+    allow_unsigned: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Parse PHP migrations chronologically (optionally seeded from schema/*.sql dumps) into history and effective schema."""
     timeline: list[dict[str, Any]] = []
@@ -2549,7 +2556,9 @@ def parse_migration_timeline(
             i = _find_matching_bracket(up_body, m.end() - 1, "{", "}")
             closure_body = up_body[m.end() : i - 1]
             pos = i
-            bp_ops = _parse_blueprint_operations(closure_body, default_str_len=default_str_len)
+            bp_ops = _parse_blueprint_operations(
+                closure_body, default_str_len=default_str_len, allow_unsigned=allow_unsigned
+            )
             mig_ops.append({"action": action, "table": tbl, "operations": bp_ops})
 
             tbl_state = effective_schema.setdefault(
@@ -2762,8 +2771,13 @@ def inspect_database(source_dir: Path) -> dict[str, Any]:
                     dump_seed_schema[tbl_k] = tbl_v
                 created_tables.extend(k for k in parsed_dump.keys() if not k.startswith("__"))
 
+    db_conn = str(db_meta.get("DB_CONNECTION") or "").strip().lower()
     migration_history, effective_schema = parse_migration_timeline(
-        source_dir, migrations, initial_schema=dump_seed_schema, default_str_len=default_str_len
+        source_dir,
+        migrations,
+        initial_schema=dump_seed_schema,
+        default_str_len=default_str_len,
+        allow_unsigned=db_conn not in ("pgsql", "postgres", "postgresql"),
     )
 
     models = sorted(set(_list_php_files(source_dir, "app/Models")) | {

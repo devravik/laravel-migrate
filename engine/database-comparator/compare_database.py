@@ -1220,8 +1220,6 @@ def generate_postgres_ddl_from_effective_schema(
                 auto_inc=bool(cmeta.get("autoincrement") or (is_pk and col_name == "id")),
             )
             enum_m = re.match(r"^\s*ENUM\s*\((.+)\)\s*$", raw_col_t, re.IGNORECASE)
-            if enum_m:
-                col_defs.append(f"CHECK ({_pg_ident(col_name)} IN ({enum_m.group(1)}))") if False else None
             notnull = " NOT NULL" if cmeta.get("notnull") or col_name in pks else ""
             default_val = cmeta.get("default")
             if default_val is not None:

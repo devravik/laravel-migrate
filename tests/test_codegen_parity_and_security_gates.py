@@ -273,6 +273,24 @@ func Update(id string) {
             self.assertFalse(php_ind["independent"])
             self.assertTrue(any(f["file"] == ".env" for f in php_ind["findings"]))
 
+            # Preserving existing routes/web.go root route when RegisterGeneratedWeb is mounted
+            stock_web = (
+                "package routes\n\nimport (\n\t\"go.laravel.com/config\"\n\t\"go.laravel.com/routing\"\n)\n\n"
+                "func Web(route *routing.Router, cfg *config.Config) {\n\troute.Get(\"/\", welcome.Show)\n}\n"
+            )
+            (go_dir / "routes").mkdir(parents=True, exist_ok=True)
+            (go_dir / "routes" / "web.go").write_text(stock_web, encoding="utf-8")
+            recorded: dict[str, str] = {}
+            scaffold_mod._emit_go_web_routes(
+                {"web_custom": [], "redirects": [], "fallbacks": []},
+                "example.com/app",
+                lambda rel, content: recorded.__setitem__(rel, content) or True,
+                has_csrf_cookie=True,
+                existing_root=go_dir,
+            )
+            self.assertIn("welcome.Show", recorded["routes/web.go"])
+            self.assertIn("RegisterGeneratedWeb(route)", recorded["routes/web.go"])
+
 
 if __name__ == "__main__":
     unittest.main()
