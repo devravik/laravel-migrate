@@ -696,7 +696,9 @@ class TestLivePostgresFullMigration(unittest.TestCase):
 
                 # Native quality gates, PHP independence & security scan on Go target
                 prev_db_url = os.environ.get("DATABASE_URL")
+                prev_app_key = os.environ.get("APP_KEY")
                 os.environ["DATABASE_URL"] = go_dsn
+                os.environ["APP_KEY"] = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
                 try:
                     rc_gates = adapter_mod.main(
                         ["run-gates", "--target", str(go_app), "--kind", "go", "--output", str(mig / "verification" / "native-gates.json")]
@@ -706,6 +708,10 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                         os.environ.pop("DATABASE_URL", None)
                     else:
                         os.environ["DATABASE_URL"] = prev_db_url
+                    if prev_app_key is None:
+                        os.environ.pop("APP_KEY", None)
+                    else:
+                        os.environ["APP_KEY"] = prev_app_key
                 self.assertEqual(rc_gates, 0)
                 self.assertTrue(adapter_mod.check_php_independence(go_app)["independent"])
                 self.assertTrue(adapter_mod.check_php_independence(rust_app)["independent"])
