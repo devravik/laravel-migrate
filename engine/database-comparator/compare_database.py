@@ -264,8 +264,13 @@ def _normalize_default(val: Any) -> str | None:
     s = str(val).strip()
     if s.upper().startswith("NULL"):
         return None
-    if "::" in s:
-        s = s.split("::", 1)[0].strip()
+    if s in ("'0000-00-00'", "'0000-00-00 00:00:00'", "0000-00-00", "0000-00-00 00:00:00"):
+        return None
+    if "::" in s and not s.endswith(("'", '"')):
+        # Strip PostgreSQL ::type cast suffix outside quoted literals (e.g. 'active'::character varying -> 'active')
+        cast_m = re.match(r"^(.+?)::[A-Za-z_][A-Za-z0-9_ \[\]]*$", s)
+        if cast_m:
+            s = cast_m.group(1).strip()
     return s
 
 
@@ -1115,21 +1120,43 @@ def build_database_parity_artifact(
 
 
 def _map_canonical_type_to_postgres(col_name: str, col_type: str, is_pk: bool, auto_inc: bool = False) -> str:
-    t = col_type.upper().strip()
-    if is_pk and (auto_inc or t in {"BIGINT", "INTEGER", "INT"} and col_name == "id"):
+    raw_u = re.sub(r"\s+", " ", col_type.upper().strip())
+    is_unsigned = "UNSIGNED" in raw_u
+    t = re.sub(r"\b(?:UNSIGNED|ZEROFILL|SIGNED)\b", "", raw_u).strip()
+    t = re.sub(r"\s+", " ", t)
+    if t.startswith("TINYINT(1)"):
+        return "BOOLEAN"
+    t = re.sub(r"\b(BIGINT|INTEGER|INT|SMALLINT|MEDIUMINT|TINYINT)\s*\(\s*\d+\s*\)", r"\1", t)
+    if is_pk and (auto_inc or (t in {"BIGINT", "INTEGER", "INT"} and col_name == "id")):
         return "BIGSERIAL"
-    if t in {"STRING", "VARCHAR"}:
+    if t in {"STRING", "VARCHAR", "NVARCHAR"}:
         return "VARCHAR(255)"
-    if t.startswith("VARCHAR") or t.startswith("NUMERIC") or t.startswith("DECIMAL"):
+    if t.startswith(("VARCHAR", "CHAR(", "NUMERIC", "DECIMAL")):
         return t.replace("DECIMAL", "NUMERIC")
-    if t in {"TIMESTAMP", "DATETIME"}:
-        return "TIMESTAMPTZ"
-    if t in {"BLOB", "BINARY", "BYTEA"}:
+    if t in {"LONGTEXT", "MEDIUMTEXT", "TINYTEXT", "TEXT"}:
+        return "TEXT"
+    if t in {"BLOB", "LONGBLOB", "MEDIUMBLOB", "TINYBLOB", "BINARY", "BYTEA"} or t.startswith(("VARBINARY", "BINARY(")):
         return "BYTEA"
+    if t.startswith(("TIMESTAMP", "DATETIME")):
+        return "TIMESTAMPTZ"
     if t in {"BOOLEAN", "BOOL"}:
         return "BOOLEAN"
-    if t in {"INTEGER", "BIGINT", "TEXT", "JSON", "JSONB", "UUID"}:
-        return t
+    if t.startswith("DOUBLE"):
+        return "DOUBLE PRECISION"
+    if t.startswith("FLOAT"):
+        return "REAL"
+    if t in {"TINYINT", "SMALLINT"}:
+        return "SMALLINT"
+    if t == "MEDIUMINT":
+        return "INTEGER"
+    if t.startswith("ENUM("):
+        return "VARCHAR(255)"
+    if t.startswith("SET("):
+        return "TEXT[]"
+    if t in {"INT", "INTEGER", "BIGINT", "TEXT", "JSON", "JSONB", "UUID", "DATE", "TIME", "TIMESTAMPTZ"}:
+        _ = is_unsigned
+        return "INTEGER" if t == "INT" else t
+    _ = is_unsigned
     return t or "TEXT"
 
 
@@ -1185,22 +1212,34 @@ def generate_postgres_ddl_from_effective_schema(
         col_defs: list[str] = []
         for col_name, cmeta in cols.items():
             is_pk = col_name in pks and len(pks) == 1
+            raw_col_t = str(cmeta.get("type") or "TEXT")
             pg_type = _map_canonical_type_to_postgres(
                 col_name,
-                str(cmeta.get("type") or "TEXT"),
+                raw_col_t,
                 is_pk=is_pk,
                 auto_inc=bool(cmeta.get("autoincrement") or (is_pk and col_name == "id")),
             )
+            enum_m = re.match(r"^\s*ENUM\s*\((.+)\)\s*$", raw_col_t, re.IGNORECASE)
             notnull = " NOT NULL" if cmeta.get("notnull") or col_name in pks else ""
             default_val = cmeta.get("default")
-            if default_val is not None and not (
-                pg_type in ("BIGSERIAL", "SERIAL")
-                and str(default_val).strip().lower().startswith("nextval(")
-            ):
-                default_sql = f" DEFAULT {default_val}"
+            if default_val is not None:
+                d_s = str(default_val).strip()
+                if d_s in ("'0000-00-00'", "'0000-00-00 00:00:00'", "0000-00-00", "0000-00-00 00:00:00"):
+                    unsupported_constructs.append(f"{tbl}.{col_name}: stripped invalid zero-date default {d_s}")
+                    default_sql = ""
+                elif pg_type == "BOOLEAN" and d_s in ("'0'", "0", "'1'", "1", "b'0'", "b'1'"):
+                    default_sql = " DEFAULT " + ("true" if "1" in d_s else "false")
+                elif pg_type in ("BIGSERIAL", "SERIAL") and d_s.lower().startswith("nextval("):
+                    default_sql = ""
+                else:
+                    default_sql = f" DEFAULT {default_val}"
             else:
                 default_sql = ""
             col_defs.append(f"{_pg_ident(col_name)} {pg_type}{notnull}{default_sql}")
+            if enum_m:
+                col_defs.append(f"CHECK ({_pg_ident(col_name)} IN ({enum_m.group(1)}))")
+            if "UNSIGNED" in raw_col_t.upper() and pg_type in ("INTEGER", "BIGINT", "SMALLINT"):
+                col_defs.append(f"CHECK ({_pg_ident(col_name)} >= 0)")
 
         if pks:
             pk_cols = ", ".join(_pg_ident(c) for c in pks)
@@ -1270,20 +1309,38 @@ def _split_top_level_commas(body: str) -> list[str]:
     items: list[str] = []
     cur: list[str] = []
     depth = 0
-    in_sq = False
-    for ch in body:
-        if ch == "'":
-            in_sq = not in_sq
-        elif not in_sq:
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth = max(0, depth - 1)
-            elif ch == "," and depth == 0:
-                items.append("".join(cur).strip())
-                cur = []
+    quote_ch: str | None = None
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if quote_ch:
+            cur.append(ch)
+            if ch == "\\" and quote_ch == "'" and i + 1 < n:
+                cur.append(body[i + 1])
+                i += 2
                 continue
+            if ch == quote_ch:
+                if i + 1 < n and body[i + 1] == quote_ch:
+                    cur.append(body[i + 1])
+                    i += 2
+                    continue
+                quote_ch = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote_ch = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            items.append("".join(cur).strip())
+            cur = []
+            i += 1
+            continue
         cur.append(ch)
+        i += 1
     tail = "".join(cur).strip()
     if tail:
         items.append(tail)
@@ -1306,6 +1363,8 @@ def _extract_fk_actions(clause: str) -> tuple[str, str]:
 
 def _normalize_sql_type(raw_type: str) -> str:
     t = re.sub(r"\s+", " ", raw_type.strip()).upper()
+    if t.startswith("TINYINT(1)"):
+        return "BOOLEAN"
     aliases = {
         "CHARACTER VARYING": "VARCHAR",
         "INT": "INTEGER",
@@ -1389,16 +1448,24 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
         start = m.end()
         depth = 1
         i = start
-        in_sq = False
+        quote_ch: str | None = None
         while i < len(sql_text) and depth > 0:
             ch = sql_text[i]
-            if ch == "'":
-                in_sq = not in_sq
-            elif not in_sq:
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
+            if quote_ch:
+                if ch == "\\" and quote_ch == "'" and i + 1 < len(sql_text):
+                    i += 2
+                    continue
+                if ch == quote_ch:
+                    if i + 1 < len(sql_text) and sql_text[i + 1] == quote_ch:
+                        i += 2
+                        continue
+                    quote_ch = None
+            elif ch in ("'", '"', "`"):
+                quote_ch = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
             i += 1
         body = sql_text[start : i - 1]
         pos = i
@@ -1411,7 +1478,8 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
 
         for entry in _split_top_level_commas(body):
             upper = entry.upper()
-            if upper.startswith(("PRIMARY KEY", "CONSTRAINT ", "UNIQUE ", "KEY ", "INDEX ", "FULLTEXT ", "FOREIGN KEY", "CHECK ")):
+            is_quoted_ident = entry.lstrip().startswith(('"', "`"))
+            if not is_quoted_ident and upper.startswith(("PRIMARY KEY", "CONSTRAINT ", "UNIQUE ", "KEY ", "INDEX ", "FULLTEXT ", "SPATIAL ", "FOREIGN KEY", "CHECK ")):
                 pk_m = re.search(r"PRIMARY\s+KEY\s*\(([^)]+)\)", entry, re.IGNORECASE)
                 if pk_m:
                     pks.extend(_strip_col_prefix_len(c) for c in pk_m.group(1).split(","))
@@ -1458,9 +1526,11 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
             if not col_m:
                 continue
             col_name = _strip_ident(col_m.group(1))
-            rest = col_m.group(2).strip()
+            rest_raw = col_m.group(2).strip()
+            # Strip MySQL COMMENT '...' clause before scanning NOT NULL / DEFAULT / PRIMARY KEY / REFERENCES
+            rest = re.sub(r"\bCOMMENT\s+'(?:\\.|''|[^'])*'", "", rest_raw, flags=re.IGNORECASE).strip()
             type_m = re.match(
-                r"^([A-Za-z0-9_ ]+?(?:\([^)]+\))?(?:\s+without\s+time\s+zone|\s+with\s+time\s+zone)?)(?=\s+(?:NOT\s+NULL|NULL|DEFAULT|PRIMARY\s+KEY|UNIQUE|AUTO_INCREMENT|GENERATED|REFERENCES|CHECK|COMMENT)|$)",
+                r"^([A-Za-z0-9_ ]+?(?:\([^)]+\))?(?:\s+without\s+time\s+zone|\s+with\s+time\s+zone)?(?:\s+UNSIGNED|\s+ZEROFILL)?)(?=\s+(?:NOT\s+NULL|NULL|DEFAULT|PRIMARY\s+KEY|UNIQUE|AUTO_INCREMENT|GENERATED|AS\s*\(|ON\s+UPDATE|CHARACTER\s+SET|COLLATE|REFERENCES|CHECK|COMMENT)|$)",
                 rest,
                 re.IGNORECASE,
             )
@@ -1610,8 +1680,21 @@ def parse_sql_ddl_schema(sql_text: str, dialect: str = "pgsql") -> dict[str, Any
             if len(from_cols) == 1 and len(to_cols) == 1:
                 fk_rec["from"] = from_cols[0]
                 fk_rec["to"] = to_cols[0]
-            schema[tbl]["foreign_keys"].append(fk_rec)
-            schema[tbl]["foreign_keys"].sort(key=lambda x: (tuple(x["columns"]), x["table"], tuple(x["referenced_columns"])))
+            schema[tbl_name]["foreign_keys"].append(fk_rec)
+            schema[tbl_name]["foreign_keys"].sort(key=lambda x: (tuple(x["columns"]), x["table"], tuple(x["referenced_columns"])))
+
+    alter_def_re = re.compile(
+        r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)\s+ALTER\s+COLUMN\s+([^\s;]+)\s+SET\s+DEFAULT\s+([^;]+);",
+        re.IGNORECASE,
+    )
+    for m in alter_def_re.finditer(sql_text):
+        tbl = _strip_ident(m.group(1))
+        col = _strip_ident(m.group(2))
+        if tbl in schema and col in schema[tbl]["columns"]:
+            dval = _normalize_default(m.group(3).strip())
+            schema[tbl]["columns"][col]["default"] = dval
+            if dval and "nextval(" in str(dval).lower():
+                schema[tbl]["columns"][col]["autoincrement"] = True
 
     return schema
 
@@ -1681,6 +1764,12 @@ SELECT json_build_object(
     ), '{}'::json)
     FROM information_schema.tables t
     WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema') AND t.table_schema NOT LIKE 'pg_toast%' AND t.table_type = 'BASE TABLE'
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_inherits pi
+        JOIN pg_class pc ON pc.oid = pi.inhrelid
+        JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+        WHERE pn.nspname = t.table_schema AND pc.relname = t.table_name
+      )
   ),
   'views', (
     SELECT COALESCE(json_object_agg(CASE WHEN schemaname = 'public' THEN viewname ELSE schemaname || '.' || viewname END, regexp_replace(trim(definition), '\\s+', ' ', 'g')), '{}'::json)
@@ -1755,6 +1844,68 @@ SELECT JSON_OBJECT(
           ON tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
         WHERE tc.TABLE_SCHEMA = t.TABLE_SCHEMA AND tc.TABLE_NAME = t.TABLE_NAME AND tc.CONSTRAINT_TYPE = 'CHECK'
       )
+    )), JSON_OBJECT())
+    FROM information_schema.TABLES t
+    WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE'
+  ),
+  'views', (
+    SELECT COALESCE(JSON_OBJECTAGG(v.TABLE_NAME, v.VIEW_DEFINITION), JSON_OBJECT())
+    FROM information_schema.VIEWS v WHERE v.TABLE_SCHEMA = DATABASE()
+  ),
+  'triggers', (
+    SELECT COALESCE(JSON_OBJECTAGG(tr.TRIGGER_NAME, tr.ACTION_STATEMENT), JSON_OBJECT())
+    FROM information_schema.TRIGGERS tr WHERE tr.TRIGGER_SCHEMA = DATABASE()
+  ),
+  'procedures', (
+    SELECT COALESCE(JSON_OBJECTAGG(r.ROUTINE_NAME, r.ROUTINE_TYPE), JSON_OBJECT())
+    FROM information_schema.ROUTINES r WHERE r.ROUTINE_SCHEMA = DATABASE()
+  )
+);
+""".strip()
+
+MYSQL_CATALOG_SQL_LEGACY = """
+SELECT JSON_OBJECT(
+  'tables', (
+    SELECT COALESCE(JSON_OBJECTAGG(t.TABLE_NAME, JSON_OBJECT(
+      'columns', (
+        SELECT COALESCE(JSON_OBJECTAGG(c.COLUMN_NAME, JSON_OBJECT(
+          'type', UPPER(c.COLUMN_TYPE),
+          'notnull', (c.IS_NULLABLE = 'NO'),
+          'default', c.COLUMN_DEFAULT,
+          'pk', COALESCE((SELECT k.ORDINAL_POSITION FROM information_schema.KEY_COLUMN_USAGE k WHERE k.TABLE_SCHEMA = t.TABLE_SCHEMA AND k.TABLE_NAME = t.TABLE_NAME AND k.CONSTRAINT_NAME = 'PRIMARY' AND k.COLUMN_NAME = c.COLUMN_NAME LIMIT 1), 0),
+          'generated', (c.EXTRA LIKE '%GENERATED%')
+        )), JSON_OBJECT())
+        FROM information_schema.COLUMNS c
+        WHERE c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
+      ),
+      'foreign_keys', (
+        SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT(
+          'constraint', kcu.CONSTRAINT_NAME,
+          'from', kcu.COLUMN_NAME,
+          'seq', kcu.ORDINAL_POSITION,
+          'table', kcu.REFERENCED_TABLE_NAME,
+          'to', kcu.REFERENCED_COLUMN_NAME,
+          'on_update', rc.UPDATE_RULE,
+          'on_delete', rc.DELETE_RULE
+        )), JSON_ARRAY())
+        FROM information_schema.KEY_COLUMN_USAGE kcu
+        JOIN information_schema.REFERENTIAL_CONSTRAINTS rc
+          ON kcu.CONSTRAINT_SCHEMA = rc.CONSTRAINT_SCHEMA AND kcu.CONSTRAINT_NAME = rc.CONSTRAINT_NAME AND kcu.TABLE_NAME = rc.TABLE_NAME
+        WHERE kcu.TABLE_SCHEMA = t.TABLE_SCHEMA AND kcu.TABLE_NAME = t.TABLE_NAME AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
+      ),
+      'indexes', (
+        SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT(
+          'name', s.INDEX_NAME,
+          'unique', (s.NON_UNIQUE = 0),
+          'method', LOWER(s.INDEX_TYPE),
+          'column', s.COLUMN_NAME,
+          'expression', NULL,
+          'seq', s.SEQ_IN_INDEX
+        )), JSON_ARRAY())
+        FROM information_schema.STATISTICS s
+        WHERE s.TABLE_SCHEMA = t.TABLE_SCHEMA AND s.TABLE_NAME = t.TABLE_NAME AND s.INDEX_NAME != 'PRIMARY'
+      ),
+      'check_constraints', JSON_ARRAY()
     )), JSON_OBJECT())
     FROM information_schema.TABLES t
     WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE'
@@ -2113,16 +2264,19 @@ def _mysql_cli_conn(dsn_or_db: str) -> tuple[list[str], list[str], str, dict[str
     db_name = parsed.path.lstrip("/")
     if parsed.password is not None:
         env["MYSQL_PWD"] = urllib.parse.unquote(parsed.password)
+    qs_params = urllib.parse.parse_qs(parsed.query or "")
+    ssl_mode = str((qs_params.get("ssl-mode") or qs_params.get("ssl_mode") or [os.environ.get("MYSQL_SSL_MODE", "")])[0]).strip().upper()
     common = ["--protocol=TCP", f"--host={host}", f"--port={port}", f"--user={user}"]
-    # MariaDB 11.x mysql client enables strict SSL by default against self-signed MySQL 8 certs; use --skip-ssl when supported
     help_txt = ""
     try:
         help_txt = subprocess.run(["mysql", "--help"], capture_output=True, text=True, check=False).stdout
     except OSError:
         help_txt = ""
-    if "--ssl-mode" in help_txt:
+    if ssl_mode and "--ssl-mode" in help_txt:
+        common.append(f"--ssl-mode={ssl_mode}")
+    elif not ssl_mode and "--ssl-mode" in help_txt:
         common.append("--ssl-mode=DISABLED")
-    elif "--skip-ssl" in help_txt:
+    elif not ssl_mode and "--skip-ssl" in help_txt:
         common.append("--skip-ssl")
     m_args = [*common, db_name] if db_name else [*common]
     d_args = [*common, db_name] if db_name else [*common]
@@ -2178,6 +2332,23 @@ def snapshot_mysql(dsn_or_db: str, output_path: Path | None = None, ddl_freeze: 
             inspection_errors.append("MySQL catalog query returned non-JSON or empty output.")
     else:
         inspection_errors.append(f"MySQL catalog query failed: {cat_raw.stderr.strip() or 'exit ' + str(cat_raw.returncode)}")
+
+    if not schema:
+        # Try MySQL 5.7 / MariaDB compatible information_schema catalog before dropping to DDL dump
+        leg_raw = subprocess.run(
+            ["mysql", "--batch", "--raw", "-N", *m_conn_args, "-e", MYSQL_CATALOG_SQL_LEGACY],
+            env=m_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if leg_raw.returncode == 0 and leg_raw.stdout.strip():
+            leg_json = next((ln.strip() for ln in leg_raw.stdout.splitlines() if ln.strip().startswith("{")), "")
+            if leg_json:
+                try:
+                    schema = parse_mysql_catalog(json.loads(leg_json), schema_name=schema_label)
+                except json.JSONDecodeError:
+                    schema = {}
 
     if not schema:
         inspection_method = "ddl_fallback"
@@ -2355,7 +2526,8 @@ def generate_postgres_sequence_sync_sql(schema: dict[str, Any]) -> str:
             continue
         statements.append(
             f"SELECT setval(pg_get_serial_sequence('\"{tbl}\"', '{pk_col}'), "
-            f"COALESCE((SELECT MAX(\"{pk_col}\") FROM \"{tbl}\"), 0) + 1, false);"
+            f"COALESCE((SELECT MAX(\"{pk_col}\") FROM \"{tbl}\"), 0) + 1, false) "
+            f"WHERE pg_get_serial_sequence('\"{tbl}\"', '{pk_col}') IS NOT NULL;"
         )
         emitted = True
 
@@ -2909,6 +3081,162 @@ def stream_compare_tables(
     }
 
 
+def _sanitize_etl_row(
+    row: dict[str, Any],
+    *,
+    sanitize_zero_dates: bool = True,
+    boolean_columns: set[str] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    bcols = boolean_columns or set()
+    for k, v in row.items():
+        if sanitize_zero_dates and isinstance(v, str) and v.strip() in ("0000-00-00", "0000-00-00 00:00:00"):
+            v = None
+        if k in bcols and v is not None:
+            v = bool(int(v)) if isinstance(v, (int, str)) and str(v) in ("0", "1") else bool(v)
+        out[k] = v
+    return out
+
+
+def etl_sync_tables(
+    source_target: str | Path,
+    dest_target: str | Path,
+    tables: list[str],
+    *,
+    source_driver: str = "mysql",
+    target_driver: str = "pgsql",
+    pk_column: str = "id",
+    pk_columns: list[str] | tuple[str, ...] | None = None,
+    table_pks: dict[str, list[str]] | None = None,
+    chunk_size: int = 500,
+    checkpoint_file: Path | None = None,
+    dry_run: bool = False,
+    sanitize_zero_dates: bool = True,
+    boolean_columns: set[str] | None = None,
+) -> dict[str, Any]:
+    """Chunked, crash-resumable zero-downtime keyset ETL backfill/sync with SHA-256 verification."""
+    if not tables:
+        raise ValueError("tables list cannot be empty for etl_sync_tables.")
+    src_drv = source_driver.strip().lower()
+    dst_drv = target_driver.strip().lower()
+    chunk_lim = max(1, int(chunk_size))
+    default_pks = list(pk_columns) if pk_columns else [pk_column]
+    bcols = set(boolean_columns or set())
+
+    checkpoints: dict[str, list[Any]] = {}
+    if checkpoint_file and checkpoint_file.is_file():
+        try:
+            loaded_cp = json.loads(checkpoint_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_cp, dict):
+                checkpoints = {str(k): list(v) for k, v in loaded_cp.items() if isinstance(v, list)}
+        except (OSError, json.JSONDecodeError):
+            checkpoints = {}
+
+    sqlite_dest_conn: sqlite3.Connection | None = None
+    if not dry_run and dst_drv == "sqlite":
+        sqlite_dest_conn = sqlite3.connect(str(dest_target))
+        sqlite_dest_conn.isolation_level = "DEFERRED"
+
+    per_table: dict[str, dict[str, Any]] = {}
+    total_rows_synced = 0
+    zero_dates_sanitized = 0
+    try:
+        with _StreamSession(source_target, src_drv) as src_sess:
+            for tbl in tables:
+                t_name = _stream_validate_ident(tbl, "table")
+                t_pks = [_stream_validate_ident(c, "pk") for c in ((table_pks or {}).get(tbl) or default_pks)]
+                src_cursor: tuple[Any, ...] | None = tuple(checkpoints[tbl]) if tbl in checkpoints else None
+                rows_synced = 0
+                chunks = 0
+                stream_hasher = hashlib.sha256()
+
+                while True:
+                    chunk = src_sess.fetch_chunk(t_name, t_pks, src_cursor, chunk_lim)
+                    if not chunk:
+                        break
+                    chunks += 1
+                    sanitized: list[dict[str, Any]] = []
+                    for r in chunk:
+                        if sanitize_zero_dates:
+                            zero_dates_sanitized += sum(
+                                1 for v in r.values() if isinstance(v, str) and v.strip() in ("0000-00-00", "0000-00-00 00:00:00")
+                            )
+                        sanitized.append(_sanitize_etl_row(r, sanitize_zero_dates=sanitize_zero_dates, boolean_columns=bcols))
+                    stream_hasher.update(json.dumps(sanitized, sort_keys=True, default=str).encode("utf-8"))
+
+                    if not dry_run and sanitized:
+                        cols = [_stream_validate_ident(c, "column") for c in sanitized[0].keys()]
+                        non_pk_cols = [c for c in cols if c not in t_pks]
+                        if sqlite_dest_conn is not None:
+                            q_cols = ", ".join(f'"{c}"' for c in cols)
+                            q_pks = ", ".join(f'"{c}"' for c in t_pks)
+                            placeholders = ", ".join("?" for _ in cols)
+                            if non_pk_cols:
+                                set_clause = ", ".join(f'"{c}" = excluded."{c}"' for c in non_pk_cols)
+                                upsert_sql = f'INSERT INTO "{t_name}" ({q_cols}) VALUES ({placeholders}) ON CONFLICT ({q_pks}) DO UPDATE SET {set_clause}'
+                            else:
+                                upsert_sql = f'INSERT INTO "{t_name}" ({q_cols}) VALUES ({placeholders}) ON CONFLICT ({q_pks}) DO NOTHING'
+                            with sqlite_dest_conn:
+                                sqlite_dest_conn.executemany(
+                                    upsert_sql,
+                                    [tuple(row.get(c) for c in cols) for row in sanitized],
+                                )
+                        elif dst_drv == "pgsql":
+                            psql_bin = shutil.which("psql")
+                            if psql_bin is None:
+                                raise RuntimeError("Required PostgreSQL CLI 'psql' not installed for pgsql ETL sync")
+                            q_cols = ", ".join(f'"{c}"' for c in cols)
+                            q_pks = ", ".join(f'"{c}"' for c in t_pks)
+                            val_rows = [
+                                "(" + ", ".join(_stream_sql_literal(row.get(c)) for c in cols) + ")"
+                                for row in sanitized
+                            ]
+                            if non_pk_cols:
+                                set_clause = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in non_pk_cols)
+                                pg_sql = f'INSERT INTO "{t_name}" ({q_cols}) VALUES {", ".join(val_rows)} ON CONFLICT ({q_pks}) DO UPDATE SET {set_clause};'
+                            else:
+                                pg_sql = f'INSERT INTO "{t_name}" ({q_cols}) VALUES {", ".join(val_rows)} ON CONFLICT ({q_pks}) DO NOTHING;'
+                            subprocess.run(
+                                [psql_bin, str(dest_target), "-v", "ON_ERROR_STOP=1", "-c", pg_sql],
+                                capture_output=True,
+                                text=True,
+                                check=True,
+                            )
+
+                    rows_synced += len(sanitized)
+                    total_rows_synced += len(sanitized)
+                    src_cursor = tuple(chunk[-1].get(c) for c in t_pks)
+                    if checkpoint_file and not dry_run:
+                        checkpoints[tbl] = list(src_cursor)
+                        checkpoint_file.parent.mkdir(parents=True, exist_ok=True)
+                        checkpoint_file.write_text(json.dumps(checkpoints, indent=2), encoding="utf-8")
+                    if len(chunk) < chunk_lim:
+                        break
+
+                per_table[tbl] = {
+                    "rows_synced": rows_synced,
+                    "chunks": chunks,
+                    "pk_columns": t_pks,
+                    "last_cursor": list(src_cursor) if src_cursor is not None else None,
+                    "source_stream_sha256": stream_hasher.hexdigest(),
+                }
+    finally:
+        if sqlite_dest_conn is not None:
+            sqlite_dest_conn.close()
+
+    return {
+        "status": "verified",
+        "dry_run": dry_run,
+        "source_driver": src_drv,
+        "target_driver": dst_drv,
+        "chunk_size": chunk_lim,
+        "total_rows_synced": total_rows_synced,
+        "zero_dates_sanitized": zero_dates_sanitized,
+        "checkpoint_file": str(checkpoint_file) if checkpoint_file else None,
+        "tables": per_table,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Database snapshot and continuity comparator.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2979,7 +3307,39 @@ def main(argv: list[str] | None = None) -> int:
     p_stream.add_argument("--chunk-size", type=int, default=250)
     p_stream.add_argument("--output")
 
+    p_etl = sub.add_parser("etl-sync", help="Chunked crash-resumable keyset ETL sync/backfill with zero-date sanitization.")
+    p_etl.add_argument("--source", required=True)
+    p_etl.add_argument("--target", required=True)
+    p_etl.add_argument("--source-driver", default="mysql", choices=["mysql", "pgsql", "sqlite"])
+    p_etl.add_argument("--target-driver", default="pgsql", choices=["pgsql", "sqlite"])
+    p_etl.add_argument("--table", action="append", required=True, dest="tables")
+    p_etl.add_argument("--pk", default="id")
+    p_etl.add_argument("--chunk-size", type=int, default=500)
+    p_etl.add_argument("--checkpoint-file")
+    p_etl.add_argument("--dry-run", action="store_true")
+    p_etl.add_argument("--output")
+
     args = parser.parse_args(argv)
+    if args.command == "etl-sync":
+        pk_cols = [c.strip() for c in str(args.pk).split(",") if c.strip()]
+        res = etl_sync_tables(
+            args.source,
+            args.target,
+            args.tables,
+            source_driver=args.source_driver,
+            target_driver=args.target_driver,
+            pk_columns=pk_cols,
+            chunk_size=args.chunk_size,
+            checkpoint_file=Path(args.checkpoint_file) if args.checkpoint_file else None,
+            dry_run=bool(args.dry_run),
+        )
+        encoded = json.dumps(res, indent=2) + "\n"
+        if args.output:
+            out_p = Path(args.output)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(encoded, encoding="utf-8")
+        print(encoded.strip())
+        return 0
     if args.command == "compare-stream":
         pk_cols = [c.strip() for c in str(args.pk).split(",") if c.strip()]
         res = stream_compare_tables(

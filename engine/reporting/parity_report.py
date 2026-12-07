@@ -27,9 +27,47 @@ def _load_optional(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _resolve_ver_json(mig: Path, filename: str, target_kind: str | None = None) -> dict[str, Any] | None:
+    if target_kind:
+        scoped = _load_optional(mig / "verification" / str(target_kind) / filename)
+        if scoped is not None:
+            return scoped
+    return _load_optional(mig / "verification" / filename)
+
+
+def _match_route_contracts(
+    by_route: dict[tuple[str, str], list[dict[str, Any]]],
+    method: str,
+    template_uri: str,
+) -> list[dict[str, Any]]:
+    exact = by_route.get((method, template_uri), [])
+    if exact:
+        return exact
+    # Match concrete runtime URIs (e.g. /api/users/42) against route templates (/api/users/{user})
+    norm_tpl = "/" + template_uri.strip("/")
+    if "{" not in norm_tpl and ":" not in norm_tpl:
+        return []
+    parts = [p for p in norm_tpl.split("/") if p]
+    regex_parts: list[str] = []
+    for p in parts:
+        if p.startswith("{") and p.endswith("?}"):
+            regex_parts.append(r"(?:/[^/]+)?")
+        elif (p.startswith("{") and p.endswith("}")) or p.startswith(":"):
+            regex_parts.append(r"/[^/]+")
+        else:
+            regex_parts.append("/" + re.escape(p))
+    pat = re.compile("^" + "".join(regex_parts) + "$") if regex_parts else re.compile("^/$")
+    matched: list[dict[str, Any]] = []
+    for (m, u), items in by_route.items():
+        if m == method and pat.match("/" + str(u).strip("/")):
+            matched.extend(items)
+    return matched
+
+
 def _compute_test_translation_coverage(
     audit_inv: dict[str, Any] | None,
     state: dict[str, Any],
+    target_kind: str | None = None,
 ) -> dict[str, Any] | None:
     if not audit_inv:
         return None
@@ -37,7 +75,7 @@ def _compute_test_translation_coverage(
     if not src_cases:
         return None
 
-    active = state.get("active_target")
+    active = target_kind or state.get("active_target")
     t_meta = (state.get("targets") or {}).get(active) if active else None
     target_tests: list[str] = []
     if isinstance(t_meta, dict) and t_meta.get("path"):
@@ -53,7 +91,10 @@ def _compute_test_translation_coverage(
                     elif fname.endswith(".rs") and active == "rust":
                         txt = p.read_text(encoding="utf-8", errors="replace")
                         target_tests.extend(
-                            re.findall(r"#\[(?:tokio::)?test\]\s+(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\(", txt)
+                            re.findall(
+                                r"#\[(?:laravel::|sqlx::|actix_web::|tokio::)?test\](?:\s*#\[[^\]]+\])*\s*(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\(",
+                                txt,
+                            )
                         )
 
     norm_targets = {re.sub(r"[^a-z0-9]+", "", n.lower()) for n in target_tests}
@@ -63,7 +104,10 @@ def _compute_test_translation_coverage(
         raw_name = str(tc.get("name") or "")
         norm_src = re.sub(r"[^a-z0-9]+", "", raw_name.lower())
         norm_core = norm_src[4:] if norm_src.startswith("test") else norm_src
-        if any(norm_core and norm_core in nt for nt in norm_targets):
+        if any(
+            norm_core and ((nt == norm_core) if len(norm_core) < 4 else (norm_core in nt))
+            for nt in norm_targets
+        ):
             matched.append(raw_name)
         else:
             unmatched.append(raw_name)
@@ -125,18 +169,22 @@ def _aggregate_contract_entries(
 def build_compatibility_ledger(
     workspace: Path,
     state_boundaries: list[dict[str, Any]] | None = None,
+    *,
+    target_kind: str | None = None,
 ) -> dict[str, Any]:
     """Build deterministic Migration Compatibility Ledger enforcing dependency graphs, DB objects, state boundaries, and capabilities."""
     ws = workspace.resolve()
     mig = ws / ".laravel-migrate"
     state = _load_optional(mig / "state.json") or {}
-    active_target = state.get("active_target")
-    plan = _load_optional(mig / "plans" / str(active_target or "go") / "plan.json") or {}
+    active_target = target_kind or state.get("active_target")
+    active_target_str = str(active_target or "go")
+    plan = _load_optional(mig / "plans" / active_target_str / "plan.json") or {}
     audit_inv = _load_optional(mig / "audit" / "inventory.json") or {}
     audit_db = _load_optional(mig / "audit" / "database.json") or {}
-    diff = _load_optional(mig / "verification" / "differential-results.json") or {}
-    db_cmp = _load_optional(mig / "verification" / "database-parity.json") or {}
-    dep = _load_optional(mig / "verification" / "deployment-check.json") or {}
+    diff = _resolve_ver_json(mig, "differential-results.json", active_target) or {}
+    db_cmp = _resolve_ver_json(mig, "database-parity.json", active_target) or {}
+    dep = _resolve_ver_json(mig, "deployment-check.json", active_target) or {}
+    mig_hist = _resolve_ver_json(mig, "migration-history.json", active_target) or {}
 
     diff_results = list(diff.get("results") or [])
     by_route: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -152,7 +200,7 @@ def build_compatibility_ledger(
     for r in audit_inv.get("routes") or []:
         method = str(r.get("method") or "GET").upper()
         uri = str(r.get("uri") or "/")
-        matched = by_route.get((method, uri), [])
+        matched = _match_route_contracts(by_route, method, uri)
         st, tiers, blockers = _aggregate_contract_entries(matched)
         entries.append(
             {
@@ -206,42 +254,59 @@ def build_compatibility_ledger(
         )
 
     obs = (dep.get("observability") or {}) if isinstance(dep, dict) else {}
+    state_status_by_id: dict[str, str] = {
+        str(b.get("boundary_id")): str(b.get("gate_status") or b.get("verification_status") or "unverified")
+        for b in (state_boundaries or [])
+        if isinstance(b, dict) and b.get("boundary_id")
+    }
+    queue_state_ok = state_status_by_id.get("state.queues_and_events") == "verified"
+    queue_diff = by_feature.get("queues", []) + by_feature.get("queue", [])
+    queue_diff_ok = bool(queue_diff) and _aggregate_contract_entries(queue_diff)[0] == "verified"
+
     for j in audit_inv.get("job_details") or []:
         j_id = str(j.get("file") or j.get("name") or "job")
         q_ok = bool(obs.get("queue_work_subcommand_detected"))
+        j_st = "verified" if (q_ok and (queue_state_ok or queue_diff_ok)) else ("partially_verified" if q_ok else "unverified")
         entries.append(
             {
                 "kind": "queue_job",
                 "id": j_id,
                 "source_ref": j.get("file"),
                 "contract_ids": [],
-                "verification_status": "partially_verified" if q_ok else "unverified",
+                "verification_status": j_st,
                 "evidence_tiers": ["target_deployment_scan"] if dep else [],
                 "blocker_reason": None if q_ok else "queue:work entrypoint not detected in target",
             }
         )
 
+    sched_diff = by_feature.get("scheduler", []) + by_feature.get("schedule", [])
+    sched_diff_ok = bool(sched_diff) and _aggregate_contract_entries(sched_diff)[0] == "verified"
     for s in audit_inv.get("schedules") or []:
         s_id = str(s.get("target") or "schedule")
         s_ok = bool(obs.get("schedule_run_subcommand_detected"))
+        s_st = "verified" if (s_ok and sched_diff_ok) else ("partially_verified" if s_ok else "unverified")
         entries.append(
             {
                 "kind": "schedule",
                 "id": s_id,
                 "source_ref": s.get("file") or "routes/console.php",
                 "contract_ids": [],
-                "verification_status": "partially_verified" if s_ok else "unverified",
+                "verification_status": s_st,
                 "evidence_tiers": ["target_deployment_scan"] if dep else [],
                 "blocker_reason": None if s_ok else "schedule:run entrypoint not detected in target",
             }
         )
 
-    state_status_by_id: dict[str, str] = {
-        str(b.get("boundary_id")): str(b.get("gate_status") or b.get("verification_status") or "unverified")
-        for b in (state_boundaries or [])
-        if isinstance(b, dict) and b.get("boundary_id")
-    }
-    state_feats = state.get("features") or {}
+    feats_by_t = (state.get("features_by_target") or {}).get(active_target_str)
+    if isinstance(feats_by_t, dict) and feats_by_t:
+        state_feats = feats_by_t
+    else:
+        raw_state_feats = state.get("features") or {}
+        state_feats = {
+            k: v
+            for k, v in raw_state_feats.items()
+            if not active_target or not isinstance(v, dict) or v.get("target") in (None, active_target)
+        }
     feat_entries: list[dict[str, Any]] = []
     feat_status_by_name: dict[str, str] = {}
     for feat in plan.get("features") or []:
@@ -356,6 +421,12 @@ def build_compatibility_ledger(
             elif cap == "schedule_run" and not obs.get("schedule_run_subcommand_detected"):
                 f_entry["verification_status"] = "blocked"
                 _append_blocker(f_entry, "missing required framework capability 'schedule_run'")
+            elif cap == "migrations" and mig_hist and mig_hist.get("compatible") is False:
+                f_entry["verification_status"] = "blocked"
+                _append_blocker(f_entry, "migration history compatibility check failed")
+            elif cap == "state_boundaries" and state_boundaries is not None and any(st in ("failed", "blocked") for st in state_status_by_id.values()):
+                f_entry["verification_status"] = "blocked"
+                _append_blocker(f_entry, "state compatibility boundary blocked or failed")
         feat_status_by_name[fn] = f_entry["verification_status"]
 
     # Transitive fixed-point propagation along depends_on
@@ -366,8 +437,13 @@ def build_compatibility_ledger(
             fn = f_entry["id"]
             for dep_name in f_entry.get("depends_on") or []:
                 d_st = feat_status_by_name.get(dep_name)
-                if d_st and d_st != "verified" and f_entry["verification_status"] == "verified":
-                    f_entry["verification_status"] = "blocked" if d_st in ("failed", "blocked") else "partially_verified"
+                if d_st in ("failed", "blocked") and f_entry["verification_status"] not in ("failed", "blocked"):
+                    f_entry["verification_status"] = "blocked"
+                    _append_blocker(f_entry, f"dependency '{dep_name}' is {d_st}")
+                    feat_status_by_name[fn] = f_entry["verification_status"]
+                    changed = True
+                elif d_st and d_st != "verified" and f_entry["verification_status"] == "verified":
+                    f_entry["verification_status"] = "partially_verified"
                     _append_blocker(f_entry, f"dependency '{dep_name}' is {d_st}")
                     feat_status_by_name[fn] = f_entry["verification_status"]
                     changed = True
@@ -477,18 +553,35 @@ def _compute_switch_readiness(
 
     if hidden_models and t_root is not None and t_root.is_dir():
         unprotected: list[str] = []
+        all_model_files = sorted({*t_root.rglob("*.go"), *t_root.rglob("*.rs")})
+        scoped_model_files = [
+            p
+            for p in all_model_files
+            if not any(part in ("vendor", "target", "node_modules", ".git") for part in p.parts)
+            and ("models" in p.parts or "entities" in p.parts or "domain" in p.parts)
+        ] or [
+            p
+            for p in all_model_files
+            if not any(part in ("vendor", "target", "node_modules", ".git") for part in p.parts)
+        ]
         for hm in hidden_models:
-            tbl_guess = str(hm.get("table") or hm.get("name") or "").lower()
-            if not tbl_guess:
+            tbl_guess = re.sub(r"[^a-z0-9]+", "", str(hm.get("table") or "").lower())
+            name_guess = re.sub(r"[^a-z0-9]+", "", str(hm.get("name") or "").lower())
+            if not (tbl_guess or name_guess):
                 continue
-            model_files = list(t_root.glob("models/*.go")) + list(t_root.glob("src/models/*.rs"))
+            cand_files = [
+                mf
+                for mf in scoped_model_files
+                if (name_guess and name_guess in re.sub(r"[^a-z0-9]+", "", mf.stem.lower()))
+                or (tbl_guess and tbl_guess.rstrip("s") in re.sub(r"[^a-z0-9]+", "", mf.stem.lower()))
+            ] or scoped_model_files
             found_guard = False
-            for mf in model_files:
+            for mf in cand_files:
                 txt = mf.read_text(encoding="utf-8", errors="replace")
                 txt_alnum = re.sub(r"[^a-z0-9]+", "", txt.lower())
                 if any(
                     re.sub(r"[^a-z0-9]+", "", col.lower()) in txt_alnum
-                    and ('json:"-"' in txt or "#[serde(skip_serializing" in txt)
+                    and ('json:"-"' in txt or "#[serde(skip_serializing" in txt or "#[serde(skip)]" in txt or "#[serde(skip," in txt)
                     for col in (hm.get("hidden") or [])
                 ):
                     found_guard = True
@@ -582,7 +675,9 @@ def _compute_dual_target_summary(
     """Summarize parallel PHP <-> Go <-> Rust readiness when migrating to both Go and Rust."""
     targets_cfg = state.get("targets") or {}
     approvals = state.get("plan_approvals") or {}
+    legacy_approval = state.get("plan_approval") or {}
     features = state.get("features") or {}
+    features_by_target = state.get("features_by_target") or {}
     per_target: dict[str, dict[str, Any]] = {}
 
     for kind in ("go", "rust"):
@@ -590,7 +685,8 @@ def _compute_dual_target_summary(
         t_path = Path(t_meta["path"]) if isinstance(t_meta, dict) and t_meta.get("path") else None
         configured = bool(t_path and t_path.is_dir())
         plan_ok = (mig / "plans" / kind / "plan.json").is_file()
-        approved = bool((approvals.get(kind) or {}).get("approved"))
+        app_rec = approvals.get(kind) if isinstance(approvals.get(kind), dict) else (legacy_approval if legacy_approval.get("target") == kind else {})
+        approved = bool(app_rec.get("approved") or app_rec.get("status") == "approved")
 
         rm_doc = _load_optional(mig / "generated" / kind / "route-mapping.json")
         if rm_doc is None and t_path is not None:
@@ -598,13 +694,21 @@ def _compute_dual_target_summary(
         rm_routes = list(rm_doc.get("routes") or []) if isinstance(rm_doc, dict) else []
         impl_routes = sum(1 for r in rm_routes if str(r.get("status") or "").lower() in ("implemented", "verified"))
 
-        t_feats = [v for v in features.values() if isinstance(v, dict) and v.get("target") == kind]
+        t_feats_map = features_by_target.get(kind) if isinstance(features_by_target.get(kind), dict) else None
+        if t_feats_map:
+            t_feats = list(t_feats_map.values())
+        else:
+            t_feats = [v for v in features.values() if isinstance(v, dict) and v.get("target") == kind]
         ver_feats = sum(1 for v in t_feats if v.get("status") == "verified")
+        gates_doc = _resolve_ver_json(mig, "native-gates.json", kind) or {}
+        sec_doc = _resolve_ver_json(mig, "security-scan.json", kind) or {}
         per_target[kind] = {
             "configured": configured,
             "path": str(t_path) if t_path else None,
             "plan_present": plan_ok,
             "plan_approved": approved,
+            "native_gates": gates_doc.get("overall_status") or "unverified",
+            "security_scan": sec_doc.get("status") or ("verified" if sec_doc.get("passed") else ("failed" if sec_doc else "unverified")),
             "route_mapping_present": rm_doc is not None,
             "routes_implemented": impl_routes,
             "routes_total": len(rm_routes),
@@ -618,8 +722,14 @@ def _compute_dual_target_summary(
         and three_way.get("overall_status") == "verified"
         and (bool(three_way.get("handoff_verified", True)) if three_way.get("handoff_results") else True)
     )
+    any_target_failed = any(
+        per_target[k]["native_gates"] == "failed" or per_target[k]["security_scan"] == "failed"
+        for k in ("go", "rust")
+    )
     if not both_configured:
         dual_status = "single_target_only"
+    elif any_target_failed or (three_way is not None and three_way.get("overall_status") == "failed"):
+        dual_status = "failed"
     elif (
         tw_ok
         and per_target["go"]["route_mapping_present"]
@@ -681,8 +791,10 @@ def _reconcile_feature_statuses(
 
 def _audit_package_decisions(mig: Path, state: dict[str, Any], active_target: str | None) -> dict[str, Any]:
     """Audit approved package decisions against current planning discovery evidence without silent passes."""
-    approval = state.get("plan_approval") or {}
-    t_key = active_target or approval.get("target")
+    approvals = state.get("plan_approvals") or {}
+    legacy_approval = state.get("plan_approval") or {}
+    t_key = active_target or legacy_approval.get("target")
+    approval = (approvals.get(str(t_key)) if (t_key and isinstance(approvals.get(str(t_key)), dict)) else legacy_approval) or {}
     records = approval.get("decision_records") or {}
     if not t_key:
         return {"status": "unverified", "stale_evidence": False, "unverified_or_rejected": []}
@@ -711,19 +823,23 @@ def build_parity_report(
     workspace: Path,
     output_dir: Path | None = None,
     update_state: bool = False,
+    *,
+    target_kind: str | None = None,
 ) -> dict[str, Any]:
     """Aggregate audit, framework intelligence, gates, contracts, and deployment into a parity report."""
     ws = workspace.resolve()
     mig = ws / ".laravel-migrate"
     state = _load_optional(mig / "state.json") or {}
-    diff = _load_optional(mig / "verification" / "differential-results.json")
-    gates = _load_optional(mig / "verification" / "native-gates.json")
-    dep = _load_optional(mig / "verification" / "deployment-check.json")
-    db_cmp = _load_optional(mig / "verification" / "database-parity.json")
-    mig_hist = _load_optional(mig / "verification" / "migration-history.json")
-    applied_mig = _load_optional(mig / "verification" / "applied-migrations.json")
-    sec_scan = _load_optional(mig / "verification" / "security-scan.json")
-    state_ver = _load_optional(mig / "verification" / "state-compatibility.json")
+    active_target = target_kind or state.get("active_target")
+    active_target_str = str(active_target) if active_target else None
+    diff = _resolve_ver_json(mig, "differential-results.json", active_target_str)
+    gates = _resolve_ver_json(mig, "native-gates.json", active_target_str)
+    dep = _resolve_ver_json(mig, "deployment-check.json", active_target_str)
+    db_cmp = _resolve_ver_json(mig, "database-parity.json", active_target_str)
+    mig_hist = _resolve_ver_json(mig, "migration-history.json", active_target_str)
+    applied_mig = _resolve_ver_json(mig, "applied-migrations.json", active_target_str)
+    sec_scan = _resolve_ver_json(mig, "security-scan.json", active_target_str)
+    state_ver = _resolve_ver_json(mig, "state-compatibility.json", active_target_str)
     three_way = _load_optional(mig / "verification" / "three-way-parity.json") or _load_optional(
         mig / "reports" / "three-way-parity.json"
     )
@@ -766,8 +882,6 @@ def build_parity_report(
         if fp_file.is_file()
         else ""
     )
-    active_target = state.get("active_target")
-    active_target_str = str(active_target) if active_target else None
     planned_strat_by_id: dict[str, str] = {}
     cur_plan_sha = ""
     if active_target_str:
@@ -976,10 +1090,11 @@ def build_parity_report(
                 ws,
                 feat_id,
                 st,
+                target=active_target_str,
                 notes="Reconciled by parity_report.py",
             )
 
-    ledger = build_compatibility_ledger(ws, state_boundaries=merged_boundaries)
+    ledger = build_compatibility_ledger(ws, state_boundaries=merged_boundaries, target_kind=active_target_str)
     component_statuses["compatibility_ledger"] = ledger["summary"]["ledger_gate_status"]
     cutover_checks["compatibility_ledger"] = component_statuses["compatibility_ledger"]
 
@@ -1000,11 +1115,13 @@ def build_parity_report(
     dual_target = _compute_dual_target_summary(ws, mig, state, three_way)
     ledger["summary"]["dual_target_status"] = dual_target["dual_target_status"]
     pkg_decision_audit = _audit_package_decisions(mig, state, active_target_str)
+    if pkg_decision_audit.get("discovery_evidence_present"):
+        cutover_checks["package_decisions"] = pkg_decision_audit["status"]
 
     vals = set(component_statuses.values())
-    if "failed" in vals or switch_readiness["status"] == "failed":
+    if "failed" in vals or switch_readiness["status"] == "failed" or dual_target["dual_target_status"] == "failed":
         overall = "failed"
-    elif "blocked" in vals:
+    elif "blocked" in vals or switch_readiness["status"] == "blocked":
         overall = "blocked"
     elif all(v in ("verified", "passed") for v in vals):
         overall = "verified"
@@ -1013,7 +1130,7 @@ def build_parity_report(
     else:
         overall = "unverified"
 
-    test_cov = _compute_test_translation_coverage(audit_inv, state)
+    test_cov = _compute_test_translation_coverage(audit_inv, state, target_kind=active_target_str)
     state_boundaries = merged_boundaries
 
     report = {
@@ -1116,7 +1233,7 @@ def build_parity_report(
             md_lines.append(
                 f"| `{sb.get('boundary_id', '')}` | `{sb.get('source_format', '')}` -> `{sb.get('target_format', '')}` "
                 f"| `{sb.get('target_reads_old', False)}` | `{sb.get('old_reads_new', False)}` "
-                f"| `{sb.get('strategy_selected', sb.get('strategy', ''))}` | `{sb.get('verification_status', 'unverified')}` (rollback=`{sb.get('rollback_verified', False)}`) — {sb.get('cutover_requirement', '')} |"
+                f"| `{sb.get('strategy_selected', sb.get('strategy', ''))}` | `{sb.get('verification_status', 'unverified')}` (rollback=`{sb.get('rollback_verified', False)}`): {sb.get('cutover_requirement', '')} |"
             )
 
     md_lines.extend(["", "## Feature Statuses", ""])
@@ -1142,6 +1259,7 @@ def build_parity_report(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build final parity and readiness report.")
     parser.add_argument("--workspace", default=".")
+    parser.add_argument("--target", help="Optional target kind (go, rust, ...) for scoped reports.")
     parser.add_argument("--output")
     parser.add_argument(
         "--update-state",
@@ -1154,6 +1272,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.workspace),
         Path(args.output) if args.output else None,
         update_state=args.update_state,
+        target_kind=args.target,
     )
     print(json.dumps({"overall_status": rep["overall_status"], "gates": rep["gates"]}, indent=2))
     return 0

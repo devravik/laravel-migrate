@@ -80,18 +80,24 @@ def _slug_from_uri(uri: str) -> str:
     if not clean:
         return "root"
     parts = [p for p in clean.split("/") if p and not p.startswith("{")]
-    if parts and parts[0] in ("api", "v1", "v2") and len(parts) > 1:
+    while len(parts) > 1 and parts[0].lower() in ("api", "v1", "v2", "v3", "admin", "internal"):
         parts = parts[1:]
     return re.sub(r"[^a-z0-9_]+", "_", (parts[0] if parts else "root").lower()).strip("_") or "root"
 
 
 def _match_files(files: list[str], token: str) -> list[str]:
     singular = token.rstrip("s")
-    return [
-        f
-        for f in files
-        if token in f.lower() or (singular and singular in f.lower())
-    ]
+    if len(token) < 3:
+        return []
+    pats = [re.compile(rf"(?:^|[/_\-.]){re.escape(token)}(?:s)?(?:[/_\-.]|$)", re.IGNORECASE)]
+    if singular and singular != token and len(singular) >= 3:
+        pats.append(re.compile(rf"(?:^|[/_\-.]){re.escape(singular)}(?:s)?(?:[/_\-.]|$)", re.IGNORECASE))
+    matched: list[str] = []
+    for f in files:
+        fl = f.lower()
+        if any(p.search(fl) for p in pats):
+            matched.append(f)
+    return matched
 
 
 def build_feature_plan_entry(
@@ -187,6 +193,16 @@ def validate_feature_dependency_graph(features: list[dict[str, Any]]) -> dict[st
     }
 
 
+def _skills_for_feature_areas(skills_index: dict[str, Any], areas: list[str], fallback: list[str]) -> list[str]:
+    area_map = skills_index.get("area_mapping") or {}
+    chosen: list[str] = []
+    for area in areas:
+        for s in area_map.get(area) or []:
+            if s not in chosen:
+                chosen.append(s)
+    return chosen or fallback
+
+
 def generate_migration_plan(
     audit_dir: Path,
     framework_intel_dir: Path,
@@ -202,9 +218,14 @@ def generate_migration_plan(
     version_fetcher: Any = None,
     http_get: Any = None,
     http_post: Any = None,
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
-    """Generate dependency-ordered Go or Rust native migration plan with planning-time package discovery."""
-    if target_kind not in ("go", "rust"):
+    """Generate dependency-ordered Go, Rust, or custom-profile native migration plan with planning-time package discovery."""
+    if str(ENGINE_DIR / "target-adapters") not in sys.path:
+        sys.path.insert(0, str(ENGINE_DIR / "target-adapters"))
+    from target_registry import is_supported_target  # noqa: E402
+
+    if not is_supported_target(target_kind, workspace=workspace):
         raise ValueError(f"Unsupported target kind: {target_kind}")
 
     inventory = json.loads((audit_dir / "inventory.json").read_text(encoding="utf-8"))
@@ -262,9 +283,14 @@ def generate_migration_plan(
         + inventory.get("events", [])
         + inventory.get("listeners", [])
         + inventory.get("observers", [])
+        + inventory.get("rules", [])
+        + inventory.get("exceptions", [])
+        + inventory.get("seeders", [])
+        + inventory.get("factories", [])
         + inventory.get("mail", [])
         + inventory.get("notifications", [])
         + inventory.get("commands", [])
+        + inventory.get("modular_files", [])
     )
 
     entries: list[dict[str, Any]] = []
@@ -307,6 +333,14 @@ def generate_migration_plan(
         entries.append(db_mig_entry)
         entries_by_feature["database_migrations"] = db_mig_entry
 
+    state_boundaries = list(inventory.get("state_compatibility") or [])
+    rp = inventory.get("roles_permissions") or {}
+    tenancy_db = inventory.get("tenancy_and_databases") or {}
+    mt = tenancy_db.get("multi_tenancy") or {}
+    has_db_migrations = bool(ordered_migs or schema_dumps)
+    has_roles_perms = bool(inventory.get("policies") or rp.get("gates") or rp.get("role_permission_files") or rp.get("route_authorization_middleware"))
+    has_tenancy = bool(mt.get("detected"))
+
     start_prio = len(entries) + 1
     for idx, feat in enumerate(ordered_features, start=start_prio):
         matched_src = _match_files(all_source_files, feat)
@@ -326,22 +360,39 @@ def generate_migration_plan(
                 f"models/{feat.rstrip('s') or feat}.go",
                 f"tests/feature/{feat}_test.go",
             ]
-        else:
+        elif target_kind == "rust":
             target_files = [
                 f"src/http/handlers/{feat}.rs",
                 f"src/models/{feat.rstrip('s') or feat}.rs",
                 f"tests/{feat}_test.rs",
             ]
+        else:
+            target_files = [f"{feat}/"]
 
+        feat_deps: list[str] = []
+        if has_db_migrations:
+            feat_deps.append("database_migrations")
+        if feat not in ("root", "health") and has_tenancy:
+            feat_deps.append("multi_tenancy")
+        if feat not in ("root", "health", "auth", "login", "register") and has_roles_perms:
+            feat_deps.append("roles_permissions")
+
+        feat_skills = _skills_for_feature_areas(
+            skills_index,
+            ["application_structure", "database_and_models", "validation", "auth", "testing"],
+            discovered_skill_names,
+        )
         entry = build_feature_plan_entry(
             feature=feat,
             target_kind=target_kind,
             framework_version=fw_version,
             source_files=matched_src,
-            native_skills=discovered_skill_names,
+            native_skills=feat_skills,
             contract_ids=feat_contracts,
             target_files=target_files,
             priority=idx,
+            depends_on=feat_deps,
+            required_state_boundaries=[b["boundary_id"] for b in state_boundaries if b.get("boundary_id")] if feat not in ("root", "health") else [],
         )
         matched_tests = [
             tc["name"]
@@ -450,7 +501,41 @@ def generate_migration_plan(
                 "frontend_inertia",
                 list(fs.get("inertia_files") or []),
                 ["inertia-frontend"],
-                ["http/middleware/", "resources/js/pages/"],
+                ["http/middleware/", "resources/js/pages/"] if target_kind == "go" else ["src/http/middleware/", "resources/js/pages/"],
+            )
+        )
+
+    if inventory.get("views"):
+        blade_src = [v for v in (inventory.get("views") or []) if isinstance(v, str)]
+        if blade_src and not (fs.get("uses_livewire") or fs.get("uses_inertia")):
+            subsystem_specs.append(
+                (
+                    "blade_views",
+                    blade_src,
+                    [f"writing-laravel-{target_kind}-apps", "inertia-frontend"],
+                    ["resources/views/", "http/handlers/"] if target_kind == "go" else ["resources/views/", "src/http/handlers/"],
+                )
+            )
+
+    if inventory.get("observers") or inventory.get("events") or inventory.get("listeners"):
+        evt_src = list(inventory.get("observers", [])) + list(inventory.get("events", [])) + list(inventory.get("listeners", []))
+        subsystem_specs.append(
+            (
+                "events_and_observers",
+                evt_src,
+                ["queues-and-workflows", "database-and-models"],
+                ["events/", "listeners/"] if target_kind == "go" else ["src/events/", "src/listeners/"],
+            )
+        )
+
+    if inventory.get("exceptions") or inventory.get("rules"):
+        exc_src = list(inventory.get("exceptions", [])) + list(inventory.get("rules", []))
+        subsystem_specs.append(
+            (
+                "exceptions_and_validation_rules",
+                exc_src,
+                ["validation-and-input", f"writing-laravel-{target_kind}-apps"],
+                ["http/middleware/", "requests/"] if target_kind == "go" else ["src/http/middleware/", "src/requests/"],
             )
         )
 
@@ -479,6 +564,12 @@ def generate_migration_plan(
     for sub_name, sub_files, skill_hints, sub_targets in subsystem_specs:
         filtered_skills = [s for s in skill_hints if s in discovered_skill_names] or discovered_skill_names
         sub_contracts = [str(c["contract_id"]) for c in contracts if c.get("feature") == sub_name] or [f"{sub_name}.baseline.v1"]
+        sub_deps: list[str] = ["database_migrations"] if has_db_migrations else []
+        sub_caps: list[str] = []
+        if sub_name == "scheduler":
+            sub_caps.append("schedule_run")
+        if sub_name in ("notifications_mail", "webhooks"):
+            sub_caps.append("queue_work")
         if sub_name in entries_by_feature:
             existing = entries_by_feature[sub_name]
             existing["source"]["files"] = sorted(set(existing["source"]["files"]) | set(sub_files))
@@ -493,6 +584,8 @@ def generate_migration_plan(
                 contract_ids=sub_contracts,
                 target_files=sub_targets,
                 priority=len(entries) + 1,
+                depends_on=sub_deps,
+                required_framework_capabilities=sub_caps,
             )
             entries.append(entry)
             entries_by_feature[sub_name] = entry
@@ -517,6 +610,7 @@ def generate_migration_plan(
         http_get=http_get,
         http_post=http_post,
         target_toolchains=toolchains,
+        primary_ecosystem=target_kind,
     )
     discovery_diff = compute_discovery_diff(precomputed_pkg, fresh_pkg_report["packages"])
     pkg_assessments = analyze_package_compatibility(packages, precomputed=fresh_pkg_report)
@@ -591,7 +685,7 @@ def generate_migration_plan(
             native_skills=discovered_skill_names,
             contract_ids=[str(c.get("contract_id")) for c in contracts if c.get("contract_id")],
             target_files=[".laravel-migrate/verification/state-compatibility.json"],
-            priority=1,
+            priority=2 if "database_migrations" in entries_by_feature else 1,
             depends_on=["database_migrations"] if "database_migrations" in entries_by_feature else [],
             required_state_boundaries=[b["boundary_id"] for b in state_boundaries],
             required_framework_capabilities=["state_boundaries"],
@@ -840,13 +934,13 @@ def orchestrate_dependency_verified_features(
                 blocked_features.append(fn)
                 continue
 
-            state_mod.begin_feature_checkpoint(ws, fn, "orchestrate_verify")
+            state_mod.begin_feature_checkpoint(ws, fn, "orchestrate_verify", target=target)
             res = verifier_fn(entry)
             status_val = str((res or {}).get("status") or ("verified" if (res or {}).get("passed") else "failed"))
             if status_val not in ("verified", "implemented", "partially_verified", "unverified", "failed", "blocked"):
                 status_val = "failed"
             notes = str((res or {}).get("notes") or f"Orchestrated result: {status_val}")
-            state_mod.complete_feature_checkpoint(ws, fn, "orchestrate_verify", status=status_val, notes=notes)
+            state_mod.complete_feature_checkpoint(ws, fn, "orchestrate_verify", status=status_val, notes=notes, target=target)
             results[fn] = {"feature": fn, "status": status_val, "executed": True, **(res or {})}
             execution_order.append(fn)
             if status_val != "verified":
@@ -874,7 +968,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--audit-dir", required=True)
     parser.add_argument("--framework-intel", required=True)
     parser.add_argument("--contracts-dir", required=True)
-    parser.add_argument("--target", required=True, choices=["go", "rust"])
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--workspace")
     parser.add_argument("--target-path")
     parser.add_argument("--source", help="Optional PHP source root override for fresh planning-time package usage scan.")
     parser.add_argument("--check-versions", action="store_true", help="Verify candidates online against registries, GitHub, OSV.dev, and ClearlyDefined.")
@@ -895,6 +990,7 @@ def main(argv: list[str] | None = None) -> int:
         check_versions=bool(args.check_versions),
         discover_packages=bool(args.discover),
         candidate_specs=cand_specs,
+        workspace=Path(args.workspace) if args.workspace else None,
     )
     print(json.dumps({"features": len(plan["features"]), "framework_version": plan["framework_version"]}, indent=2))
     return 0

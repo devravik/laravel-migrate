@@ -11,6 +11,7 @@ CANDIDATES=(
   "${PWD}"
   "${HOME}/.local/share/laravel-migrate"
   "${HOME}/.gemini/config/plugins/laravel-migrate"
+  "${HOME}/.hermes/plugins/laravel-migrate/.."
 )
 
 for dir in "${CANDIDATES[@]}"; do

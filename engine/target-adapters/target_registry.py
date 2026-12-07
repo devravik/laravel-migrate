@@ -24,12 +24,22 @@ BUILTIN_TARGET_PROFILES: dict[str, dict[str, Any]] = {
             "bootstrap": ["bootstrap/**/*.go"],
             "routes": ["routes/**/*.go"],
             "handlers": ["handlers/**/*.go"],
+            "middleware": ["middleware/**/*.go"],
             "models": ["models/**/*.go"],
             "services": ["services/**/*.go"],
+            "policies": ["policies/**/*.go"],
+            "commands": ["commands/**/*.go"],
+            "jobs": ["jobs/**/*.go"],
+            "events": ["events/**/*.go"],
+            "mail": ["mail/**/*.go"],
+            "helpers": ["helpers/**/*.go"],
             "migrations": ["database/migrations/**/*"],
             "tests": ["tests/**/*.go"],
             "frontend_pages": ["resources/js/pages/**/*"],
         },
+        "security_rules": [
+            {"id": "raw_sql_where_raw", "pattern": r'(?i)\.(?:WhereRaw|OrWhereRaw|OrderByRaw|HavingRaw|SelectRaw)\s*\([^)]*(?:\+|fmt\.Sprintf)'},
+        ],
         "command_prefixes": ["go test", "go vet", "gofmt", "npm run", "laravel "],
         "default_validation_commands": ["gofmt -w .", "go vet ./...", "go test ./..."],
         "quality_gates": [
@@ -43,7 +53,7 @@ BUILTIN_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "framework": "laravel-rust",
         "manifest_files": ["Cargo.toml"],
         "lockfiles": ["Cargo.lock"],
-        "framework_marker_regex": r"\blaravel\b",
+        "framework_marker_regex": r"(laravel[_-]rust|laravel::|\blaravel\b)",
         "bootstrap_files": ["src/app.rs"],
         "native_skills": ["writing-laravel-rust-apps"],
         "source_extensions": [".rs"],
@@ -54,10 +64,19 @@ BUILTIN_TARGET_PROFILES: dict[str, dict[str, Any]] = {
             "handlers": ["src/http/handlers/**/*.rs"],
             "middleware": ["src/http/middleware/**/*.rs"],
             "models": ["src/models/**/*.rs"],
+            "policies": ["src/policies/**/*.rs"],
+            "commands": ["src/console/**/*.rs"],
+            "jobs": ["src/jobs/**/*.rs"],
+            "events": ["src/events/**/*.rs"],
+            "mail": ["src/mail/**/*.rs"],
+            "support": ["src/support/**/*.rs"],
             "migrations": ["database/migrations/**/*"],
             "tests": ["tests/**/*.rs"],
             "frontend_pages": ["resources/js/pages/**/*"],
         },
+        "security_rules": [
+            {"id": "raw_sql_rust_sqlx_raw", "pattern": r'(?i)sqlx::raw_sql\s*\(\s*&?\s*format!\s*\('},
+        ],
         "command_prefixes": ["cargo test", "cargo clippy", "cargo fmt", "npm run", "laravel "],
         "default_validation_commands": ["cargo fmt", "cargo clippy --all-targets", "cargo test"],
         "quality_gates": [
@@ -113,11 +132,29 @@ def _load_workspace_profiles(workspace: Path | None) -> dict[str, dict[str, Any]
     return loaded
 
 
+def _merge_profile(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = deepcopy(base)
+    for key, val in override.items():
+        if key in ("layout_globs",) and isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = {**merged[key], **deepcopy(val)}
+        elif key == "security_rules" and isinstance(val, list) and isinstance(merged.get(key), list):
+            existing = {str(r.get("id")): dict(r) for r in merged[key] if isinstance(r, dict) and r.get("id")}
+            for item in val:
+                if isinstance(item, dict) and item.get("id"):
+                    existing[str(item["id"])] = deepcopy(item)
+            merged[key] = list(existing.values())
+        else:
+            merged[key] = deepcopy(val)
+    return merged
+
+
 def list_target_profiles(workspace: Path | None = None) -> dict[str, dict[str, Any]]:
     """Return all built-in, runtime-registered, and workspace-configured target profiles."""
-    combined = {k: deepcopy(v) for k, v in BUILTIN_TARGET_PROFILES.items()}
-    combined.update({k: deepcopy(v) for k, v in _CUSTOM_TARGET_PROFILES.items()})
-    combined.update(_load_workspace_profiles(workspace))
+    combined: dict[str, dict[str, Any]] = {k: deepcopy(v) for k, v in BUILTIN_TARGET_PROFILES.items()}
+    for k, prof in _CUSTOM_TARGET_PROFILES.items():
+        combined[k] = _merge_profile(combined[k], prof) if k in combined else deepcopy(prof)
+    for k, prof in _load_workspace_profiles(workspace).items():
+        combined[k] = _merge_profile(combined[k], prof) if k in combined else deepcopy(prof)
     return combined
 
 

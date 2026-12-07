@@ -896,7 +896,7 @@ return new class extends Migration {
             env_txt = (go_dir / "deployment" / "production.env.example").read_text(encoding="utf-8")
             nginx_txt = (go_dir / "deployment" / "gateway" / "nginx.conf").read_text(encoding="utf-8")
             self.assertIn("APP_TIMEZONE=Asia/Kolkata", env_txt)
-            self.assertIn("TRUSTED_PROXIES=*", env_txt)
+            self.assertIn("TRUSTED_PROXIES=127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16", env_txt)
             self.assertIn("CORS_ALLOWED_ORIGINS=https://spa.example.com", env_txt)
             self.assertIn("client_max_body_size 50m;", nginx_txt)
             self.assertIn("X-Forwarded-Prefix", nginx_txt)

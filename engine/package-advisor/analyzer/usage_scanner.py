@@ -10,7 +10,7 @@ from typing import Any
 from analyzer.composer import infer_php_namespaces
 
 
-_SCAN_DIRS = ("app", "routes", "config", "database/migrations", "database/seeders", "resources/views")
+_SCAN_DIRS = ("app", "bootstrap", "routes", "config", "database/migrations", "database/seeders", "database/factories", "resources/views", "tests")
 _SKIP_PARTS = ("vendor", "node_modules", "storage", ".git")
 
 # Recognised trait/config/table tokens that tie directly to PHP source constructs.
@@ -186,13 +186,30 @@ def scan_package_usage(
     related_tables: list[str] = []
     middleware_refs: list[str] = []
 
-    ns_patterns = [re.compile(rf"^\s*use\s+({re.escape(ns)}(?:\\[^;\s]*|\s+as\b[^;]*)?);", re.MULTILINE) for ns in namespaces if ns]
+    ns_patterns = [
+        re.compile(rf"^\s*use\s+({re.escape(ns)}(?:\\(?:\{{[^;}}]+\}}|[^;\s]*)|\s+as\b[^;]*)?);", re.MULTILINE)
+        for ns in namespaces
+        if ns
+    ]
+    inline_fqcn_pats = [
+        re.compile(rf"\\({re.escape(ns)}\\[A-Za-z0-9_\\]+)\s*(?:::|\()")
+        for ns in namespaces
+        if ns
+    ]
     for rel, content in corpus:
         file_matched = False
+        stripped_code = re.sub(r"/\*.*?\*/", " ", content, flags=re.DOTALL)
+        stripped_code = re.sub(r"^\s*(?://|#).*$", "", stripped_code, flags=re.MULTILINE)
 
-        # 1. Explicit `use Namespace\Class;` imports
+        # 1. Explicit `use Namespace\Class;` or grouped `use Namespace\{A, B};` & inline `\Namespace\Class::`
         for pat in ns_patterns:
-            for m in pat.finditer(content):
+            for m in pat.finditer(stripped_code):
+                sym = m.group(1).strip()
+                if sym not in imported_symbols:
+                    imported_symbols.append(sym)
+                file_matched = True
+        for fpat in inline_fqcn_pats:
+            for m in fpat.finditer(stripped_code):
                 sym = m.group(1).strip()
                 if sym not in imported_symbols:
                     imported_symbols.append(sym)
@@ -204,7 +221,7 @@ def scan_package_usage(
             if cfg_stem in hint_configs:
                 if rel not in config_files:
                     config_files.append(rel)
-                for dm in re.finditer(r"['\"](?:driver|default|connection)['\"]\s*=>\s*(?:env\([^,]+,\s*)?['\"]([a-z0-9_-]+)['\"]", content, re.IGNORECASE):
+                for dm in re.finditer(r"['\"](?:driver|default|connection)['\"]\s*=>\s*(?:env\([^,]+,\s*)?['\"]([a-z0-9_-]+)['\"]", stripped_code, re.IGNORECASE):
                     drv = dm.group(1).lower()
                     if drv not in config_drivers:
                         config_drivers.append(drv)
@@ -212,7 +229,7 @@ def scan_package_usage(
 
         # 3. Trait/class/facade mentions
         for tr in hint_traits:
-            if re.search(rf"\b{re.escape(tr)}\b", content):
+            if re.search(rf"\b{re.escape(tr)}\b", stripped_code):
                 if tr not in used_traits:
                     used_traits.append(tr)
                 file_matched = True

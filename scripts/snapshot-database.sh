@@ -33,7 +33,23 @@ case "${DRIVER}" in
     ;;
   mysql)
     command -v mysqldump >/dev/null 2>&1 || { echo "mysqldump not installed" >&2; exit 1; }
-    exec mysqldump --no-data --skip-comments "${SOURCE}" > "${OUTPUT}"
+    if [[ "${SOURCE}" == mysql://* ]]; then
+      eval "$(python3 -c '
+import shlex, sys, urllib.parse
+u = urllib.parse.urlparse(sys.argv[1])
+print("MYSQL_HOST=" + shlex.quote(u.hostname or "127.0.0.1"))
+print("MYSQL_PORT=" + shlex.quote(str(u.port or 3306)))
+print("MYSQL_USER=" + shlex.quote(urllib.parse.unquote(u.username or "root")))
+print("MYSQL_PASS=" + shlex.quote(urllib.parse.unquote(u.password or "")))
+print("MYSQL_DB=" + shlex.quote(u.path.lstrip("/")))
+' "${SOURCE}")"
+      if [ -n "${MYSQL_PASS}" ]; then
+        export MYSQL_PWD="${MYSQL_PASS}"
+      fi
+      exec mysqldump --single-transaction --no-data --skip-comments --host="${MYSQL_HOST}" --port="${MYSQL_PORT}" --user="${MYSQL_USER}" "${MYSQL_DB}" > "${OUTPUT}"
+    else
+      exec mysqldump --single-transaction --no-data --skip-comments "${SOURCE}" > "${OUTPUT}"
+    fi
     ;;
   *)
     echo "Unsupported driver: ${DRIVER}" >&2

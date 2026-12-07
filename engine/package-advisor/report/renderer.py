@@ -5,6 +5,22 @@ from __future__ import annotations
 from typing import Any
 
 
+def _cand_summary_tuples(entry: dict[str, Any]) -> list[tuple[str, Any, Any, Any]]:
+    eco_map = entry.get("ecosystem_candidates") or {}
+    cands: list[dict[str, Any]] = []
+    if isinstance(eco_map, dict) and eco_map:
+        for eco in sorted(eco_map):
+            cands.extend(eco_map.get(eco) or [])
+    else:
+        cands.extend(entry.get("go_alternatives") or [])
+        cands.extend(entry.get("rust_alternatives") or [])
+    return [
+        (str(a.get("registry") or ""), a.get("package"), a.get("latest_version"), a.get("verification_status"))
+        for a in cands
+        if isinstance(a, dict)
+    ]
+
+
 def compute_discovery_diff(
     previous_packages: dict[str, Any] | list[dict[str, Any]] | None,
     current_packages: list[dict[str, Any]],
@@ -24,14 +40,20 @@ def compute_discovery_diff(
     for pkg in sorted(set(curr_by_pkg) & set(prev_by_pkg)):
         p_old = prev_by_pkg[pkg]
         p_new = curr_by_pkg[pkg]
-        old_alts = [(a.get("package"), a.get("latest_version")) for a in (p_old.get("go_alternatives") or []) + (p_old.get("rust_alternatives") or [])]
-        new_alts = [(a.get("package"), a.get("latest_version")) for a in (p_new.get("go_alternatives") or []) + (p_new.get("rust_alternatives") or [])]
-        if p_old.get("classification") != p_new.get("classification") or old_alts != new_alts:
+        old_alts = _cand_summary_tuples(p_old)
+        new_alts = _cand_summary_tuples(p_new)
+        if (
+            p_old.get("classification") != p_new.get("classification")
+            or p_old.get("verification_status") != p_new.get("verification_status")
+            or old_alts != new_alts
+        ):
             changed.append(
                 {
                     "package": pkg,
                     "previous_classification": p_old.get("classification"),
                     "current_classification": p_new.get("classification"),
+                    "previous_verification_status": p_old.get("verification_status"),
+                    "current_verification_status": p_new.get("verification_status"),
                     "previous_candidates": old_alts,
                     "current_candidates": new_alts,
                 }

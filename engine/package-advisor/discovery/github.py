@@ -20,6 +20,9 @@ def extract_github_slug(url_or_module: str | None) -> str | None:
     return f"{m.group(1)}/{m.group(2)}"
 
 
+_GITHUB_CACHE: dict[str, dict[str, Any]] = {}
+
+
 def fetch_github_metadata(
     repo_url_or_module: str | None,
     *,
@@ -30,6 +33,8 @@ def fetch_github_metadata(
     slug = extract_github_slug(repo_url_or_module)
     if not slug:
         return {"status": "no_github_repo", "repo": None}
+    if http_get is None and slug in _GITHUB_CACHE:
+        return dict(_GITHUB_CACHE[slug])
 
     headers: dict[str, str] = {"Accept": "application/vnd.github+json"}
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
@@ -55,7 +60,7 @@ def fetch_github_metadata(
     if lic == "NOASSERTION":
         lic = None
 
-    return {
+    result = {
         "status": "verified_online",
         "repo": slug,
         "repository_url": data.get("html_url") or f"https://github.com/{slug}",
@@ -69,3 +74,6 @@ def fetch_github_metadata(
         "latest_release_tag": rel.get("tag_name"),
         "latest_release_at": rel.get("published_at"),
     }
+    if http_get is None:
+        _GITHUB_CACHE[slug] = dict(result)
+    return result

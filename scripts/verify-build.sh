@@ -2,45 +2,24 @@
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
-  echo "Usage: $0 <target-dir> <go|rust>" >&2
+  echo "Usage: $0 <target-dir> <go|rust|custom-kind> [workspace-dir] [output-json]" >&2
   exit 2
 fi
 
 TARGET_DIR="$1"
 KIND="$2"
+WORKSPACE="${3:-}"
+OUTPUT_JSON="${4:-}"
 
-cd "${TARGET_DIR}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-case "${KIND}" in
-  go)
-    UNFORMATTED="$(gofmt -l .)"
-    if [ -n "${UNFORMATTED}" ]; then
-      echo "gofmt check failed on:" >&2
-      echo "${UNFORMATTED}" >&2
-      exit 1
-    fi
-    go vet ./...
-    go test ./...
-    ;;
-  rust)
-    cargo fmt --check
-    cargo clippy --all-targets
-    cargo test
-    ;;
-  *)
-    echo "Unsupported target kind: ${KIND}" >&2
-    exit 2
-    ;;
-esac
-
-if [ -f package.json ]; then
-  if jq -e '.scripts["types:check"]' package.json >/dev/null 2>&1; then
-    npm run types:check
-  fi
-  if jq -e '.scripts["check"]' package.json >/dev/null 2>&1; then
-    npm run check
-  fi
-  if jq -e '.scripts["build"]' package.json >/dev/null 2>&1; then
-    npm run build
-  fi
+ARGS=(run-gates --target "${TARGET_DIR}" --kind "${KIND}")
+if [ -n "${WORKSPACE}" ]; then
+  ARGS+=(--workspace "${WORKSPACE}")
 fi
+if [ -n "${OUTPUT_JSON}" ]; then
+  ARGS+=(--output "${OUTPUT_JSON}")
+fi
+
+exec python3 "${ROOT_DIR}/engine/target-adapters/adapter.py" "${ARGS[@]}"

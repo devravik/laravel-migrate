@@ -1063,3 +1063,211 @@ Second-pass battle-tested Laravel architect audit addressing real-world Laravel 
   - `tests/test_toolchain_go_legacy_crud_compile.py`
   - `tests/test_toolchain_rust_legacy_crud_compile.py`
 - **Acceptance Criteria**: Offline tests and live Go (`go build ./...`, `go vet ./...`) + Rust (`cargo check --tests`) compilation verify every M87–M90 capability cleanly with zero failures or skips.
+
+---
+
+## Phase 15 — Core Architecture, Dual-Target State & Toolchain Contract Fixes (`M92–M94`)
+
+Third-pass senior architect audit findings blocking reliable dual-target (`PHP -> Go & Rust`) state coordination, dependency-ordered migration planning, and CLI/script parity:
+
+### 102. M92 — P0: Dual-Target State Isolation, Crash-Resume & App-Root Guard Continuity (`state_manager.py`, `parity_report.py`, `safety-guard.py`, `discover.py`, `package_advisor.py`, `generator.py`)
+- **Status**: `[x]` Implemented (target-scoped `plan_approvals`/checkpoints/fingerprints, unified toolchain version keys, `app-root` `.laravel-migrate/` safety exemptions, and `parity_report.py` schema reconciliation verified in M92 tests)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/checkpoint-manager/state_manager.py`
+  - `engine/reporting/parity_report.py`
+  - `hooks/scripts/safety-guard.py`
+  - `engine/framework-intelligence/discover.py`
+  - `engine/source-analysis/package_advisor.py`
+  - `engine/deployment-generator/generator.py`
+- **Practical Gaps Identified**:
+  - `state_manager.py` (`approve_plan` L890–932, `check_plan_gate` L1024) stores singular `state["plan_approval"]`, merges prior target's `package_decisions` across targets, and overwrites `active_target` (breaking `check-plan-gate --target go` once Rust is approved), while `parity_report.py` (`_compute_dual_target_summary` L584, L593) reads plural `state["plan_approvals"][kind]["approved"]` — keeping `plan_approved` permanently `False`.
+  - `state["features"]`, `in_flight_checkpoint`, `scope_changes`, `.laravel-migrate/verification/*.json`, and `.laravel-migrate/target-fingerprint.json` lack target scoping (`go` vs `rust`), causing Rust checkpoints/artifacts to overwrite Go; `record_framework_evidence` (L1055) writes without `workspace_lock` or `state_revision` increment to top-level `state["framework_evidence"]` while `parity_report.py` (L290) reads inside `state["features"][fname]`.
+  - `resume_from_crash` (`state_manager.py:575`) reads `f["feature_id"]` while `planner.py:113` writes `"feature"`, returning `plan_order = []`; `parity_report.py` reads `feat.get("target_artifacts")` (`planner.py` writes `target_layout_hints`) and `effective_schema.get("tables")` (`audit_laravel.py` stores flat table dicts), misses nested `compare-all` CLI `schema.*` diffs, and ignores `blocked`/`unverified` `switch_readiness` or `package_decision_audit` in `overall_status` (nor propagates `blocked` upstream failures onto `"partially_verified"` features).
+  - App-root mode (`discover.py:330-341`): `safety-guard.py:33-110` blocks writes inside `.laravel-migrate/` when nested inside `source_path`, walks only upward from `cwd` (blind inside sibling `../<app>-{go,rust}`), and checks single `plan_approval` without verifying `approval["target"] == edited_target`; `generator.py:53` hardcodes `target_dir.parent / ".laravel-migrate"`, and `discover.py:288` skips depth >1 / sibling re-discovery.
+  - Toolchain key mismatch: `framework-intelligence/discover.py:85,114` writes `"language_version"`, whereas `planner.py:508` and `package_advisor.py:92` read `"toolchain_version"` / `"go_version"` / `"rust_version"`, forcing compatibility verification to `"unverified"`. `execute_state_probe` (`L1745`) runs with `cwd=ws` instead of target dir and lacks `--env` / `run_id` subsecond uniqueness (`L1799`).
+- **Acceptance Criteria**: Support per-target `plan_approvals` + namespaced `(target, feature_id)` state, verification directories, and target fingerprints cleanly; fix `resume_from_crash` and all `parity_report.py` schema lookups; unify `language_version`/`toolchain_version`; exempt `.laravel-migrate/` in `app-root` mode and enforce per-target write/plan isolation in `safety-guard.py`.
+
+### 103. M93 — P0: Domain-Accurate Feature Clustering, Dependency Graph & Package Verification Integrity (`planner.py`, `framework-intelligence/discover.py`, `package-advisor/*`)
+- **Status**: `[x]` Implemented (bounded prefix+resource DAG clustering, dependency graph verification, per-ecosystem package evaluation without cross-bleed, semver/SPDX fixes, and SDK/lockfile parsing)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/migration-planner/planner.py`
+  - `engine/framework-intelligence/discover.py`
+  - `engine/project-discovery/discover.py`
+  - `engine/package-advisor/{analyzer,discovery,verification,recommendation}/*.py`
+- **Practical Gaps Identified**:
+  - `planner.py` `_slug_from_uri` (L78-86) collapses all `/api/v1/*` into `"v1"`, `/api/v3/*` into `"v3"`, and `/admin/*` into `"admin"`; `_match_files` (L88-94) uses substring heuristics (`"order"` -> `BorderController`, `"id"`/`"up"` false-matching); domain features leave `depends_on`, `required_database_objects`, `required_state_boundaries`, and `required_framework_capabilities` empty (and `parity_report.py` only checks `queue_work`/`schedule_run`); `validate_feature_dependency_graph` raises before dead cycle-resolution code (`L568-577`), `frontend_inertia` emits Go paths for Rust, and `orchestrate_dependency_verified_features` (L778-869) is unwired from `main()` and drops `target_kind` in checkpoints.
+  - Traditional Blade monoliths (`primary_stack == "blade"`), observers, event/listener bindings, custom middleware aliases, exception handlers, localization domains, raw SQL/DB objects, multi-DB/read-write split, and `not_resolved` runtime routes lack concrete feature plans/blockers; `planner.py` ignores `skills_index["area_mapping"]` and `api-capabilities.json`.
+  - `framework-intelligence/discover.py` misparses `go.mod` `replace`/comment lines (`L75-82`), misses Rust `[workspace.dependencies]` / `rust-version.workspace = true`, omits parsed SDK APIs & `.agents/skills/*/SKILL.md` contents, extracts non-command markdown prose warnings (like `laravel migrate:fresh`) as executable quality gates, and blindly appends `npm run types:check`/`check`/`build` regardless of `package.json`.
+  - `package-advisor`: `schemas.py:77-84` & `advisor.py:342-351` evaluate all ecosystems at once (a verified Go alternative marks a Rust plan `"verified"` with zero Rust candidates!) and bleed Go search queries into `crates.io` (`advisor.py:298`); `compatibility.py` fails `"1.25" >= "1.25.0"` (`_ver_tuple` L64) and marks `"verified"` even with GPL `"warning"` licenses/`"gaps_detected"`; `license.py:48-55` classifies `"MIT AND GPL-3.0"` as `"permissive"` and hardcodes `"crates.io"`; `rust_ecosystem.py` omits `dependency_count` (always `"unverified"` integration); `go_ecosystem.py` hits subpackage 404s; `usage_scanner.py` matches generic words (`Data`, `Resource`, `user`, `driver`, `'media'`) while skipping `tests/`, Facade aliases, inline FQCNs, and `autoload.files`; GitHub lacks caching.
+- **Acceptance Criteria**: Route clustering groups by `(controller/resource, bounded prefix)`, populates accurate DAG `depends_on` + DB/state/capability requirements, plans Blade/observer/event/middleware/exception subsystems cleanly, evaluates packages per target without cross-ecosystem bleed or false `"verified"` promotion, fixes semver/SPDX/subpackage/GitHub-cache bugs, and parses live installed SDK docs/skills + lockfiles reliably.
+
+### 104. M94 — P1: Unified Scripts, Hook Tool Coverage, Safe Quality Gates & Bulk Package Sign-Off (`hooks/`, `scripts/*.sh`, `skills/*/SKILL.md`, `adapter.py`, `hermes/`)
+- **Status**: `[x]` Implemented (fail-closed cross-runtime hooks, consistent script/CLI flag forwarding, validated adapter commands, `--decisions-file` sign-off, expanded Hermes tools, and CI validation)
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `hooks/hooks.json`, `hooks/scripts/safety-guard.py`
+  - `scripts/*.sh`, `scripts/capture-database.py`
+  - `skills/*/SKILL.md`
+  - `engine/target-adapters/adapter.py`
+  - `engine/checkpoint-manager/state_manager.py`
+  - `hermes/__init__.py`, `.github/workflows/ci.yml`
+- **Practical Gaps Identified**:
+  - `hooks.json` uses relative `./hooks/scripts/safety-guard.py` (fails outside repo CWD); `safety-guard.py` omits `write_to_file`/`replace_file_content`/`multi_replace_file_content`/`MultiEdit`/`replace`/`TargetFile`, omits `.laravel-migrate/` state-tampering protection, misses `1>`/`2>`/multi-`cd` redirects while false-positiving on `grep "DROP TABLE"`.
+  - `scripts/verify-build.sh` ignores custom profiles/`AGENTS.md` gates; `scripts/capture-database.py` hardcodes SQLite; `scripts/verify-deployment.sh`, `scripts/inspect-framework.sh`, `scripts/detect-target.sh`, `scripts/snapshot-database.sh`, `scripts/install-agents.sh`, and `scripts/replay-tests.sh` omit critical engine flags (`--workspace`, `--audit-inventory`, `--target-cwd`, `--verify-runtime`, `--three-way`), fail on `mysql://` URIs, or skip Codex/Cursor/Hermes hook & `AGENTS.md` setup.
+  - `adapter.py` runs `discovered_cmds` without validating against `command_prefixes` (nor `timeout`), omits `security_scan.py` & extended PHP runtime checks (`php-fpm`, sockets, scripts); `state_manager.py` lacks CLI commands for `begin/complete_feature_checkpoint`, `record/check_target_fingerprint`, and `--decisions-file`; `skills/*.md` omit required flags and `<plugin-root>/` path prefixes (`candidates.json` undocumented); `hermes/__init__.py` exposes only 2 tools and drops audit details; `.github/workflows/ci.yml` omits `agy/claude plugin validate` and Rust MySQL 8 tests.
+- **Acceptance Criteria**: All hooks enforce fail-closed protection across every agent runtime & edit tool; all shell/Python wrappers pass consistent workspace/target/inventory flags; `adapter.py` validates discovered commands strictly against allowed prefixes; `approve-plan` supports `--decisions-file`; Hermes & CI cover the complete pipeline; all `SKILL.md` instructions work identically inside standalone or plugin runtimes.
+
+---
+
+## Phase 16 — Deep PHP Source Discovery, Validation & Config Completeness (`M95–M96`)
+
+### 105. M95 — P0: Multi-Line Fluent Route Groups, `withRouting()`, Invokables & Resource Parameters (`audit_laravel.py`)
+- **Status**: `[x]` Implemented (offset-sorted multiline/file route groups, `withRouting()`, invokables, `singleton`/`apiSingleton`, `PATCH`/`any`, namespace-qualified controllers, and artisan+static route reconciliation)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+- **Practical Gaps Identified**:
+  - `_extract_group_blocks` (L406) uses `[^\n;]*?`, breaking every multi-line `Route::middleware(...)\n->prefix(...)\n->group(...)` chain, `use ($var)`/arrow-fn/file-based groups (`->group(base_path('routes/admin.php'))`), and appends fluent groups before `Route::group([...])` (`L571-579`) rather than sorting by offset — reversing nested prefixes (`/admin/v1` vs `/v1/admin`).
+  - `_collect_route_files` (L470) has broken `base_path`/`__DIR__` regex syntax and misses modular domain route files.
+  - `inspect_routes_static` (L503-692) hardcodes `/api` prefix only from exact filename (`routes/api_v2.php` treated as web), ignores Laravel 11/12 `bootstrap/app.php` `withRouting(apiPrefix: ...)` and Laravel 5–7 `RouteServiceProvider::$namespace`, misses `Route::singleton`/`apiSingleton`, `Auth::routes()`, chained starts (`Route::middleware(...)->get(...)`), `Route::domain()`, `->withoutMiddleware()`, `->scopeBindings()`, `->withTrashed()`, class-based `::class` middleware, invokable controllers (`FooController::class` without `@__invoke`, bypassing `only`/`except`), and truncates `stmt_tail` at inner closure semicolons (`;`).
+  - `RESOURCE_ACTIONS` omits `PATCH` on `update`; `Route::redirect` hardcodes `GET` instead of `any`; resource routes hardcode `/{id}` instead of singularized params (`/{user}`), naive-singularize irregular nouns (`categories` -> `categorie`), omit default `resource.action` route names, ignore `->parameters()`/`->names()`/`->shallow()`/`->scoped()`, collide identically named controllers across namespaces (`Admin\UserController` vs `Api\UserController`), `_inspect_routes_artisan` runs twice while dropping static route metadata and `APP_KEY`, and `reconcile_source_and_runtime` compares `observed_in_execution` (always `[]`).
+- **Acceptance Criteria**: Handles offset-ordered arbitrary nested/multi-line fluent and file-based route groups, class middleware, invokables, `singleton`/`apiSingleton`, `withRouting()`/`RouteServiceProvider`, `PATCH`/`any` verbs, namespace-qualified controller keys, merged runtime/static artisan reconciliation, and accurate resource parameter matching.
+
+### 106. M96 — P0: Dynamic FormRequests/Rules, Exception Envelopes, Eloquent Graphs, Events/Observers & Full Config/SQL Parsing (`audit_laravel.py`)
+- **Status**: `[x]` Implemented (balanced FormRequest/regex/Rule parsing, exception/config/hashing/Sanctum accuracy, Eloquent scopes/observers/events/policies, and Blueprint/SQL precision fixes)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+- **Practical Gaps Identified**:
+  - Validation parser (`_normalize_php_rule_item` L93) splits regex alternation pipes (`regex:/^(a|b)$/`), drops `Rule::unique(User::class)` / `requiredIf` (inverts to `sometimes`) / `prohibitedIf` / `excludeIf` / `when` / `forEach` / `enum` / `dimensions` / custom `ValidationRule` / closure rules; dynamic `rules()` bodies bleed into `messages()`/`attributes()` via `.*?return [` fallback; misses `withValidator()`/`after()`, `prepareForValidation()`, `authorize()`, and `Validator::make($input['x'], ...)` / `$this->authorize` / `VerifyCsrfToken::$except`.
+  - Exception handling (`has_custom_exception_handler` L1413) is a bare boolean (always `True` on stock Laravel 5–10 `Handler.php`)—never inspecting `render()`/`renderable`/`shouldRenderJsonWhen`/custom JSON error shapes. `inspect_data_compatibility` (L1198-1210) false-positives on `config/hashing.php` docblock comments (reporting `argon2id` on bcrypt apps) and flags Passport `HasApiTokens` as Sanctum.
+  - Eloquent audit misses `$primaryKey`/`$timestamps = false`/explicit `protected $guarded = []` vs omitted `$guarded`, modular `app/Domain`/`Modules` models in `inspect_database` & `inspect_tenancy_and_connections`, nested array `$casts` (capture inline comments in `RULE_ENTRY_RE`), PHP Enum/custom Castables, `static::addGlobalScope`/`#[ScopedBy]`/`#[ObservedBy]`, `EventServiceProvider::$listen`/`$subscribe`, `AuthServiceProvider::$policies`/`#[UsePolicy]`, full relationship graphs (related model, FKs, `belongsToMany` pivots), greedy `inspect_api_resources` `toArray()`, and pollutes `morph_map_aliases` by regex-scanning the whole file when `morphMap` appears.
+  - Config audit omits `config/hashing.php`, `config/session.php`, `config/cache.php`, `config/broadcasting.php`, `config/logging.php`, `config/auth.php` providers/passwords, `config/database.php` per-connection charset/collation/strict mode, `bootstrap/app.php` `withMiddleware`/`withSchedule`, schedules' `->at(...)`/weekday modifiers, Markdown mailables, `services.php`/`filesystems.php` bracket depth, and `HandleInertiaRequests::share` / Livewire Volt / Blade view composers (while `_tokenize_php_config` silently drops `===`/`&&`/`||`).
+  - Migration parser corrupts `{}` boundaries across comments/strings, ignores `Schema::defaultStringLength(191)` on `string()`, emits `BIGINT` instead of `BIGINT UNSIGNED` on `foreignId`, marks `->nullable(true)` as `notnull: True`, drops `foreignIdFor` cascades, fails on nested parens & PHP 8 named args (`decimal(..., total:, places:)`), loses `change()` defaults & convention `dropForeign`/`dropIndex`, still counts dropped/renamed tables in `summary["tables"]`, ignores `DB::statement` raw DDL / `database/schema/*.sql` triggers/views/enums, and misclassifies **all** seeders containing `"seed"` in `database/seeders/` as `"reference"`.
+- **Acceptance Criteria**: Comment/string-aware balanced scanning across routes, migrations, models, FormRequests, events/observers, exceptions, and all `config/*.php` + `bootstrap/app.php` policies with accurate seeder, hashing, Sanctum/Passport, and Blueprint precision/signedness resolution.
+
+---
+
+## Phase 17 — Customer-Identical Codegen Fidelity, Security Hardening & Async Wiring (`M97–M100`)
+
+### 107. M97 — P0: Mass Assignment, Partial `PATCH` Semantics, Paginated Resources, Nested Ownership & Case-Insensitive Auth (`scaffold_target.py`, `security_scan.py`)
+- **Status**: `[x]` Implemented (`$fillable`/`$guarded` filtering, partial `PATCH` optional DTOs + Go `r.BindInto` + Rust `Sometimes<T>`, paginated `JsonResource` mapping, query/filter/`trashed` parity, route deduplication, and `LOWER(email)` auth)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/target-adapters/scaffold_target.py`
+  - `engine/target-adapters/security_scan.py`
+- **Practical Gaps Identified**:
+  - **CRITICAL Mass Assignment**: `_collect_model_traits` ignores `$fillable`/`$guarded`, exposing sensitive DB columns (`is_admin`, `role`, `tenant_id`, `balance`) on `Store`/`Update`.
+  - **Broken Partial `PATCH` & Stale Return Bugs**: Go & Rust reuse `Store` fields/rules (`required`, non-pointer primitives), causing partial `PATCH` payloads to either fail `422` or overwrite omitted fields with zero values (`""`, `0`, `false`); Go `Update` (`L2137-2143`) and `Restore` (`L2177-2187`) return stale pre-update/pre-restore `item` structs; Rust `ValidRequest<Update{m_name}>` runs validation **before** 404 lookup (`L3023`, returning `422` instead of `404`), and Rust test gen (`L2744, L2782`) unpacks `imps: set[str]` into `is_dec` (generating `"19.90"` for `Timestamp` columns); multi-FormRequest rules overwrite each other in `_collect_rules_for_table`; Rust `Update` hardcodes `ignore = route::<Model>("id")` even for custom `route_key`.
+  - **Pagination & Wrapping Parity**: Paginated `Index`/`index` returns raw paginator structs bypassing `toResourceList` / `to_resource_value` projection and Laravel `{data, links, meta}` envelopes; Go `CursorPaginate` passes `r.Page(perPage)` instead of cursor token; Rust substring-matches `my_page=`; `_collect_model_traits` stops at the first controller (`break`); `?page=` activates pagination wrongly on `->get()` endpoints; unpaginated non-Resource lists wrap in `{"<table>": items}` instead of bare `[...]`.
+  - **Nested Resource IDOR & Broken Mounts**: `/customers/{customer}/orders` truncates to `/orders`, never checks parent existence (`404`), never scopes by `customer_id`, and never sets parent FK on `Store`.
+  - **SoftDeletes & Case-Insensitive Emails**: Rust `index` checks `trashed_param` *before* parsing the query string (breaking `?trashed=with`), omits `?trashed=only` and `forceDelete`; `auth` queries use case-sensitive `WHERE email = ?` breaking MySQL→Postgres parity, and Rust `index` filters fail to URL-decode query params.
+- **Acceptance Criteria**: Enforce `$fillable`/`$guarded` whitelist in `Store`/`Update`, distinct `Update` optional DTOs for partial `PATCH` preservation, fresh post-update/post-restore serialization, 404-before-validation parity, paginated `JsonResource` `{data, links, meta}` projection, nested parent ownership scoping, working Rust `trashed=with|only` + `forceDelete`, and `LOWER(email)` / `CITEXT` login parity.
+
+### 108. M98 — P0: Stateful Web Sessions, CSRF Verification, Blade/Inertia (`409`)/Livewire SSR, Multi-Guard Auth & Exception Negotiation (`scaffold_target.py`)
+- **Status**: `[x]` Implemented (stateful sessions/CSRF, Inertia/Blade/`409` support, Go `SanctumUserID` context propagation, multi-guard/UUID auth hardening, and `Accept` error negotiation)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/target-adapters/scaffold_target.py`
+- **Practical Gaps Identified**:
+  - Web/Inertia routes return `200 {"component": "..."}` JSON instead of HTML/Blade rendering or full Inertia protocol (initial HTML root view, `HandleInertiaRequests` shared props, `X-Inertia-Version` `409` + `X-Inertia-Location`, validation redirect `302` with session errors); Livewire components & `/livewire/update` have zero scaffolding; `_collect_custom_and_redirect_routes` drops root `GET /` (`L875`) and misclassifies web files containing `"api"` (e.g. `capital.php`).
+  - `/sanctum/csrf-cookie` emits an unverified random `XSRF-TOKEN` cookie with no `StartSession`/`EncryptCookies` middleware and **zero CSRF token verification** on state-changing requests.
+  - Auth only supports default `users` + `int64`/`i64` PKs: breaks UUID/ULID users, custom guards (`auth:admin`), `Relation::enforceMorphMap` aliases, password reset / email verification (`verified`), `argon2id` hashing/rehashing, still accepts soft-deleted users' Sanctum tokens (`L3433, 3549`), and **never injects the authenticated user ID into request context** for handlers (`auth()->user()`).
+  - Non-CRUD custom routes emit `501` stubs dropping RBAC/throttle/method fidelity; errors ignore `Accept: text/html` vs `application/json` content negotiation and omit custom exception handler mappings.
+- **Acceptance Criteria**: Compilable stateful session + CSRF validation middleware, Inertia/Blade rendering support + `409` reload protocol, multi-guard & UUID/ULID user context propagation in Go & Rust (rejecting soft-deleted accounts), `argon2id` hash parity, root `/` & web method parity, and `Accept` error negotiation.
+
+### 109. M99 — P0: Encrypted Casts, `$with`/`$appends`/Observers/Events/Mail/Notifications, S3 & Symlink-Safe Storage (`scaffold_target.py`)
+- **Status**: `[x]` Implemented (`evalSymlinks`/`canonicalize` symlink-safe storage, encrypted cast/pointer JSON support, expanded schedule wiring, and Rust schema/type parity without `mod.rs` collisions)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/target-adapters/scaffold_target.py`
+- **Practical Gaps Identified**:
+  - Model `encrypted` casts leak raw Laravel ciphertext JSON `{iv,value,mac,tag}` on read and store plaintext on write (`DecryptLaravelPayload` is an unwired orphan); Go `json.RawMessage` is non-pointer (`Store`/`Update` zero/nil corruption); `$with` eager-loaded relations, `$appends` computed properties, `date:Y-m-d` timezone formatting, and PHP enums are omitted from responses.
+  - `Mailables`, `Notifications`, `Events`/`Listeners`, `Eloquent Observers`, and `Broadcast Channels` have **zero code generated**; Go/Rust `commands`, `jobs`, `policies`, and `schedule` helpers are unreferenced stubs without wiring into `bootstrap/app.go` / `src/app.rs` (`cron(...)` / `dailyAt(...)` collapse to `.Hourly()`, and Rust lacks `everyFiveMinutes`).
+  - Rust migrations emit files with no `mod.rs` / `src/app.rs` registration and drop `float`/`double`/`jsonb`/`date`/`time`/`fulltext`/`spatial`; Go extended framework tables emit unused `"go.laravel.com/db"` imports (`L1581-1587`).
+  - Storage handlers omit symlink escape canonicalization (`EvalSymlinks`/`canonicalize`), reject valid `a..b.txt` filenames (`L4602`), omit `multipart/form-data` uploads, never wire `DownloadPublic`/`VerifySignedURL` `signed` middleware, and lack S3/presigned URL or `StreamDownload` support.
+- **Acceptance Criteria**: Transparent Laravel `APP_KEY` encrypt/decrypt on encrypted model columns, pointer-safe JSON updates, `$with`/`$appends`/enum serialization, `filepath.EvalSymlinks`/`fs::canonicalize` symlink-safe storage + `signed` route middleware + multipart upload & S3 helpers, complete Rust migration/type/index parity, and full app wiring of commands/jobs/observers/mail/events/schedules.
+
+### 110. M100 — P1: Proxy-Safe Redis Rate Limiting, `405 Method Not Allowed`, Expanded Security Gate & Registry Accuracy (`scaffold_target.py`, `security_scan.py`, `target_registry.py`)
+- **Status**: `[x]` Implemented (`TRUSTED_PROXIES`-aware throttling without shared Rust global buckets, Spatie `model_type` scoping, fixed `security_scan.py --workspace` CLI forwarding, multiline SQLi/CORS checks, and additive profile security rules)
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `engine/target-adapters/scaffold_target.py`
+  - `engine/target-adapters/security_scan.py`
+  - `engine/target-adapters/adapter.py`
+  - `engine/target-adapters/target_registry.py`
+- **Practical Gaps Identified**:
+  - Rate limiter trusts spoofable client `X-Forwarded-For` directly, falls back to a shared `"global"` bucket in Rust when absent, uses unbounded in-memory maps (DoS / not multi-instance Redis-backed), and drops secondary `throttle:` / `RateLimiter::for(...)` named limiters & `X-RateLimit-Reset`.
+  - RBAC Spatie queries omit `model_type` (cross-model ID collision), `model_has_permissions`, and `Gate::before`; policy stubs always `return true`; multi-tenancy lets unauthenticated clients query all rows when `X-Tenant-ID` is omitted or switch tenants via header spoofing.
+  - Unsupported HTTP verbs on valid paths return `404` instead of `405` + `Allow` header.
+  - `security_scan.py` parses `--workspace` CLI flag without passing it to `scan_target()` (`L196-204`), misses dynamic Origin reflection CORS (`Origin` echo + `Allow-Credentials: true`), mass assignment gaps, symlink escapes, unverified `X-Tenant-ID`, `WhereRaw`/`OrderByRaw`/`laravel::db::raw!(format!(...))` SQL injection, and extra secret names (`WEBHOOK_SECRET`, `AWS_SECRET_ACCESS_KEY`, `REDIS_PASSWORD`); `target_registry.py` omits `middleware/`, `helpers/`, `policies/`, `commands/`, `jobs/` from `layout_globs` and runs `gofmt -l .` into `vendor/`.
+- **Acceptance Criteria**: `TrustProxies`-aware, bounded/Redis-backed rate limiting, `405 Method Not Allowed` with `Allow` header, Spatie `model_type` + authenticated tenant resolution, fixed `security_scan.py --workspace` CLI + expanded blocking rules, and accurate `target_registry` globs/gates.
+
+---
+
+## Phase 18 — Cross-Engine Database Translation, Bulk ETL & Production Cutover (`M101–M102`)
+
+### 111. M101 — P0: Complete MySQL→PostgreSQL Schema/Collation Translator, Robust DDL Parser & Chunked ETL Copier (`compare_database.py`, `scripts/snapshot-database.sh`)
+- **Status**: `[x]` Implemented (MySQL->Postgres type/collation/`ENUM`/zero-date translation, comment/escape-safe DDL parser, partition exclusion, TLS/legacy MySQL catalog fallback, `IS NOT NULL` `setval`, and `etl_sync_tables`/`etl-sync`)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/database-comparator/compare_database.py`
+  - `scripts/snapshot-database.sh`
+  - `scripts/compare-database.py`
+- **Practical Gaps Identified**:
+  - `_normalize_sql_type` & `_map_canonical_type_to_postgres` emit invalid Postgres DDL (`INTEGER(11)` for `INT(11)`, `DEFAULT 0/1` for `BOOLEAN`, unmapped `TINYINT(1) UNSIGNED`, `ENUM`, `SET`, `YEAR`, `MEDIUMTEXT`/`LONGTEXT`, `MEDIUMBLOB`/`LONGBLOB`, `VARBINARY`, unscaled `NUMERIC` from `POSTGRES_CATALOG_SQL`), force naive MySQL `DATETIME` to `TIMESTAMPTZ`, omit `*_ci` collation -> `CITEXT`/`LOWER()` index translation, miss `0000-00-00` zero-date & `\x00` UTF-8 NUL sanitization, and omit MySQL `EXTRA` `auto_increment` / generated-column expressions / PG `EXCLUDE` & partition metadata (plus `UPPER(COLUMN_TYPE)` uppercases MySQL `enum('active')`, `MYSQL_CATALOG_SQL` breaks on MySQL 5.7, `POSTGRES_CATALOG_SQL` joins `tc`/`kcu` without `table_name` and collides triggers/routines across tables/overloads).
+  - `generate_postgres_sequence_sync_sql` (L2330-2369) looks up `schema.get("tables")` instead of canonical top-level table maps, checks `auto_increment` vs `autoincrement`, matches `"INT" in "POINT"/"INTERVAL"`, and breaks on schema-qualified names.
+  - `parse_sql_ddl_schema` discards `/*!...*/` MySQL conditional DDL while choking on `--`/`/* */` comments, `\'` escapes, dollar-quoting, `DECIMAL(10,2) UNSIGNED`, expression indexes (`lower(email)`), multi-statement trigger/view/procedure bodies, and `pg_dump` `ALTER COLUMN ... SET DEFAULT nextval(...)`; `_normalize_default` corrupts `'a::b'::text`.
+  - **Zero bulk ETL / dual-write backfill tool**: Snapshots materialize entire tables in RAM (MySQL `JSON_OBJECT` also crashes on `BLOB` columns, loses `DECIMAL` precision via IEEE floats, hits `ARG_MAX`, and forces `--ssl-mode=DISABLED`); `_StreamSession` can deadlock on >64KB `stderr`, and `stream_compare_tables` permanently desynchronizes cursors on missing/extra rows, rejects `schema.table`, requires PKs, and lacks CLI flags.
+- **Acceptance Criteria**: Valid Postgres DDL generation across all MySQL/MariaDB types/collations/`ENUM` (preserving literal case)/`UNSIGNED`/checks/indexes, schema-aware sequence sync SQL, hardened SQL dump parser, chunked MySQL→Postgres ETL copier (with TLS & binary/decimal parity) + cursor-safe PK-less stream verification.
+
+### 112. M102 — P0: Runtime Asset Packaging, Strangler-Fig Canary Gateway, Real Probes/SIGTERM Drain & Rollback Rehearsal (`generator.py`, `scaffold_target.py`)
+- **Status**: `[x]` Implemented (`geo`-gated strangler-fig gateway mount + `--auto-rollback` switcher, coexistence `php -S` + healthchecks, Go `runtime_dirs` packaging, non-root systemd, safe `TRUSTED_PROXIES` defaults, and `/livez`/`/readyz` probes)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/deployment-generator/generator.py`
+  - `engine/target-adapters/scaffold_target.py`
+- **Practical Gaps Identified**:
+  - Go Dockerfile (`generator.py:170-200`) omits `runtime_dirs` (`resources`, `database`, `config`, `public`); Rust Dockerfile lacks `tzdata` and workspace/SQLx support; neither includes `HEALTHCHECK`; Compose/coexistence omits worker/scheduler cron coordination (`schedule:work` vs `schedule:run`), DB healthchecks, and uses weak default credentials / broken `php-cli` service.
+  - Env contradictions: `generator.py` emits `WEBHOOK_SIGNING_SECRET` & `schedule:work` (Compose) vs `scaffold_target.py` reading `WEBHOOK_SECRET` & `verify` checking `schedule:run`; omits `SESSION_*`, `CACHE_STORE`, `QUEUE_CONNECTION`, `REDIS_PREFIX`, `APP_CIPHER`, `APP_PREVIOUS_KEYS`, `SANCTUM_STATEFUL_DOMAINS`; defaults `TRUSTED_PROXIES=*`.
+  - **Gateway Nginx blockers**: `_render_gateway_nginx_conf` L569 emits invalid Nginx `return 200` syntax (fails `nginx -t`), lacks `proxy_next_upstream off` (risking duplicate non-idempotent `POST` retries), lacks Docker DNS `resolver`/timeouts, allows untrusted external `X-Backend-Target` override header, flips all traffic globally (no strangler-fig canary splitting), and `switch-backend.sh` uses `mv -f` which breaks the single-file Docker bind-mount inode in `docker-compose.coexistence.yml` and omits post-flip healthchecks + container reload.
+  - `systemd` unit runs as `root` without sandboxing or worker/scheduler units; `verify_deployment_runtime` lacks `/readyz` vs `/livez` and in-flight request/worker `SIGTERM` drain testing (`compose down` exit `0` passes even on `SIGKILL`!); coexistence probes skip Redis prefix/PHP-`serialize()` compatibility; `verify_cutover_rehearsal` defaults `sequence_check_passed=True`/`backup_verified=True` & coexistence skips UUID monotonicity (`id is None`); `scripts/snapshot-database.sh` runs schema-only non-atomic dumps; rollback rehearsal lacks automated switch/DB-restore/reverse-sync execution.
+- **Acceptance Criteria**: Valid `nginx -t` gateway with strangler-fig route/canary splitting + inode-safe switch + `proxy_next_upstream off` + auto-revert healthchecks, complete Go+Rust Docker assets + `tzdata` + healthchecks, aligned env contracts with safe `TRUSTED_PROXIES`, non-root hardened systemd units, Redis/session compatibility probes, and live in-flight `SIGTERM` drain tests.
+
+---
+
+## Phase 19 — High-Fidelity Capture, Mocking, Browser/WS & Performance Parity (`M103–M104`)
+
+### 113. M103 — P0: Unified Replay Engine, Multipart Arrays, Cookie/Cache/`304`/Error Parity & Live Mailpit/Queue Side-Effect Diffing (`contracts.py`, `capture.py`, `runner.py`, `parity_report.py`)
+- **Status**: `[x]` Implemented (multipart array/multi-file/RFC quoting, `doseq=True` forms + raw bodies, wildcard `field_policies` protected from volatile stripping, multi-resource `generate_three_way_spec_from_audit` with PATCH/`[200,204]`, `Content-Type`/`204`/connection-error checks)
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/contract-store/contracts.py`
+  - `engine/behaviour-capture/capture.py`
+  - `engine/differential-runner/runner.py`
+  - `engine/reporting/parity_report.py`
+- **Practical Gaps Identified**:
+  - `compare_three_way_runtimes` bypasses `evaluate_response` (losing `204` empty-body, headers, cookies, downloads, pagination, `sorted_by`, side effects), drops `multipart_files`/`form_body`/`query`/`hmac`, sends broken `"body"` key ignored by `HttpSessionClient.execute` (while `form_body` `urlencode` omits `doseq=True`), mixes `{var}` vs `{{var}}`, uses shared `CookieJar`/`handoff_vars.setdefault`, crashes on `URLError`, and mutates shared DB across backends without reset/isolation. `shadow_replay` leaks cookies via shared clients and drops HTML/cookie/download/raw-body checks.
+  - `HttpRequestSpec` & `_encode_multipart` omit RFC 5987 escaping, multi-value `tags[]`/`attachments[]`, and streaming uploads.
+  - `parse_set_cookie_attributes` ignores `Max-Age`, `Expires`, `Path`, `Domain`, `Partitioned` and overwrites multi-cookie headers; `evaluate_response` ignores unexpected extra `Set-Cookie` headers and unexpected validation keys; `tracked_headers` omits `ETag`, `Last-Modified`, `Vary`, `Allow`, `X-RateLimit-Remaining`, and `304 Not Modified` conditional requests.
+  - `generate_three_way_spec_from_audit` has early `break` (only 1 table), breaks on nested `{parent}/{tbl}`, skips authenticated CRUD/404/422, skips `PUT`/`PATCH` partial preservation, and omits pagination/filter/sort/search/403/405/429 scenarios. `_strip_volatile` deletes keys *before* `field_policies` runs, and wildcard array policies (`$.data[*].field`) fail in `_diff_laravel_values`.
+  - `_extract_side_effects` reads only synthetic debug headers—no Mailpit/SMTP message snapshot/diff or DB `jobs`/`failed_jobs`/`notifications` table/Redis queue diffing during replay.
+  - `compatibility-ledger.json` (`parity_report.py:142-168`) fails to match parameterized audit routes (`/orders/{id}`) against concrete replay paths (`/orders/42`), and `_compute_test_translation_coverage` ignores `#[laravel::test]` in Rust.
+- **Acceptance Criteria**: Route `compare_three_way_runtimes` through unified `evaluate_response`, support raw `body` + multipart array/RFC-5987 uploads + DB isolation per target, apply `field_policies` + wildcards before volatile stripping, validate full `Set-Cookie`/`Cache-Control`/`ETag`/`304`/`405`/`429`/`500` envelopes, compare Mailpit/DB queue side effects automatically, expand multi-resource + partial `PATCH` + query-param 3-way synthesis, and normalize route templates in `parity_report.py` + recognize `#[laravel::test]`.
+
+### 114. M104 — P1: SSE/Streaming, WebSocket/Broadcasting Auth, Outbound HTTP VCR Mocking, Headless Browser/Livewire/Inertia `409` & p95/N+1 Parity (`contracts.py`, `capture.py`, `runner.py`)
+- **Status**: `[x]` Implemented (bounded SSE reader & RFC event parser, timestamped Stripe/Slack/Svix HMAC schemes, Inertia `409 X-Inertia-Location`, RFC 6455 WebSocket upgrade verifier, Livewire snapshot parity, outbound VCR parity, and p95/N+1 budget gates)
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `engine/contract-store/contracts.py`
+  - `engine/behaviour-capture/capture.py`
+  - `engine/differential-runner/runner.py`
+- **Practical Gaps Identified**:
+  - `HttpSessionClient.execute` calls blocking `resp.read()`, hanging open SSE streams; `verify_streaming_inertia_proxy_parity` ignores `event:`/`id:`/`retry:`/JSON `data:` diffing/TTFE.
+  - `/broadcasting/auth` synthesis omits auth workflows, presence `channel_data`, and Pusher/Reverb HMAC signature checks; zero WebSocket (`ws://`) subscription or event broadcast parity exists.
+  - No outbound third-party HTTP mock/VCR server or timestamped Stripe/Slack webhook signature generation during capture/replay (risking live external calls or non-deterministic third-party failures).
+  - No headless browser (Playwright) runner for JS SPAs/Blade/CORS/CSPs; Inertia checks omit `X-Inertia-Version` `409` hard reloads, partial reloads, and validation redirects; Livewire `/livewire/update` is untested.
+  - Zero p95 multi-sample latency parity or SQL N+1 query-count instrumentation across PHP, Go, and Rust.
+- **Acceptance Criteria**: Non-blocking SSE parser & contract integration, authenticated `/broadcasting/auth` + WebSocket Pusher/Reverb event parity, local outbound HTTP VCR mock proxy + timestamped Stripe/Slack HMAC helpers, headless browser + Inertia `409`/Livewire checks, and multi-sample p95 + SQL query-count regression gates.

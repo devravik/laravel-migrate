@@ -167,6 +167,7 @@ def evaluate_single_package(
     discovery_ts: str | None = None,
     source_dir: Path | None = None,
     ecosystems: tuple[str, ...] | list[str] | None = None,
+    primary_ecosystem: str | None = None,
 ) -> dict[str, Any]:
     """Produce full capability-driven evaluation and deterministic verification for one Composer package."""
     ts = discovery_ts or utc_now_iso()
@@ -284,10 +285,6 @@ def evaluate_single_package(
     pkg_cand_input = (candidate_specs or {}).get(pkg) or {}
 
     active_ecosystems = list(ecosystems or list_registered_ecosystems())
-    for k in pkg_cand_input:
-        if k not in ("llm_evaluation", "alternative_approaches", "known_limitations") and k not in active_ecosystems:
-            active_ecosystems.append(k)
-
     raw_by_eco: dict[str, list[dict[str, Any]]] = {
         eco: list(pkg_cand_input.get(eco) or []) for eco in active_ecosystems
     }
@@ -295,7 +292,7 @@ def evaluate_single_package(
     if discover:
         for eco in active_ecosystems:
             seen_eco = {str(c.get("package")) for c in raw_by_eco[eco]}
-            eco_queries = (caps["capability_search_queries"].get(eco) or []) or next(iter(caps["capability_search_queries"].values()), [])
+            eco_queries = list(caps["capability_search_queries"].get(eco) or [])
             for q in eco_queries[:2]:
                 for found in search_ecosystem_candidates(eco, q, limit=2, http_get=http_get):
                     if found["package"] not in seen_eco:
@@ -329,6 +326,7 @@ def evaluate_single_package(
         capabilities=caps,
         ecosystem_candidates=eval_by_eco,
         llm_rationale=pkg_cand_input.get("llm_evaluation"),
+        primary_ecosystem=primary_ecosystem,
     )
 
     fallback_strategies: list[str] = [
@@ -339,10 +337,11 @@ def evaluate_single_package(
     else:
         fallback_strategies.append("Audit exact PHP calls and preserve HTTP/DB contracts before implementation.")
 
+    check_ecos = [primary_ecosystem] if (primary_ecosystem and primary_ecosystem in eval_by_eco) else list(eval_by_eco.keys())
     has_verified_candidate = any(
         c.get("verification_status") in ("verified", "partially_verified")
-        for cands in eval_by_eco.values()
-        for c in cands
+        for eco in check_ecos
+        for c in eval_by_eco.get(eco, [])
     )
     overall_verification = (
         "verified"
@@ -400,6 +399,7 @@ def assess_packages(
     target_toolchains: dict[str, str | None] | None = None,
     query_extended_apis: bool | None = None,
     ecosystems: tuple[str, ...] | list[str] | None = None,
+    primary_ecosystem: str | None = None,
 ) -> dict[str, Any]:
     """Orchestrate capability extraction, ecosystem discovery, and deterministic verification."""
     ext_apis = (version_fetcher is None) if query_extended_apis is None else query_extended_apis
@@ -435,6 +435,7 @@ def assess_packages(
                 discovery_ts=ts,
                 source_dir=source_dir,
                 ecosystems=ecosystems,
+                primary_ecosystem=primary_ecosystem,
             )
             assessments.append(entry)
 

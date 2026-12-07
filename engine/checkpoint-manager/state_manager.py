@@ -255,6 +255,7 @@ def _write_target_fingerprint_unlocked(ws: Path, kind: str, target_dir: Path) ->
     if not target_dir.is_dir() or not is_supported_target(kind, workspace=ws):
         return None
     fp = compute_target_fingerprint(target_dir, kind, workspace=ws)
+    atomic_write_json(ws / ".laravel-migrate" / f"target-fingerprint.{kind}.json", fp)
     atomic_write_json(ws / ".laravel-migrate" / "target-fingerprint.json", fp)
     return fp
 
@@ -265,7 +266,7 @@ def record_target_fingerprint(
     *,
     extra_patterns: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
-    """Record or refresh .laravel-migrate/target-fingerprint.json under exclusive lock."""
+    """Record or refresh per-target and active .laravel-migrate/target-fingerprint*.json under exclusive lock."""
     ws = workspace.resolve()
     with workspace_lock(ws, holder="target_fingerprint"):
         state = load_state(ws)
@@ -277,14 +278,24 @@ def record_target_fingerprint(
         if not t_path_raw or not Path(str(t_path_raw)).is_dir():
             raise FileNotFoundError(f"Target directory not found for '{k}': {t_path_raw}")
         fp = compute_target_fingerprint(Path(str(t_path_raw)), k, workspace=ws, extra_patterns=extra_patterns)
+        atomic_write_json(ws / ".laravel-migrate" / f"target-fingerprint.{k}.json", fp)
         atomic_write_json(ws / ".laravel-migrate" / "target-fingerprint.json", fp)
         return fp
 
 
-def check_target_drift(workspace: Path, *, fail_closed: bool = False) -> dict[str, Any]:
+def check_target_drift(workspace: Path, *, kind: str | None = None, fail_closed: bool = False) -> dict[str, Any]:
     """M51/M67: Detect uncheckpointed modifications to target Go/Rust code, config, and deployment inputs."""
     ws = workspace.resolve()
-    fp_path = ws / ".laravel-migrate" / "target-fingerprint.json"
+    mig = ws / ".laravel-migrate"
+    resolved_kind = kind
+    if not resolved_kind and (mig / "state.json").is_file():
+        try:
+            resolved_kind = str((json.loads((mig / "state.json").read_text(encoding="utf-8"))).get("active_target") or "") or None
+        except (OSError, json.JSONDecodeError):
+            resolved_kind = None
+    fp_path = mig / f"target-fingerprint.{resolved_kind}.json" if resolved_kind else (mig / "target-fingerprint.json")
+    if not fp_path.is_file():
+        fp_path = mig / "target-fingerprint.json"
     if not fp_path.is_file():
         return {"has_drift": False, "configured": False, "added_files": [], "removed_files": [], "modified_files": []}
     try:
@@ -470,36 +481,50 @@ def save_state_locked(workspace: Path, mutator: Any, *, holder: str = "state_mut
         return _mutate_state_unlocked(ws, mutator)
 
 
-def begin_feature_checkpoint(workspace: Path, feature_id: str, step_name: str, holder: str = "migrate") -> dict[str, Any]:
+def begin_feature_checkpoint(
+    workspace: Path,
+    feature_id: str,
+    step_name: str,
+    holder: str = "migrate",
+    *,
+    target: str | None = None,
+) -> dict[str, Any]:
     """M44: Record start of a migration step atomically with crash-recovery journal entry."""
     ws = workspace.resolve()
     journal_path = ws / ".laravel-migrate" / "progress" / "journal.jsonl"
     now = utc_now()
+    resolved_target: list[str] = []
 
     def _mutate(st: dict[str, Any]) -> None:
-        target = st.get("active_target")
-        st.setdefault("features", {})[feature_id] = {
+        tgt = str(target or st.get("active_target") or "default")
+        resolved_target[:] = [tgt]
+        entry = {
             "status": "in_progress",
-            "target": target,
+            "target": tgt if tgt != "default" else None,
             "notes": f"In progress: {step_name}",
             "updated_at": now,
         }
-        st["in_flight_checkpoint"] = {
+        st.setdefault("features", {})[feature_id] = entry
+        st.setdefault("features_by_target", {}).setdefault(tgt, {})[feature_id] = dict(entry)
+        ckpt = {
             "feature_id": feature_id,
+            "target": tgt if tgt != "default" else None,
             "step": step_name,
             "started_at": now,
             "pid": os.getpid(),
         }
+        st["in_flight_checkpoint"] = ckpt
+        st.setdefault("in_flight_by_target", {})[tgt] = dict(ckpt)
 
     with workspace_lock(ws, holder=holder):
         st = _mutate_state_unlocked(ws, _mutate)
-        act_t = str(st.get("active_target") or "")
+        act_t = str(resolved_target[0] if resolved_target and resolved_target[0] != "default" else (st.get("active_target") or ""))
         t_path_raw = ((st.get("targets") or {}).get(act_t) or {}).get("path") if act_t else None
         if t_path_raw:
             _write_target_fingerprint_unlocked(ws, act_t, Path(str(t_path_raw)))
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     with journal_path.open("a", encoding="utf-8") as jf:
-        jf.write(json.dumps({"event": "begin", "feature_id": feature_id, "step": step_name, "ts": now}) + "\n")
+        jf.write(json.dumps({"event": "begin", "target": resolved_target[0] if resolved_target else None, "feature_id": feature_id, "step": step_name, "ts": now}) + "\n")
         jf.flush()
         os.fsync(jf.fileno())
     return st
@@ -513,37 +538,48 @@ def complete_feature_checkpoint(
     status: str = "implemented",
     notes: str | None = None,
     holder: str = "migrate",
+    target: str | None = None,
 ) -> dict[str, Any]:
     """M44: Complete an in-flight checkpoint atomically and clear crash recovery pointer."""
     ws = workspace.resolve()
     journal_path = ws / ".laravel-migrate" / "progress" / "journal.jsonl"
     now = utc_now()
+    resolved_target: list[str] = []
 
     def _mutate(st: dict[str, Any]) -> None:
-        st.setdefault("features", {})[feature_id] = {
+        tgt = str(target or st.get("active_target") or "default")
+        resolved_target[:] = [tgt]
+        prev_tgt = ((st.get("features_by_target") or {}).get(tgt) or {}).get(feature_id) or {}
+        entry: dict[str, Any] = {
             "status": status,
-            "target": st.get("active_target"),
+            "target": tgt if tgt != "default" else None,
             "notes": notes or f"Completed step: {step_name}",
             "updated_at": now,
         }
+        if prev_tgt.get("framework_evidence"):
+            entry["framework_evidence"] = prev_tgt["framework_evidence"]
+        st.setdefault("features", {})[feature_id] = entry
+        st.setdefault("features_by_target", {}).setdefault(tgt, {})[feature_id] = dict(entry)
         if isinstance(st.get("in_flight_checkpoint"), dict) and st["in_flight_checkpoint"].get("feature_id") == feature_id:
             st["in_flight_checkpoint"] = None
+        if isinstance((st.get("in_flight_by_target") or {}).get(tgt), dict) and st["in_flight_by_target"][tgt].get("feature_id") == feature_id:
+            st["in_flight_by_target"][tgt] = None
 
     with workspace_lock(ws, holder=holder):
         st = _mutate_state_unlocked(ws, _mutate)
-        act_t = str(st.get("active_target") or "")
+        act_t = str(resolved_target[0] if resolved_target and resolved_target[0] != "default" else (st.get("active_target") or ""))
         t_path_raw = ((st.get("targets") or {}).get(act_t) or {}).get("path") if act_t else None
         if t_path_raw:
             _write_target_fingerprint_unlocked(ws, act_t, Path(str(t_path_raw)))
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     with journal_path.open("a", encoding="utf-8") as jf:
-        jf.write(json.dumps({"event": "complete", "feature_id": feature_id, "step": step_name, "status": status, "ts": now}) + "\n")
+        jf.write(json.dumps({"event": "complete", "target": resolved_target[0] if resolved_target else None, "feature_id": feature_id, "step": step_name, "status": status, "ts": now}) + "\n")
         jf.flush()
         os.fsync(jf.fileno())
     return st
 
 
-def resume_from_crash(workspace: Path) -> dict[str, Any]:
+def resume_from_crash(workspace: Path, *, target: str | None = None) -> dict[str, Any]:
     """M44/M51: Recover from an interrupted migration inside exclusive lock, enforcing fail-closed source & target drift checks."""
     ws = workspace.resolve()
     mig = ws / ".laravel-migrate"
@@ -564,28 +600,51 @@ def resume_from_crash(workspace: Path) -> dict[str, Any]:
 
         stale_lock_cleared = bool(lock_ctx.get("stale_lock_cleared")) if isinstance(lock_ctx, dict) else False
         state = _mutate_state_unlocked(ws, _clear_inflight)
-        features = state.get("features") or {}
-        active_target = state.get("active_target")
+        active_target = target or state.get("active_target")
+        features_by_tgt = (state.get("features_by_target") or {}).get(str(active_target)) if active_target else None
+        if isinstance(features_by_tgt, dict) and features_by_tgt:
+            features = features_by_tgt
+        else:
+            raw_feats = state.get("features") or {}
+            features = {
+                fid: meta
+                for fid, meta in raw_feats.items()
+                if not active_target or not isinstance(meta, dict) or meta.get("target") in (None, active_target)
+            }
         plan_order: list[str] = []
         if active_target:
             plan_p = mig / "plans" / str(active_target) / "plan.json"
             if plan_p.is_file():
                 try:
                     plan_data = json.loads(plan_p.read_text(encoding="utf-8"))
-                    plan_order = [str(f["feature_id"]) for f in (plan_data.get("features") or []) if f.get("feature_id")]
+                    plan_order = [
+                        str(f.get("feature_id") or f.get("feature"))
+                        for f in (plan_data.get("features") or [])
+                        if isinstance(f, dict) and (f.get("feature_id") or f.get("feature"))
+                    ]
                 except (OSError, json.JSONDecodeError):
                     plan_order = []
 
         all_ids = plan_order + [fid for fid in sorted(features) if fid not in plan_order]
         completed = [fid for fid in all_ids if (features.get(fid) or {}).get("status") in ("implemented", "verified")]
         interrupted = [fid for fid in all_ids if (features.get(fid) or {}).get("status") == "in_progress"]
-        in_flight = state.get("in_flight_checkpoint")
-        if isinstance(in_flight, dict) and in_flight.get("feature_id") and in_flight["feature_id"] not in interrupted and in_flight["feature_id"] not in completed:
+        in_flight = (
+            ((state.get("in_flight_by_target") or {}).get(str(active_target)))
+            if active_target
+            else None
+        ) or state.get("in_flight_checkpoint")
+        if (
+            isinstance(in_flight, dict)
+            and in_flight.get("feature_id")
+            and (not active_target or in_flight.get("target") in (None, active_target))
+            and in_flight["feature_id"] not in interrupted
+            and in_flight["feature_id"] not in completed
+        ):
             interrupted.insert(0, str(in_flight["feature_id"]))
         pending = [fid for fid in all_ids if fid not in completed and fid not in interrupted]
 
         drift = check_source_drift(ws, fail_closed=True)
-        target_drift = check_target_drift(ws, fail_closed=True)
+        target_drift = check_target_drift(ws, kind=str(active_target) if active_target else None, fail_closed=True)
 
     source_drifted = bool(drift.get("has_drift", True))
     target_drifted = bool(target_drift.get("has_drift", False))
@@ -715,8 +774,12 @@ def init_workspace(
                     "approved_at": None,
                 },
             ),
+            "plan_approvals": existing.get("plan_approvals", {}),
             "scope_changes": existing.get("scope_changes", []),
             "features": existing.get("features", {}),
+            "features_by_target": existing.get("features_by_target", {}),
+            "framework_evidence": existing.get("framework_evidence", {}),
+            "framework_evidence_by_target": existing.get("framework_evidence_by_target", {}),
         }
 
         atomic_write_json(state_path, state)
@@ -725,11 +788,9 @@ def init_workspace(
             fp = compute_source_fingerprint(source_path, workspace=ws)
             atomic_write_json(mig_dir / "source-fingerprint.json", fp)
 
-        act_t = str(state.get("active_target") or "")
-        if act_t and is_supported_target(act_t, workspace=ws):
-            t_raw = ((state.get("targets") or {}).get(act_t) or {}).get("path")
-            if t_raw:
-                _write_target_fingerprint_unlocked(ws, act_t, Path(str(t_raw)))
+        for t_kind, t_meta in (state.get("targets") or {}).items():
+            if t_kind and is_supported_target(str(t_kind), workspace=ws) and isinstance(t_meta, dict) and t_meta.get("path"):
+                _write_target_fingerprint_unlocked(ws, str(t_kind), Path(str(t_meta["path"])))
 
         return state
 
@@ -784,13 +845,19 @@ def update_feature(
     ws = workspace.resolve()
 
     def _mut(state: dict[str, Any]) -> None:
-        features = state.setdefault("features", {})
-        features[feature_id] = {
+        tgt = str(target or state.get("active_target") or "default")
+        entry: dict[str, Any] = {
             "status": status,
             "target": target or state.get("active_target"),
             "notes": notes,
             "updated_at": utc_now(),
         }
+        prev_tgt = ((state.get("features_by_target") or {}).get(tgt) or {}).get(feature_id) or {}
+        if prev_tgt.get("framework_evidence"):
+            entry["framework_evidence"] = prev_tgt["framework_evidence"]
+        features = state.setdefault("features", {})
+        features[feature_id] = entry
+        state.setdefault("features_by_target", {}).setdefault(tgt, {})[feature_id] = dict(entry)
 
     return save_state_locked(ws, _mut, holder="update_feature")
 
@@ -887,7 +954,12 @@ def approve_plan(
             raise FileNotFoundError(f"Migration plan not found: {plan_path}")
 
         plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
-        existing_decisions = dict((state.get("plan_approval") or {}).get("package_decisions") or {})
+        approvals = state.setdefault("plan_approvals", {})
+        prior_tgt_approval = approvals.get(target)
+        if not isinstance(prior_tgt_approval, dict):
+            legacy = state.get("plan_approval") or {}
+            prior_tgt_approval = legacy if legacy.get("target") == target else {}
+        existing_decisions = dict(prior_tgt_approval.get("package_decisions") or {})
         merged_decisions = {**existing_decisions, **(package_decisions or {})}
 
         required_pkgs = list(plan_data.get("decisions_required_packages") or [])
@@ -920,9 +992,9 @@ def approve_plan(
                 "recorded_at": now_ts,
             }
 
-        state["active_target"] = target
-        state["plan_approval"] = {
+        approval_record = {
             "status": "approved",
+            "approved": True,
             "target": target,
             "plan_sha256": plan_sha,
             "discovery_evidence_sha256": ev_sha,
@@ -930,6 +1002,9 @@ def approve_plan(
             "decision_records": decision_records,
             "approved_at": now_ts,
         }
+        state["active_target"] = target
+        approvals[target] = dict(approval_record)
+        state["plan_approval"] = approval_record
         history = list(state.get("decision_history") or [])
         history.append(
             {
@@ -952,6 +1027,8 @@ def propose_scope_change(
     item: str,
     reason: str,
     confirm: bool = False,
+    *,
+    target: str | None = None,
 ) -> dict[str, Any]:
     """Record an out-of-plan discovery (pending user confirmation or confirmed)."""
     allowed_kinds = {"new_feature", "new_package", "architecture_change", "schema_change"}
@@ -969,6 +1046,8 @@ def propose_scope_change(
                 entry["reason"] = reason
                 entry["status"] = "confirmed" if confirm else "pending_confirmation"
                 entry["updated_at"] = now
+                if target:
+                    entry["target"] = target
                 updated = True
                 break
 
@@ -978,6 +1057,7 @@ def propose_scope_change(
                     "kind": kind,
                     "item": item,
                     "reason": reason,
+                    **({"target": target} if target else {}),
                     "status": "confirmed" if confirm else "pending_confirmation",
                     "created_at": now,
                     "updated_at": now,
@@ -987,12 +1067,26 @@ def propose_scope_change(
         state["scope_changes"] = changes
         if confirm:
             approval = state.get("plan_approval") or {}
-            tgt = approval.get("target") or state.get("active_target")
+            approvals = state.setdefault("plan_approvals", {})
+            tgt = target or approval.get("target") or state.get("active_target")
             if tgt:
                 plan_path = ws / ".laravel-migrate" / "plans" / str(tgt) / "plan.json"
-                if plan_path.is_file() and approval.get("status") == "approved":
-                    approval["plan_sha256"] = _plan_sha256(plan_path)
-                    state["plan_approval"] = approval
+                tgt_app = approvals.get(str(tgt)) or (approval if approval.get("target") == tgt else None)
+                if plan_path.is_file() and isinstance(tgt_app, dict) and tgt_app.get("status") == "approved":
+                    plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+                    req_pkgs = list(plan_data.get("decisions_required_packages") or [])
+                    decs = tgt_app.get("package_decisions") or {}
+                    missing = [p for p in req_pkgs if not str(decs.get(p, "")).strip()]
+                    if missing:
+                        raise ValueError(
+                            f"Scope change introduced undecided packages requiring approve-plan: {missing}"
+                        )
+                    new_sha = _plan_sha256(plan_path)
+                    tgt_app["plan_sha256"] = new_sha
+                    approvals[str(tgt)] = tgt_app
+                    if approval.get("target") == tgt:
+                        approval["plan_sha256"] = new_sha
+                        state["plan_approval"] = approval
 
     return save_state_locked(ws, _mut, holder="propose_scope_change")
 
@@ -1001,11 +1095,16 @@ def check_plan_gate(workspace: Path, target: str | None = None) -> dict[str, Any
     """Verify plan is approved, unmodified since approval, and has no unconfirmed scope changes."""
     ws = workspace.resolve()
     state = load_state(ws)
-    approval = state.get("plan_approval") or {}
-    tgt = target or state.get("active_target") or approval.get("target")
+    legacy_approval = state.get("plan_approval") or {}
+    tgt = target or state.get("active_target") or legacy_approval.get("target")
+    approvals = state.get("plan_approvals") or {}
+    approval = approvals.get(str(tgt)) if (tgt and isinstance(approvals.get(str(tgt)), dict)) else legacy_approval
 
     pending_changes = [
-        c for c in (state.get("scope_changes") or []) if c.get("status") == "pending_confirmation"
+        c
+        for c in (state.get("scope_changes") or [])
+        if c.get("status") == "pending_confirmation"
+        and (not tgt or c.get("target") in (None, tgt))
     ]
     if pending_changes:
         return {
@@ -1048,23 +1147,40 @@ def record_framework_evidence(
     loaded_instructions: list[str],
     documentation_references: list[str] | None = None,
     implementation_reviewed: bool = True,
+    *,
+    target: str | None = None,
 ) -> dict[str, Any]:
-    """Persist auditable per-feature Framework Intelligence instruction evidence."""
+    """Persist auditable per-feature Framework Intelligence instruction evidence inside exclusive state lock."""
     ws = workspace.resolve()
-    state = load_state(ws)
-    evidence = state.setdefault("framework_evidence", {})
-    evidence[feature_id] = {
-        "feature": feature_id,
-        "framework": framework,
-        "framework_version": framework_version,
-        "loaded_instructions": sorted({str(x) for x in loaded_instructions if str(x).strip()}),
-        "documentation_references": sorted({str(x) for x in (documentation_references or []) if str(x).strip()}),
-        "implementation_reviewed": bool(implementation_reviewed),
-        "updated_at": utc_now(),
-    }
-    state["updated_at"] = utc_now()
-    atomic_write_json(ws / ".laravel-migrate" / "state.json", state)
-    return state
+
+    def _mut(state: dict[str, Any]) -> None:
+        inferred_tgt = (
+            "go"
+            if "go" in framework.lower()
+            else ("rust" if "rust" in framework.lower() else str(state.get("active_target") or "default"))
+        )
+        tgt = str(target or inferred_tgt)
+        ev_entry = {
+            "feature": feature_id,
+            "target": tgt if tgt != "default" else None,
+            "framework": framework,
+            "framework_version": framework_version,
+            "loaded_instructions": sorted({str(x) for x in loaded_instructions if str(x).strip()}),
+            "documentation_references": sorted({str(x) for x in (documentation_references or []) if str(x).strip()}),
+            "implementation_reviewed": bool(implementation_reviewed),
+            "updated_at": utc_now(),
+        }
+        state.setdefault("framework_evidence", {})[feature_id] = ev_entry
+        state.setdefault("framework_evidence_by_target", {}).setdefault(tgt, {})[feature_id] = dict(ev_entry)
+        f_by_t = state.setdefault("features_by_target", {}).setdefault(tgt, {})
+        f_rec = f_by_t.setdefault(feature_id, {"status": "planned", "target": tgt if tgt != "default" else None, "notes": None})
+        f_rec["framework_evidence"] = dict(ev_entry)
+        if feature_id in (state.get("features") or {}) and (
+            state["features"][feature_id].get("target") in (None, tgt)
+        ):
+            state["features"][feature_id]["framework_evidence"] = dict(ev_entry)
+
+    return save_state_locked(ws, _mut, holder="record_framework_evidence")
 
 
 APPROVED_EVIDENCE_PRODUCERS = {
@@ -1180,7 +1296,7 @@ _SAFE_PROBE_ENV_KEYS = (
 )
 
 _DESTRUCTIVE_PROBE_RE = re.compile(
-    r"(\bmigrate:fresh\b|\bmigrate:reset\b|\bdb:wipe\b|\bdrop\s+database\b|\bdrop\s+schema\b|\btruncate\s+table\b|\brm\s+-rf\b|\bAPP_ENV\s*=\s*production\b)",
+    r"(\bmigrate:fresh\b|\bmigrate:reset\b|\bmigrate:rollback\b|\bdb:wipe\b|\bdrop\s+(?:database|schema|table|view|index)\b|\btruncate\s+(?:table\s+)?\w+|\bdelete\s+from\s+\w+|\brm\s+-rf\b|\bAPP_ENV\s*=\s*production\b)",
     re.IGNORECASE,
 )
 
@@ -1191,8 +1307,14 @@ def _safe_probe_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     for k in _SAFE_PROBE_ENV_KEYS:
         if k in os.environ:
             env[k] = os.environ[k]
+    app_env_val = str(os.environ.get("APP_ENV") or "").lower()
+    if app_env_val in ("testing", "local", "test"):
+        env["APP_ENV"] = os.environ["APP_ENV"]
+        for db_k in ("DB_CONNECTION", "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "CACHE_STORE", "SESSION_DRIVER", "QUEUE_CONNECTION"):
+            if db_k in os.environ:
+                env[db_k] = os.environ[db_k]
     for k, v in os.environ.items():
-        if k.startswith("TEST_") and not any(s in k.upper() for s in ("PROD", "LIVE_SECRET", "PRIVATE_KEY")):
+        if k.startswith(("TEST_", "PHPUNIT_", "PEST_")) and not any(s in k.upper() for s in ("PROD", "LIVE_SECRET", "PRIVATE_KEY")):
             env[k] = v
     if extra_env:
         for k, v in extra_env.items():
@@ -1471,7 +1593,8 @@ def _collect_structured_probe_results(
         }
 
     if runner_kind == "go-test-json":
-        go_pass, go_fail, go_skip, go_cases = 0, 0, 0, []
+        go_leaf: dict[tuple[str, str], dict[str, str]] = {}
+        raw_names: set[tuple[str, str]] = set()
         for ln in stdout.splitlines():
             ls = ln.strip()
             if ls.startswith("{") and '"Action"' in ls and '"Test"' in ls:
@@ -1481,14 +1604,28 @@ def _collect_structured_probe_results(
                     continue
                 act = ev.get("Action")
                 tname = ev.get("Test")
+                pkg = str(ev.get("Package") or "")
                 if tname and act in ("pass", "fail", "skip"):
-                    go_cases.append({"name": tname, "class_method": tname, "short_name": tname, "outcome": "passed" if act == "pass" else ("failed" if act == "fail" else "skipped")})
-                    if act == "pass":
-                        go_pass += 1
-                    elif act == "fail":
-                        go_fail += 1
-                    else:
-                        go_skip += 1
+                    raw_names.add((pkg, str(tname)))
+                    go_leaf[(pkg, str(tname))] = {
+                        "name": str(tname),
+                        "class_method": str(tname),
+                        "short_name": str(tname).split("/")[-1],
+                        "outcome": "passed" if act == "pass" else ("failed" if act == "fail" else "skipped"),
+                    }
+        parents_with_subtests = {
+            (pkg, tname.rsplit("/", 1)[0])
+            for (pkg, tname) in raw_names
+            if "/" in tname
+        }
+        go_cases = [
+            row
+            for key, row in go_leaf.items()
+            if key not in parents_with_subtests
+        ]
+        go_pass = sum(1 for c in go_cases if c["outcome"] == "passed")
+        go_fail = sum(1 for c in go_cases if c["outcome"] == "failed")
+        go_skip = sum(1 for c in go_cases if c["outcome"] == "skipped")
         return {
             "recognized": len(go_cases) > 0,
             "test_framework": "go-test-json",
@@ -1501,11 +1638,15 @@ def _collect_structured_probe_results(
 
     if runner_kind == "cargo-test":
         c_cases: list[dict[str, str]] = []
+        seen_c: set[str] = set()
         c_pass, c_fail, c_skip = 0, 0, 0
         for ln in f"{stdout}\n{stderr}".splitlines():
-            m = re.match(r"^test\s+(\S+)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$", ln.strip())
+            m = re.match(r"^test\s+(.+?)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$", ln.strip())
             if m:
-                tname, st = m.group(1), m.group(2)
+                tname, st = m.group(1).strip(), m.group(2)
+                if tname in seen_c:
+                    continue
+                seen_c.add(tname)
                 outcome = "passed" if st == "ok" else ("failed" if st == "FAILED" else "skipped")
                 c_cases.append({"name": tname, "class_method": tname, "short_name": tname.split("::")[-1], "outcome": outcome})
                 if outcome == "passed":
@@ -1680,6 +1821,7 @@ def execute_state_probe(
     boundary_id: str,
     command: list[str],
     *,
+    target: str | None = None,
     probe_manifest: dict[str, Any] | None = None,
     manifest_path: Path | None = None,
     test_suite: str = "state-probe",
@@ -1704,12 +1846,13 @@ def execute_state_probe(
     ws = workspace.resolve()
     mig = ws / ".laravel-migrate"
     state = load_state(ws)
-    active_target = str(state.get("active_target") or "go")
+    active_target = str(target or state.get("active_target") or "go")
     audit_sha, source_sha, plan_sha = _workspace_fingerprints(ws, active_target)
 
     slug = boundary_id.replace(".", "-")
     default_name = f"{slug}-rollback.json" if is_rollback else f"{slug}-evidence.json"
-    target_out = output_path if output_path is not None else (mig / "verification" / default_name)
+    default_rel_dir = Path(active_target) if target else Path(".")
+    target_out = output_path if output_path is not None else (mig / "verification" / default_rel_dir / default_name)
     if not target_out.is_absolute():
         target_out = ws / target_out
     ver_dir = (mig / "verification").resolve()
@@ -1739,10 +1882,17 @@ def execute_state_probe(
         probe_env["_LM_PROBE_TARGET"] = str(meta["target"])
         probe_env["_LM_PROBE_ARGS"] = json.dumps(meta["args"])
 
+    probe_cwd = ws
+    t_meta = (state.get("targets") or {}).get(active_target)
+    if isinstance(t_meta, dict) and t_meta.get("path"):
+        t_dir = Path(str(t_meta["path"]))
+        if t_dir.is_dir() and runner_kind in ("go-test-json", "cargo-test"):
+            probe_cwd = t_dir
+
     try:
         proc = subprocess.Popen(
             actual_cmd,
-            cwd=str(ws),
+            cwd=str(probe_cwd),
             env=probe_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1791,12 +1941,13 @@ def execute_state_probe(
     )
     probe_status = "passed" if all_passed else ("unverified" if (not timed_out and exit_code == 0 and not parsed["recognized"]) else "failed")
 
+    run_entropy = secrets.token_hex(4)
     payload: dict[str, Any] = {
         "schema_version": 1,
         "producer": "laravel-migrate-runner",
         "artifact_kind": "rollback_verification" if is_rollback else "state_verification",
         "probe_mode": "mutating" if allow_mutating else "read_only",
-        "run_id": f"run-{hashlib.sha256(f'{started_at}|{boundary_id}|{joined_cmd}'.encode()).hexdigest()[:12]}",
+        "run_id": f"run-{hashlib.sha256(f'{started_at}|{run_entropy}|{boundary_id}|{joined_cmd}'.encode()).hexdigest()[:12]}",
         "boundary_id": boundary_id,
         "target": active_target,
         "source_fingerprint": source_sha,
@@ -1917,6 +2068,8 @@ def record_state_verification(
     override_reason: str = "",
     recovery_limitation_acknowledged: bool = False,
     recovery_limitation_reason: str = "",
+    *,
+    target: str | None = None,
 ) -> dict[str, Any]:
     """Record M37.3/M37.4 strict evidence-backed state boundary verification & rollback recovery contract."""
     if strategy_selected not in ROLLBACK_CONTRACTS:
@@ -1936,7 +2089,7 @@ def record_state_verification(
         raise ValueError(f"Unknown boundary_id '{boundary_id}' not present in current audit/inventory.json")
 
     state = load_state(ws)
-    active_target = state.get("active_target")
+    active_target = target or state.get("active_target")
     active_target_str = str(active_target) if active_target else None
     planned_strategy: str | None = None
     if active_target_str:
@@ -2021,8 +2174,9 @@ def record_state_verification(
     with workspace_lock(ws, holder="record_state_verification"):
         existing = json.loads(ver_path.read_text(encoding="utf-8")) if ver_path.is_file() else {"schema_version": 1, "boundaries": {}}
         boundaries = existing.setdefault("boundaries", {})
-        boundaries[boundary_id] = {
+        rec_entry = {
             "boundary_id": boundary_id,
+            "target": active_target_str,
             "strategy_selected": strategy_selected,
             "planned_strategy": planned_strategy,
             "strategy_override_approved": bool(strategy_override_approved),
@@ -2039,6 +2193,19 @@ def record_state_verification(
             "rollback": rollback_obj,
             "updated_at": utc_now(),
         }
+        boundaries[boundary_id] = rec_entry
+        if active_target_str:
+            existing.setdefault("boundaries_by_target", {}).setdefault(active_target_str, {})[boundary_id] = dict(rec_entry)
+            tgt_ver_path = mig / "verification" / active_target_str / "state-compatibility.json"
+            tgt_ver_path.parent.mkdir(parents=True, exist_ok=True)
+            tgt_existing = (
+                json.loads(tgt_ver_path.read_text(encoding="utf-8"))
+                if tgt_ver_path.is_file()
+                else {"schema_version": 1, "target": active_target_str, "boundaries": {}}
+            )
+            tgt_existing.setdefault("boundaries", {})[boundary_id] = dict(rec_entry)
+            tgt_existing["updated_at"] = utc_now()
+            atomic_write_json(tgt_ver_path, tgt_existing)
         existing["updated_at"] = utc_now()
         atomic_write_json(ver_path, existing)
         return existing
@@ -2084,6 +2251,10 @@ def main(argv: list[str] | None = None) -> int:
     p_app.add_argument("--workspace", default=".")
     p_app.add_argument("--target", required=True)
     p_app.add_argument(
+        "--decisions-file",
+        help="Optional JSON file mapping package names to chosen strategies.",
+    )
+    p_app.add_argument(
         "--decision",
         action="append",
         default=[],
@@ -2099,11 +2270,35 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_scope.add_argument("--item", required=True)
     p_scope.add_argument("--reason", required=True)
+    p_scope.add_argument("--target")
     p_scope.add_argument("--confirm", action="store_true")
 
     p_gate = sub.add_parser("check-plan-gate", help="Verify plan approval & no pending scope changes.")
     p_gate.add_argument("--workspace", default=".")
     p_gate.add_argument("--target")
+
+    p_bf = sub.add_parser("begin-feature", help="Start atomic crash-safe feature checkpoint.")
+    p_bf.add_argument("--workspace", default=".")
+    p_bf.add_argument("--feature", required=True)
+    p_bf.add_argument("--step", default="implement")
+    p_bf.add_argument("--target")
+
+    p_cf = sub.add_parser("complete-feature", help="Complete atomic feature checkpoint & refresh target fingerprint.")
+    p_cf.add_argument("--workspace", default=".")
+    p_cf.add_argument("--feature", required=True)
+    p_cf.add_argument("--step", default="implement")
+    p_cf.add_argument("--status", default="implemented")
+    p_cf.add_argument("--notes")
+    p_cf.add_argument("--target")
+
+    p_tfp = sub.add_parser("record-target-fingerprint", help="Record per-target fingerprint under lock.")
+    p_tfp.add_argument("--workspace", default=".")
+    p_tfp.add_argument("--kind")
+
+    p_tdr = sub.add_parser("check-target-drift", help="Check target code/config drift against fingerprint.")
+    p_tdr.add_argument("--workspace", default=".")
+    p_tdr.add_argument("--kind")
+    p_tdr.add_argument("--fail-closed", action="store_true")
 
     p_fwe = sub.add_parser("record-framework-evidence", help="Record per-feature loaded target skill instructions.")
     p_fwe.add_argument("--workspace", default=".")
@@ -2113,9 +2308,11 @@ def main(argv: list[str] | None = None) -> int:
     p_fwe.add_argument("--instruction", action="append", default=[])
     p_fwe.add_argument("--doc-ref", action="append", default=[])
     p_fwe.add_argument("--reviewed", action="store_true")
+    p_fwe.add_argument("--target")
 
     p_st = sub.add_parser("verify-state", help="Record M37.1 evidence-backed state boundary verification & rollback proof.")
     p_st.add_argument("--workspace", default=".")
+    p_st.add_argument("--target")
     p_st.add_argument("--boundary-id", required=True)
     p_st.add_argument("--strategy", required=True, choices=["preserve", "transform", "drain", "bridge", "invalidate_with_approval"])
     p_st.add_argument("--implementation-status", default="pending", choices=["pending", "implemented", "failed"])
@@ -2135,15 +2332,22 @@ def main(argv: list[str] | None = None) -> int:
 
     p_probe = sub.add_parser("run-state-probe", help="Execute a state verification test runner command using a trusted test manifest.")
     p_probe.add_argument("--workspace", default=".")
+    p_probe.add_argument("--target")
     p_probe.add_argument("--boundary-id", required=True)
     p_probe.add_argument("--test-suite", default="state-probe")
     p_probe.add_argument("--manifest", help="Path to test-manifest.json mapping test IDs to boundary checks.")
+    p_probe.add_argument("--env", action="append", default=[], help="Extra non-prod probe env KEY=VAL (repeatable).")
     p_probe.add_argument("--timeout", type=int, default=60)
     p_probe.add_argument("--allow-mutating", action="store_true")
     p_probe.add_argument("--destructive-approved", action="store_true")
     p_probe.add_argument("--rollback", action="store_true")
     p_probe.add_argument("--output", help="Optional artifact path inside .laravel-migrate/verification.")
     p_probe.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute after `--`.")
+
+    p_man = sub.add_parser("register-probe-manifest", help="Register trusted test-ID -> boundary-checks manifest in .laravel-migrate/verification.")
+    p_man.add_argument("--workspace", default=".")
+    p_man.add_argument("--file", required=True, help="JSON file mapping boundaries -> test_id -> [checks].")
+    p_man.add_argument("--output")
 
     p_imp = sub.add_parser("import-evidence", help="Import an external CI schema-v1 evidence JSON into .laravel-migrate/verification/imported/.")
     p_imp.add_argument("--workspace", default=".")
@@ -2153,6 +2357,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_res = sub.add_parser("resume", help="Recover from interrupted migration crash & return resume plan.")
     p_res.add_argument("--workspace", default=".")
+    p_res.add_argument("--target")
 
     p_lck = sub.add_parser("lock-status", help="Inspect workspace concurrency lock status.")
     p_lck.add_argument("--workspace", default=".")
@@ -2186,12 +2391,33 @@ def main(argv: list[str] | None = None) -> int:
             target=args.target,
             notes=args.notes,
         )
+    elif args.command == "begin-feature":
+        res = begin_feature_checkpoint(ws, args.feature, args.step, target=args.target)
+    elif args.command == "complete-feature":
+        res = complete_feature_checkpoint(
+            ws,
+            args.feature,
+            args.step,
+            status=args.status,
+            notes=args.notes,
+            target=args.target,
+        )
+    elif args.command == "record-target-fingerprint":
+        res = record_target_fingerprint(ws, kind=args.kind)
+    elif args.command == "check-target-drift":
+        res = check_target_drift(ws, kind=args.kind, fail_closed=bool(args.fail_closed))
     elif args.command == "update-milestone":
         res = update_milestone(ws, milestone=args.milestone, status=args.status)
     elif args.command == "check-drift":
         res = check_source_drift(ws)
     elif args.command == "approve-plan":
         decisions: dict[str, str] = {}
+        if args.decisions_file:
+            file_data = json.loads(Path(args.decisions_file).read_text(encoding="utf-8"))
+            if not isinstance(file_data, dict):
+                raise ValueError("--decisions-file must contain a JSON object mapping packages to strategies")
+            for k, v in file_data.items():
+                decisions[str(k).strip()] = str(v).strip()
         for item in args.decision:
             if "=" not in item:
                 raise ValueError(f"Expected 'package=decision', got '{item}'")
@@ -2200,7 +2426,7 @@ def main(argv: list[str] | None = None) -> int:
         res = approve_plan(ws, target=args.target, package_decisions=decisions)
     elif args.command == "propose-scope-change":
         res = propose_scope_change(
-            ws, kind=args.kind, item=args.item, reason=args.reason, confirm=args.confirm
+            ws, kind=args.kind, item=args.item, reason=args.reason, confirm=args.confirm, target=args.target
         )
     elif args.command == "check-plan-gate":
         res = check_plan_gate(ws, target=args.target)
@@ -2215,6 +2441,7 @@ def main(argv: list[str] | None = None) -> int:
             loaded_instructions=args.instruction,
             documentation_references=args.doc_ref,
             implementation_reviewed=args.reviewed,
+            target=args.target,
         )
     elif args.command == "verify-state":
         res = record_state_verification(
@@ -2235,15 +2462,23 @@ def main(argv: list[str] | None = None) -> int:
             override_reason=args.override_reason,
             recovery_limitation_acknowledged=args.recovery_limitation_acknowledged,
             recovery_limitation_reason=args.recovery_limitation_reason,
+            target=args.target,
         )
     elif args.command == "run-state-probe":
         raw_cmd = list(args.cmd or [])
         if raw_cmd and raw_cmd[0] == "--":
             raw_cmd = raw_cmd[1:]
+        probe_extra_env: dict[str, str] = {}
+        for item in args.env:
+            if "=" not in item:
+                raise ValueError(f"Expected 'KEY=VAL' for --env, got '{item}'")
+            ek, ev = item.split("=", 1)
+            probe_extra_env[ek.strip()] = ev
         res = execute_state_probe(
             ws,
             boundary_id=args.boundary_id,
             command=raw_cmd,
+            target=args.target,
             manifest_path=Path(args.manifest) if args.manifest else None,
             test_suite=args.test_suite,
             is_rollback=args.rollback,
@@ -2251,7 +2486,16 @@ def main(argv: list[str] | None = None) -> int:
             timeout_seconds=args.timeout,
             allow_mutating=args.allow_mutating,
             destructive_approved=args.destructive_approved,
+            extra_env=probe_extra_env or None,
         )
+    elif args.command == "register-probe-manifest":
+        raw_man = json.loads(Path(args.file).read_text(encoding="utf-8"))
+        out_p = register_probe_test_manifest(
+            ws,
+            raw_man.get("boundaries", raw_man),
+            output_path=Path(args.output) if args.output else None,
+        )
+        res = {"manifest": str(out_p)}
     elif args.command == "import-evidence":
         res = import_state_evidence(
             ws,
@@ -2260,7 +2504,7 @@ def main(argv: list[str] | None = None) -> int:
             dest_name=args.dest_name,
         )
     elif args.command == "resume":
-        res = resume_from_crash(ws)
+        res = resume_from_crash(ws, target=args.target)
     elif args.command == "lock-status":
         res = inspect_workspace_lock(ws)
     else:

@@ -28,7 +28,7 @@ def search_rust_crates(
     if not query.strip():
         return []
     q = urllib.parse.quote_plus(query.strip())
-    url = f"{_crates_api_base()}/crates?q={q}&per_page={max(1, limit)}&sort=downloads"
+    url = f"{_crates_api_base()}/crates?q={q}&per_page={max(1, limit)}&sort=recent-downloads"
     code, data = get_json(url, http_get=http_get, timeout=timeout)
     if code < 200 or code >= 300 or not isinstance(data, dict):
         return []
@@ -92,7 +92,7 @@ def fetch_rust_crate_metadata(
             timeout=timeout,
         )
         if 200 <= status_code < 300 and isinstance(status_json, dict):
-            docs_verified = bool(status_json.get("doc_status", True))
+            docs_verified = status_json.get("doc_status") is True
         else:
             fn = http_get or default_http_get
             d_code, _ = fn(f"{docs_base}/{crate_name}/{ver}/", {"Accept": "text/html"}, timeout)

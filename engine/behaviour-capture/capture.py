@@ -318,7 +318,13 @@ def extract_contracts_from_audit(
         )
 
     for idx, ch_name in enumerate(inventory.get("broadcast_channels") or [], start=1):
-        safe_ch = re.sub(r"[^a-z0-9_]+", "_", str(ch_name).lower()).strip("_") or f"channel_{idx}"
+        ch_str = str(ch_name).strip()
+        resolved_ch = re.sub(r"\{[^}]+\}", "1", ch_str)
+        if not resolved_ch.startswith(("private-", "presence-")):
+            channel_val = f"private-{resolved_ch}"
+        else:
+            channel_val = resolved_ch
+        safe_ch = re.sub(r"[^a-z0-9_]+", "_", ch_str.lower()).strip("_") or f"channel_{idx}"
         cid = f"broadcasting.auth.{safe_ch}.{idx}.v1"
         contract = ActionContract(
             contract_id=cid,
@@ -331,7 +337,7 @@ def extract_contracts_from_audit(
             request={
                 "method": "POST",
                 "uri": "/broadcasting/auth",
-                "form_body": {"channel_name": f"private-{ch_name}", "socket_id": "1234.5678"},
+                "form_body": {"channel_name": channel_val, "socket_id": "1234.5678"},
             },
             expected_response={"status": 200},
             auth_required=True,
@@ -378,6 +384,7 @@ def capture_http_scenario(
             "query": scenario.get("query") or {},
             "json_body": scenario.get("json_body"),
             "form_body": scenario.get("form_body"),
+            **({"body": scenario["body"]} if "body" in scenario and scenario["body"] is not None else {}),
             **({"multipart_files": scenario.get("multipart_files") or scenario.get("files")} if (scenario.get("multipart_files") or scenario.get("files")) else {}),
             **({"hmac": _sanitize_hmac(scenario.get("hmac"))} if scenario.get("hmac") else {}),
         },
@@ -419,6 +426,8 @@ def capture_workflow_scenario(
                     "query": step.get("query") or {},
                     "json_body": step.get("json_body"),
                     "form_body": step.get("form_body"),
+                    **({"body": step["body"]} if "body" in step and step["body"] is not None else {}),
+                    **({"multipart_files": step.get("multipart_files") or step.get("files")} if (step.get("multipart_files") or step.get("files")) else {}),
                     "extract": step.get("extract") or {},
                     **({"hmac": _sanitize_hmac(step.get("hmac"))} if step.get("hmac") else {}),
                 },
@@ -662,7 +671,7 @@ def generate_three_way_spec_from_audit(
                 sample_body[cn] = f"SYNTH-{cn[:8].upper()}"
         if sample_body:
             forbid_c = hidden_by_table.get(tbl, [])
-            if sanctum_detected and requires_auth_post:
+            if sanctum_detected and requires_auth_post and not any(s.get("name") == "login_on_php" for s in handoff_steps):
                 handoff_steps.append(
                     {
                         "name": "login_on_php",
@@ -676,22 +685,23 @@ def generate_three_way_spec_from_audit(
                 )
             handoff_steps.extend(
                 [
-                    {"name": "create_on_php", "backend": "php", "method": "POST", "uri": api_base, "json_body": sample_body, "expected_status": 201, "capture_id_from_json": "id", **({"forbid_fields": forbid_c} if forbid_c else {})},
-                    {"name": "read_on_go", "backend": "go", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 200, **({"forbid_fields": forbid_c} if forbid_c else {})},
-                    {"name": "read_on_rust", "backend": "rust", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 200, **({"forbid_fields": forbid_c} if forbid_c else {})},
-                    {"name": "delete_on_go", "backend": "go", "method": "DELETE", "uri": f"{api_base}/{{id}}", "expected_status": 200},
-                    {"name": "confirm_404_on_rust", "backend": "rust", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 404},
-                    {"name": "confirm_404_on_php", "backend": "php", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 404},
+                    {"name": f"create_{tbl}_on_php", "backend": "php", "method": "POST", "uri": api_base, "json_body": sample_body, "expected_status": 201, "capture_id_from_json": "id", **({"forbid_fields": forbid_c} if forbid_c else {})},
+                    {"name": f"read_{tbl}_on_go", "backend": "go", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 200, **({"forbid_fields": forbid_c} if forbid_c else {})},
+                    {"name": f"read_{tbl}_on_rust", "backend": "rust", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 200, **({"forbid_fields": forbid_c} if forbid_c else {})},
+                    {"name": f"update_{tbl}_on_go", "backend": "go", "method": "PATCH", "uri": f"{api_base}/{{id}}", "json_body": sample_body, "expected_status": 200, **({"forbid_fields": forbid_c} if forbid_c else {})},
+                    {"name": f"delete_{tbl}_on_go", "backend": "go", "method": "DELETE", "uri": f"{api_base}/{{id}}", "expected_status": [200, 204]},
+                    {"name": f"confirm_{tbl}_404_on_rust", "backend": "rust", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 404},
+                    {"name": f"confirm_{tbl}_404_on_php", "backend": "php", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 404},
                 ]
             )
-            if sanctum_detected and requires_auth_post:
-                handoff_steps.extend(
-                    [
-                        {"name": "logout_on_rust", "backend": "rust", "method": "POST", "uri": "/api/logout", "expected_status": 200, "clear_bearer": True},
-                        {"name": "confirm_unauth_on_go", "backend": "go", "method": "GET", "uri": api_base, "expected_status": 401},
-                    ]
-                )
-            break
+    if handoff_steps and any(s.get("name") == "login_on_php" for s in handoff_steps):
+        first_auth_base = next((s["uri"] for s in handoff_steps if s.get("method") == "POST" and s.get("uri") != "/api/login"), "/api")
+        handoff_steps.extend(
+            [
+                {"name": "logout_on_rust", "backend": "rust", "method": "POST", "uri": "/api/logout", "expected_status": 200, "clear_bearer": True},
+                {"name": "confirm_unauth_on_go", "backend": "go", "method": "GET", "uri": first_auth_base, "expected_status": 401},
+            ]
+        )
 
     spec = {
         "schema_version": 1,

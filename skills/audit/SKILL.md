@@ -32,18 +32,18 @@ If `<plugin-root>/engine` is not adjacent to this skill (for example when instal
 
 2. **Initialize persistent migration workspace & source fingerprint**
    ```bash
-   python3 <plugin-root>/engine/checkpoint-manager/state_manager.py init --workspace . --source <source_path>
+   python3 <plugin-root>/engine/checkpoint-manager/state_manager.py init --workspace . --source <source_path> [--go-target <go_path>] [--rust-target <rust_path>] [--active-target <go|rust>]
    ```
-   On subsequent sessions, verify whether the PHP source changed:
+   Register additional/later sibling targets with `state_manager.py set-target --workspace . --kind <go|rust> --path <target_path>`. On subsequent sessions, verify whether the PHP source changed:
    ```bash
    python3 <plugin-root>/engine/checkpoint-manager/state_manager.py check-drift --workspace .
    ```
 
 3. **Run deterministic Laravel source & capability-based dependency analysis**
    ```bash
-   python3 <plugin-root>/engine/source-analysis/audit_laravel.py --source <source_path> --output .laravel-migrate/audit
+   python3 <plugin-root>/engine/source-analysis/audit_laravel.py --source <source_path> --output .laravel-migrate/audit --run-artisan
    ```
-   (Add `--discover --check-versions` when online to also run live capability discovery; full package re-discovery runs again at `/laravel-migrate:plan` time.) Produces `inventory.json`, `packages.json`, `package-recommendations.json` (actual PHP source usage signals, extracted capabilities, ecosystem search queries, and verification status), `database.json` (secrets redacted), and `audit-report.md`.
+   (Add `--discover --check-versions` when online to also run live capability discovery; omit `--run-artisan` only if `php` / `vendor/` is absent. Full package re-discovery runs again at `/laravel-migrate:plan` time.) Produces `inventory.json`, `packages.json`, `package-recommendations.json` (actual PHP source usage signals, extracted capabilities, ecosystem search queries, and verification status), `database.json` (secrets redacted), and `audit-report.md`.
 
 4. **Synthesize baseline contracts (and optional live capture against local isolated server)**
    ```bash
