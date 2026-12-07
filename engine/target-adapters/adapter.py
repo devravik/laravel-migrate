@@ -20,7 +20,17 @@ from target_registry import get_target_profile  # noqa: E402
 
 
 PHP_RUNTIME_DEP_RE = re.compile(
-    r"(\bphp\s+artisan\b|\bphp-fpm\b|/usr/bin/php\b|\bcomposer\s+(?:install|run|exec)\b|exec\.Command(?:Context)?\([^)]*[\"']php[\"']|Command::new\([\"']php[\"'])",
+    r"("
+    r"\bphp\s+(?:artisan|-S|-r)\b"
+    r"|\bphp-fpm\b"
+    r"|(?:/usr/local/bin/php|/usr/bin/php)\b"
+    r"|\bphp8(?:\.\d+)?(?:-fpm|-cli)?\b"
+    r"|\bcomposer\s+(?:install|run|exec|require|update|create-project)\b"
+    r"|(?:\bfastcgi_pass\b|\b(?:php(?:[-_]?fpm)?|127\.0\.0\.1|localhost):9000\b)"
+    r"|\bvendor/laravel\b"
+    r"|exec\.Command(?:Context)?\([^)]*[\"']php[\"']"
+    r"|Command::new\([\"']php[\"']"
+    r")",
     re.IGNORECASE,
 )
 
@@ -59,14 +69,19 @@ def check_php_independence(target_dir: Path) -> dict[str, Any]:
     if not root.is_dir():
         return {"independent": False, "findings": [{"file": str(root), "detail": "target directory missing"}]}
 
-    scan_exts = {".go", ".rs", ".sh", ".yml", ".yaml", ".json", ".toml", ".service"}
-    scan_names = {"Dockerfile", "Makefile", "Procfile", ".env", ".env.example", ".env.production", "compose.yml", "compose.yaml"}
+    scan_exts = {".go", ".rs", ".sh", ".yml", ".yaml", ".json", ".toml", ".service", ".conf", ".dockerfile"}
+    scan_names = {"Dockerfile", "Makefile", "Procfile", ".env", "compose.yml", "compose.yaml"}
     ignored_dirs = {"vendor", "target", "node_modules", ".git", ".laravel-migrate"}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in ignored_dirs)
         for fname in sorted(filenames):
             path = Path(dirpath) / fname
-            if path.suffix not in scan_exts and path.name not in scan_names:
+            if (
+                path.suffix.lower() not in scan_exts
+                and fname not in scan_names
+                and not fname.startswith(".env.")
+                and not fname.startswith("Dockerfile.")
+            ):
                 continue
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
@@ -88,9 +103,15 @@ def check_php_independence(target_dir: Path) -> dict[str, Any]:
     }
 
 
-def _run_gate(cmd: list[str], cwd: Path, *, timeout: int = 180) -> dict[str, Any]:
+def _run_gate(cmd: list[str], cwd: Path, *, timeout: int = 180, mode: str = "exit_zero") -> dict[str, Any]:
     if shutil.which(cmd[0]) is None:
         return {"command": " ".join(cmd), "status": "blocked", "reason": f"{cmd[0]} not installed"}
+    if cmd[0] in ("npm", "pnpm", "yarn", "bun") and len(cmd) >= 2 and cmd[1] == "run" and not (cwd / "node_modules").is_dir():
+        return {
+            "command": " ".join(cmd),
+            "status": "blocked",
+            "reason": "node_modules directory missing; install frontend dependencies first",
+        }
     try:
         proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, check=False, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
@@ -101,9 +122,17 @@ def _run_gate(cmd: list[str], cwd: Path, *, timeout: int = 180) -> dict[str, Any
             "stdout": (exc.stdout or "")[-2000:] if isinstance(exc.stdout, str) else "",
             "stderr": f"Gate timed out after {timeout}s",
         }
+    effective_mode = (
+        "clean_stdout"
+        if (mode == "clean_stdout" or (len(cmd) >= 2 and Path(cmd[0]).name == "gofmt" and "-l" in cmd[1:]))
+        else mode
+    )
+    status = "passed" if proc.returncode == 0 else "failed"
+    if effective_mode == "clean_stdout" and status == "passed" and (proc.stdout or "").strip():
+        status = "failed"
     return {
         "command": " ".join(cmd),
-        "status": "passed" if proc.returncode == 0 else "failed",
+        "status": status,
         "exit_code": proc.returncode,
         "stdout": proc.stdout[-2000:],
         "stderr": proc.stderr[-2000:],
@@ -131,10 +160,26 @@ def _is_allowed_gate_argv(argv: list[str], kind: str) -> bool:
 
 
 def _run_shell_or_argv_gate(cmd: list[str], cwd: Path, *, mode: str = "exit_zero") -> dict[str, Any]:
-    res = _run_gate(cmd, cwd)
-    if mode == "clean_stdout" and res["status"] == "passed" and (res.get("stdout") or "").strip():
-        res["status"] = "failed"
-    return res
+    return _run_gate(cmd, cwd, mode=mode)
+
+
+def _gate_already_covered(cmd: list[str], seen_cmds: list[str]) -> bool:
+    cmd_str = " ".join(cmd)
+    if cmd_str in seen_cmds:
+        return True
+    if cmd[:2] == ["gofmt", "-l"]:
+        return any(c.startswith("gofmt -l") for c in seen_cmds)
+    if cmd[:2] == ["go", "vet"]:
+        return any(c.startswith("go vet") for c in seen_cmds)
+    if cmd[:2] == ["go", "test"]:
+        return any(c in ("go test ./...", "go test -race ./...") for c in seen_cmds)
+    if cmd[:2] == ["cargo", "fmt"] and "--check" in cmd:
+        return any(c.startswith("cargo fmt") and "--check" in c for c in seen_cmds)
+    if cmd[:2] == ["cargo", "clippy"]:
+        return any(c.startswith("cargo clippy") for c in seen_cmds)
+    if cmd[:2] == ["cargo", "test"]:
+        return any(c in ("cargo test", "cargo test --all-targets", "cargo test --workspace") for c in seen_cmds)
+    return False
 
 
 def _matches_command_prefix(cmd_str: str, profile: dict[str, Any], kind: str) -> bool:
@@ -180,26 +225,37 @@ def run_native_quality_gates(
                 except ValueError:
                     continue
                 if _is_allowed_gate_argv(argv, kind) and _matches_command_prefix(s, profile, kind):
-                    discovered_cmds.append(s)
+                    if s not in discovered_cmds:
+                        discovered_cmds.append(s)
         except (OSError, json.JSONDecodeError):
             discovered_cmds = []
 
+    executed_cmds: list[str] = []
     if discovered_cmds:
         for cmd_str in discovered_cmds:
             argv = shlex.split(cmd_str)
             if argv:
                 gates.append(_run_gate(argv, root))
-    elif profile.get("quality_gates"):
+                executed_cmds.append(" ".join(argv))
+
+    profile_gates_added = False
+    if profile.get("quality_gates"):
         for g_spec in profile["quality_gates"]:
             cmd = list(g_spec["command"])
             if g_spec.get("fallback_command") and not ((shutil.which("gcc") or shutil.which("cc")) and os.environ.get("CGO_ENABLED") != "0"):
                 cmd = list(g_spec["fallback_command"])
-            gates.append(_run_shell_or_argv_gate(cmd, root, mode=str(g_spec.get("mode", "exit_zero"))))
-    else:
+            if _gate_already_covered(cmd, executed_cmds):
+                continue
+            gates.append(_run_gate(cmd, root, mode=str(g_spec.get("mode", "exit_zero"))))
+            executed_cmds.append(" ".join(cmd))
+            profile_gates_added = True
+    elif not discovered_cmds:
         for cmd_str in profile.get("default_validation_commands") or []:
             argv = shlex.split(str(cmd_str))
-            if argv:
+            if argv and " ".join(argv) not in executed_cmds:
                 gates.append(_run_gate(argv, root))
+                executed_cmds.append(" ".join(argv))
+                profile_gates_added = True
 
     pkg_json = root / "package.json"
     if pkg_json.is_file():
@@ -216,9 +272,24 @@ def run_native_quality_gates(
                 else ("bun" if ((root / "bun.lock").is_file() or (root / "bun.lockb").is_file()) and shutil.which("bun") else "npm")
             )
         )
+        has_node_modules = (root / "node_modules").is_dir()
         for script_name in ("types:check", "lint", "check", "test", "build"):
             if script_name in scripts:
-                gates.append(_run_gate([pm, "run", script_name], root))
+                cmd_argv = [pm, "run", script_name]
+                cmd_joined = " ".join(cmd_argv)
+                if cmd_joined in executed_cmds or f"npm run {script_name}" in executed_cmds:
+                    continue
+                if not has_node_modules:
+                    gates.append(
+                        {
+                            "command": cmd_joined,
+                            "status": "blocked",
+                            "reason": "node_modules directory missing; install frontend dependencies first",
+                        }
+                    )
+                else:
+                    gates.append(_run_gate(cmd_argv, root))
+                executed_cmds.append(cmd_joined)
 
     statuses = {g["status"] for g in gates}
     if not gates:
@@ -230,10 +301,17 @@ def run_native_quality_gates(
     else:
         overall = "passed"
 
+    if discovered_cmds and profile_gates_added:
+        gate_source = "discovered_agents_commands+target_profile"
+    elif discovered_cmds:
+        gate_source = "discovered_agents_commands"
+    else:
+        gate_source = "target_profile"
+
     return {
         "framework": profile.get("framework", f"laravel-{kind}"),
         "target_path": str(root),
-        "gate_source": "discovered_agents_commands" if discovered_cmds else "target_profile",
+        "gate_source": gate_source,
         "overall_status": overall,
         "gates": gates,
     }

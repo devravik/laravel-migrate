@@ -1,9 +1,11 @@
-"""Tests for M6 static security/SOLID scanner and Hermes native plugin wrapper."""
+"""Tests for static security/SOLID scanner and Hermes native plugin wrapper."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -100,11 +102,22 @@ class TestSecurityScannerAndHermes(unittest.TestCase):
             self.assertEqual(good["advisory_warnings"], [])
 
     def test_hermes_plugin_wrapper_registers_and_runs_tools(self) -> None:
-        self.assertTrue((REPO_ROOT / "hermes" / "plugin.yaml").is_file())
+        yaml_path = REPO_ROOT / "hermes" / "plugin.yaml"
+        self.assertTrue(yaml_path.is_file())
         ctx = _MockHermesContext()
         hermes_mod.register(ctx)
         self.assertIn("laravel_migrate_discover", ctx.registered)
         self.assertIn("laravel_migrate_audit", ctx.registered)
+
+        # Verify plugin.yaml provides_tools matches all registered tools cleanly
+        yaml_lines = yaml_path.read_text(encoding="utf-8").splitlines()
+        provided = [
+            ln.strip()[2:].strip()
+            for ln in yaml_lines
+            if ln.strip().startswith("- ")
+        ]
+        self.assertEqual(set(provided), set(ctx.registered.keys()))
+        self.assertEqual(len(provided), len(ctx.registered))
 
         with tempfile.TemporaryDirectory() as tmp:
             php_app = Path(tmp) / "demo"
@@ -116,6 +129,204 @@ class TestSecurityScannerAndHermes(unittest.TestCase):
             self.assertEqual(len(disc["php_sources"]), 1)
             aud = json.loads(hermes_mod.laravel_migrate_audit(str(php_app)))
             self.assertEqual(aud["composer_packages"], 1)
+
+    def test_hermes_verify_target_and_extended_tool_wrappers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_app = ws / "app-php"
+            go_app = ws / "app-go"
+            (php_app / "routes").mkdir(parents=True)
+            (php_app / "database" / "migrations").mkdir(parents=True)
+            (go_app / "handlers").mkdir(parents=True)
+            (go_app / "database" / "migrations").mkdir(parents=True)
+
+            (php_app / "composer.json").write_text(
+                json.dumps({"require": {"laravel/framework": "^12.0"}}), encoding="utf-8"
+            )
+            (php_app / "routes" / "api.php").write_text(
+                "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::get('/orders', [OrderController::class, 'index']);\n",
+                encoding="utf-8",
+            )
+            (go_app / "go.mod").write_text("module demo\n\ngo 1.25\n", encoding="utf-8")
+            (go_app / "handlers" / "orders.go").write_text(
+                'package handlers\n'
+                'func Health() string { return "/up" }\n'
+                'func ListOrders() string { return "SELECT * FROM orders" }\n',
+                encoding="utf-8",
+            )
+
+            audit_dir = ws / ".laravel-migrate" / "audit"
+            hermes_mod.laravel_migrate_audit(str(php_app), str(audit_dir))
+            inv_path = audit_dir / "inventory.json"
+            inv = json.loads(inv_path.read_text(encoding="utf-8"))
+            inv["tenancy_and_databases"] = {
+                "multi_tenancy": {"detected": True, "tenant_scoped_tables": ["orders"]}
+            }
+            inv_path.write_text(json.dumps(inv, indent=2), encoding="utf-8")
+
+            # Verify target runs scan_target (not missing scan_target_security) and forwards audit inventory + workspace
+            verify_res = json.loads(
+                hermes_mod.laravel_migrate_verify_target(
+                    str(go_app), "go", workspace=str(ws), audit_inventory_json=str(inv_path)
+                )
+            )
+            self.assertIn("security_scan", verify_res)
+            self.assertTrue(verify_res["security_scan"]["passed"])
+            self.assertEqual(
+                verify_res["security_scan"]["advisory_warnings"][0]["rule"],
+                "tenant_scope_missing",
+            )
+
+            # Inspect target & package advisor wrappers
+            insp = json.loads(hermes_mod.laravel_migrate_inspect_target(str(go_app), "go", workspace=str(ws)))
+            self.assertTrue(insp["exists"])
+            adv = json.loads(
+                hermes_mod.laravel_migrate_package_advisor(
+                    str(audit_dir / "packages.json"),
+                    source=str(php_app),
+                    emit_discovery_briefs=True,
+                )
+            )
+            self.assertIn("briefs", adv)
+
+            # State lifecycle actions
+            hermes_mod.laravel_migrate_state(
+                str(ws), "init", json.dumps({"source": str(php_app), "active_target": "go"})
+            )
+            hermes_mod.laravel_migrate_state(
+                str(ws), "set-target", json.dumps({"kind": "go", "path": str(go_app), "version": "0.2.0"})
+            )
+            hermes_mod.laravel_migrate_state(
+                str(ws), "update-milestone", json.dumps({"milestone": "audit", "status": "completed"})
+            )
+            hermes_mod.laravel_migrate_state(
+                str(ws),
+                "record-framework-evidence",
+                json.dumps(
+                    {
+                        "feature": "orders",
+                        "framework": "laravel-go",
+                        "framework_version": "0.2.0",
+                        "instructions": ["AGENTS.md"],
+                        "reviewed": True,
+                        "target": "go",
+                    }
+                ),
+            )
+            hermes_mod.laravel_migrate_state(
+                str(ws), "begin-feature", json.dumps({"feature": "orders", "step": "implement", "target": "go"})
+            )
+            hermes_mod.laravel_migrate_state(
+                str(ws),
+                "complete-feature",
+                json.dumps({"feature": "orders", "step": "implement", "status": "implemented", "target": "go"}),
+            )
+            fp_res = json.loads(
+                hermes_mod.laravel_migrate_state(str(ws), "record-target-fingerprint", json.dumps({"kind": "go"}))
+            )
+            self.assertEqual(fp_res["target_kind"], "go")
+            drift_res = json.loads(
+                hermes_mod.laravel_migrate_state(str(ws), "check-target-drift", json.dumps({"kind": "go"}))
+            )
+            self.assertFalse(drift_res["has_drift"])
+            scope_res = json.loads(
+                hermes_mod.laravel_migrate_state(
+                    str(ws),
+                    "propose-scope-change",
+                    json.dumps(
+                        {
+                            "kind": "new_feature",
+                            "item": "orders.export",
+                            "reason": "Needed by user",
+                            "confirm": True,
+                            "target": "go",
+                        }
+                    ),
+                )
+            )
+            self.assertEqual(scope_res["scope_changes"][0]["status"], "confirmed")
+            lock_res = json.loads(hermes_mod.laravel_migrate_state(str(ws), "lock-status", "{}"))
+            self.assertFalse(lock_res["locked"])
+
+            # Capture + 3-way spec + replay wrappers
+            contracts_dir = ws / ".laravel-migrate" / "contracts"
+            cap_res = json.loads(
+                hermes_mod.laravel_migrate_capture(
+                    mode="from-audit",
+                    audit_dir=str(audit_dir),
+                    source=str(php_app),
+                    output=str(contracts_dir),
+                )
+            )
+            self.assertGreaterEqual(len(cap_res), 1)
+            three_way_out = contracts_dir / "three-way-spec.json"
+            hermes_mod.laravel_migrate_capture(
+                mode="synth-three-way",
+                audit_dir=str(audit_dir),
+                output=str(three_way_out),
+            )
+            self.assertTrue(three_way_out.is_file())
+
+            # Database snapshot & schema compare wrappers
+            db1 = ws / "src.sqlite"
+            db2 = ws / "tgt.sqlite"
+            for dbp in (db1, db2):
+                conn = sqlite3.connect(dbp)
+                conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total TEXT)")
+                conn.commit()
+                conn.close()
+            s1 = ws / "s1.json"
+            s2 = ws / "s2.json"
+            hermes_mod.laravel_migrate_compare_database(
+                "snapshot-sqlite", json.dumps({"db": str(db1), "output": str(s1)})
+            )
+            hermes_mod.laravel_migrate_compare_database(
+                "snapshot-sqlite", json.dumps({"db": str(db2), "output": str(s2)})
+            )
+            cmp_res = json.loads(
+                hermes_mod.laravel_migrate_compare_database(
+                    "compare-schemas", json.dumps({"source": str(s1), "target": str(s2)})
+                )
+            )
+            self.assertTrue(cmp_res["compatible"])
+
+            # Deployment generate + verify wrappers
+            hermes_mod.laravel_migrate_deployment(
+                action="generate",
+                target=str(go_app),
+                kind="go",
+                app_name="demo",
+                args_json=json.dumps(
+                    {
+                        "audit_db": str(audit_dir / "database.json"),
+                        "audit_inventory": str(inv_path),
+                    }
+                ),
+            )
+            dep_ver = json.loads(
+                hermes_mod.laravel_migrate_deployment(
+                    action="verify",
+                    target=str(go_app),
+                    args_json=json.dumps({"audit_inventory": str(inv_path)}),
+                )
+            )
+            self.assertTrue(dep_ver["ready"])
+
+            # Orchestrate features wrapper
+            fi_dir = ws / ".laravel-migrate" / "framework-intelligence" / "go"
+            hermes_mod.laravel_migrate_framework_intel(str(go_app), "go", str(fi_dir), workspace=str(ws))
+            plan_dir = ws / ".laravel-migrate" / "plans" / "go"
+            hermes_mod.laravel_migrate_plan(
+                str(audit_dir), str(fi_dir), str(contracts_dir), "go", str(plan_dir), target_path=str(go_app)
+            )
+            orch = json.loads(
+                hermes_mod.laravel_migrate_orchestrate_features(
+                    workspace=str(ws),
+                    target="go",
+                    verify_command=f"{sys.executable} -c \"import sys; sys.exit(0)\"",
+                )
+            )
+            self.assertEqual(orch["status"], "verified")
 
 
 if __name__ == "__main__":

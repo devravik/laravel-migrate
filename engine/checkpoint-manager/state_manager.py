@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import contextvars
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import json
 import os
@@ -20,6 +20,33 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt  # type: ignore[import-not-found]
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
+
+_CLI_LOCK_TIMEOUT: contextvars.ContextVar[float | None] = contextvars.ContextVar("_CLI_LOCK_TIMEOUT", default=None)
+
+
+def _default_lock_timeout(override: float | None = None) -> float:
+    if override is not None:
+        return max(0.0, float(override))
+    cli_val = _CLI_LOCK_TIMEOUT.get()
+    if cli_val is not None:
+        return max(0.0, float(cli_val))
+    env_val = os.environ.get("LARAVEL_MIGRATE_LOCK_TIMEOUT", "").strip()
+    if env_val:
+        try:
+            return max(0.0, float(env_val))
+        except ValueError:
+            pass
+    return 5.0
 
 _STATE_ENGINE_DIR = Path(__file__).resolve().parent.parent
 if str(_STATE_ENGINE_DIR / "target-adapters") not in sys.path:
@@ -251,12 +278,35 @@ def compute_target_fingerprint(
     }
 
 
-def _write_target_fingerprint_unlocked(ws: Path, kind: str, target_dir: Path) -> dict[str, Any] | None:
+def _active_target_from_state(ws: Path) -> str | None:
+    state_path = ws / ".laravel-migrate" / "state.json"
+    if not state_path.is_file():
+        return None
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        val = str(data.get("active_target") or "").strip()
+        return val or None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _write_target_fingerprint_unlocked(
+    ws: Path,
+    kind: str,
+    target_dir: Path,
+    *,
+    fp_data: dict[str, Any] | None = None,
+    sync_default: bool | None = None,
+) -> dict[str, Any] | None:
     if not target_dir.is_dir() or not is_supported_target(kind, workspace=ws):
         return None
-    fp = compute_target_fingerprint(target_dir, kind, workspace=ws)
+    fp = fp_data if fp_data is not None else compute_target_fingerprint(target_dir, kind, workspace=ws)
     atomic_write_json(ws / ".laravel-migrate" / f"target-fingerprint.{kind}.json", fp)
-    atomic_write_json(ws / ".laravel-migrate" / "target-fingerprint.json", fp)
+    if sync_default is None:
+        active = _active_target_from_state(ws)
+        sync_default = (active is None) or (active == kind)
+    if sync_default:
+        atomic_write_json(ws / ".laravel-migrate" / "target-fingerprint.json", fp)
     return fp
 
 
@@ -268,18 +318,21 @@ def record_target_fingerprint(
 ) -> dict[str, Any]:
     """Record or refresh per-target and active .laravel-migrate/target-fingerprint*.json under exclusive lock."""
     ws = workspace.resolve()
+    state = load_state(ws)
+    active = str(state.get("active_target") or "").strip() or None
+    k = str(kind or active or "")
+    if not k or not is_supported_target(k, workspace=ws):
+        raise ValueError("No active supported target configured.")
+    t_info = (state.get("targets") or {}).get(k) or {}
+    t_path_raw = t_info.get("path")
+    if not t_path_raw or not Path(str(t_path_raw)).is_dir():
+        raise FileNotFoundError(f"Target directory not found for '{k}': {t_path_raw}")
+    fp = compute_target_fingerprint(Path(str(t_path_raw)), k, workspace=ws, extra_patterns=extra_patterns)
     with workspace_lock(ws, holder="target_fingerprint"):
-        state = load_state(ws)
-        k = str(kind or state.get("active_target") or "")
-        if not k or not is_supported_target(k, workspace=ws):
-            raise ValueError("No active supported target configured.")
-        t_info = (state.get("targets") or {}).get(k) or {}
-        t_path_raw = t_info.get("path")
-        if not t_path_raw or not Path(str(t_path_raw)).is_dir():
-            raise FileNotFoundError(f"Target directory not found for '{k}': {t_path_raw}")
-        fp = compute_target_fingerprint(Path(str(t_path_raw)), k, workspace=ws, extra_patterns=extra_patterns)
-        atomic_write_json(ws / ".laravel-migrate" / f"target-fingerprint.{k}.json", fp)
-        atomic_write_json(ws / ".laravel-migrate" / "target-fingerprint.json", fp)
+        cur_state = load_state(ws)
+        cur_active = str(cur_state.get("active_target") or "").strip() or None
+        sync_default = (cur_active is None) or (cur_active == k)
+        _write_target_fingerprint_unlocked(ws, k, Path(str(t_path_raw)), fp_data=fp, sync_default=sync_default)
         return fp
 
 
@@ -379,6 +432,25 @@ class StateLockError(RuntimeError):
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            process_query_limited = 0x1000
+            still_active = 259
+            handle = kernel32.OpenProcess(process_query_limited, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == still_active
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            pass
     try:
         os.kill(pid, 0)
         return True
@@ -386,6 +458,31 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    except OSError:
+        return False
+
+
+def _acquire_file_lock_nb(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise BlockingIOError(str(exc)) from exc
+        return
+    raise RuntimeError("No supported file locking backend available on this platform.")
+
+
+def _release_file_lock(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
 
 def inspect_workspace_lock(workspace: Path) -> dict[str, Any]:
@@ -405,8 +502,8 @@ def inspect_workspace_lock(workspace: Path) -> dict[str, Any]:
         fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                _acquire_file_lock_nb(fd)
+                _release_file_lock(fd)
             except BlockingIOError:
                 locked = True
         finally:
@@ -420,7 +517,7 @@ def inspect_workspace_lock(workspace: Path) -> dict[str, Any]:
 
 
 @contextmanager
-def workspace_lock(workspace: Path, holder: str = "agent", timeout_seconds: float = 5.0):
+def workspace_lock(workspace: Path, holder: str = "agent", timeout_seconds: float | None = None):
     """Advisory non-blocking-with-timeout exclusive lock guarding concurrent .laravel-migrate state mutations."""
     ws = workspace.resolve()
     mig = ws / ".laravel-migrate"
@@ -429,13 +526,14 @@ def workspace_lock(workspace: Path, holder: str = "agent", timeout_seconds: floa
     meta_file = mig / "progress" / "lock.json"
     meta_file.parent.mkdir(parents=True, exist_ok=True)
 
+    resolved_timeout = _default_lock_timeout(timeout_seconds)
     fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
-    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    deadline = time.monotonic() + resolved_timeout
     acquired = False
     try:
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _acquire_file_lock_nb(fd)
                 acquired = True
                 break
             except BlockingIOError:
@@ -458,7 +556,7 @@ def workspace_lock(workspace: Path, holder: str = "agent", timeout_seconds: floa
             except OSError:
                 pass
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                _release_file_lock(fd)
             except OSError:
                 pass
         os.close(fd)
@@ -474,11 +572,41 @@ def _mutate_state_unlocked(ws: Path, mutator: Any) -> dict[str, Any]:
     return state
 
 
-def save_state_locked(workspace: Path, mutator: Any, *, holder: str = "state_mutator", timeout_seconds: float = 5.0) -> dict[str, Any]:
+def save_state_locked(
+    workspace: Path,
+    mutator: Any,
+    *,
+    holder: str = "state_mutator",
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
     """Mutate .laravel-migrate/state.json safely under exclusive lock with monotonic state_revision."""
     ws = workspace.resolve()
     with workspace_lock(ws, holder=holder, timeout_seconds=timeout_seconds):
         return _mutate_state_unlocked(ws, mutator)
+
+
+def _sync_top_level_in_flight(st: dict[str, Any]) -> None:
+    in_flight_map = st.get("in_flight_checkpoints")
+    if not isinstance(in_flight_map, dict):
+        st["in_flight_checkpoint"] = None
+        return
+    act = str(st.get("active_target") or "").strip()
+    if act and isinstance(in_flight_map.get(act), dict):
+        st["in_flight_checkpoint"] = dict(in_flight_map[act])
+        return
+    for val in in_flight_map.values():
+        if isinstance(val, dict):
+            st["in_flight_checkpoint"] = dict(val)
+            return
+    st["in_flight_checkpoint"] = None
+
+
+def _append_journal_unlocked(journal_path: Path, event: dict[str, Any]) -> None:
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    with journal_path.open("a", encoding="utf-8") as jf:
+        jf.write(json.dumps(event) + "\n")
+        jf.flush()
+        os.fsync(jf.fileno())
 
 
 def begin_feature_checkpoint(
@@ -489,7 +617,7 @@ def begin_feature_checkpoint(
     *,
     target: str | None = None,
 ) -> dict[str, Any]:
-    """M44: Record start of a migration step atomically with crash-recovery journal entry."""
+    """Record start of a migration step atomically with crash-recovery journal entry."""
     ws = workspace.resolve()
     journal_path = ws / ".laravel-migrate" / "progress" / "journal.jsonl"
     now = utc_now()
@@ -498,13 +626,17 @@ def begin_feature_checkpoint(
     def _mutate(st: dict[str, Any]) -> None:
         tgt = str(target or st.get("active_target") or "default")
         resolved_target[:] = [tgt]
-        entry = {
+        prev_tgt = ((st.get("features_by_target") or {}).get(tgt) or {}).get(feature_id) or {}
+        fw_ev = prev_tgt.get("framework_evidence") or ((st.get("framework_evidence_by_target") or {}).get(tgt) or {}).get(feature_id)
+        entry: dict[str, Any] = {
             "status": "in_progress",
             "target": tgt if tgt != "default" else None,
             "notes": f"In progress: {step_name}",
             "updated_at": now,
         }
-        st.setdefault("features", {})[feature_id] = entry
+        if isinstance(fw_ev, dict) and fw_ev:
+            entry["framework_evidence"] = dict(fw_ev)
+        st.setdefault("features", {})[feature_id] = dict(entry)
         st.setdefault("features_by_target", {}).setdefault(tgt, {})[feature_id] = dict(entry)
         ckpt = {
             "feature_id": feature_id,
@@ -513,20 +645,38 @@ def begin_feature_checkpoint(
             "started_at": now,
             "pid": os.getpid(),
         }
-        st["in_flight_checkpoint"] = ckpt
+        st.setdefault("in_flight_checkpoints", {})[tgt] = dict(ckpt)
         st.setdefault("in_flight_by_target", {})[tgt] = dict(ckpt)
+        act_t_name = str(st.get("active_target") or "default")
+        if tgt == act_t_name or not isinstance(st.get("in_flight_checkpoint"), dict):
+            st["in_flight_checkpoint"] = dict(ckpt)
 
     with workspace_lock(ws, holder=holder):
         st = _mutate_state_unlocked(ws, _mutate)
-        act_t = str(resolved_target[0] if resolved_target and resolved_target[0] != "default" else (st.get("active_target") or ""))
-        t_path_raw = ((st.get("targets") or {}).get(act_t) or {}).get("path") if act_t else None
-        if t_path_raw:
-            _write_target_fingerprint_unlocked(ws, act_t, Path(str(t_path_raw)))
-    journal_path.parent.mkdir(parents=True, exist_ok=True)
-    with journal_path.open("a", encoding="utf-8") as jf:
-        jf.write(json.dumps({"event": "begin", "target": resolved_target[0] if resolved_target else None, "feature_id": feature_id, "step": step_name, "ts": now}) + "\n")
-        jf.flush()
-        os.fsync(jf.fileno())
+        _append_journal_unlocked(
+            journal_path,
+            {
+                "event": "begin",
+                "target": resolved_target[0] if resolved_target else None,
+                "feature_id": feature_id,
+                "step": step_name,
+                "ts": now,
+            },
+        )
+
+    act_t = str(resolved_target[0] if resolved_target and resolved_target[0] != "default" else (st.get("active_target") or ""))
+    t_path_raw = ((st.get("targets") or {}).get(act_t) or {}).get("path") if act_t else None
+    if t_path_raw and Path(str(t_path_raw)).is_dir() and is_supported_target(act_t, workspace=ws):
+        fp = compute_target_fingerprint(Path(str(t_path_raw)), act_t, workspace=ws)
+        with workspace_lock(ws, holder=f"{holder}_fingerprint"):
+            cur_active = _active_target_from_state(ws)
+            _write_target_fingerprint_unlocked(
+                ws,
+                act_t,
+                Path(str(t_path_raw)),
+                fp_data=fp,
+                sync_default=(cur_active is None or cur_active == act_t),
+            )
     return st
 
 
@@ -540,7 +690,7 @@ def complete_feature_checkpoint(
     holder: str = "migrate",
     target: str | None = None,
 ) -> dict[str, Any]:
-    """M44: Complete an in-flight checkpoint atomically and clear crash recovery pointer."""
+    """Complete an in-flight checkpoint atomically and clear crash recovery pointer."""
     ws = workspace.resolve()
     journal_path = ws / ".laravel-migrate" / "progress" / "journal.jsonl"
     now = utc_now()
@@ -548,58 +698,202 @@ def complete_feature_checkpoint(
 
     def _mutate(st: dict[str, Any]) -> None:
         tgt = str(target or st.get("active_target") or "default")
+        expected_tgt = tgt if tgt != "default" else None
         resolved_target[:] = [tgt]
         prev_tgt = ((st.get("features_by_target") or {}).get(tgt) or {}).get(feature_id) or {}
+        fw_ev = prev_tgt.get("framework_evidence") or ((st.get("framework_evidence_by_target") or {}).get(tgt) or {}).get(feature_id)
         entry: dict[str, Any] = {
             "status": status,
-            "target": tgt if tgt != "default" else None,
+            "target": expected_tgt,
             "notes": notes or f"Completed step: {step_name}",
             "updated_at": now,
         }
-        if prev_tgt.get("framework_evidence"):
-            entry["framework_evidence"] = prev_tgt["framework_evidence"]
-        st.setdefault("features", {})[feature_id] = entry
+        if isinstance(fw_ev, dict) and fw_ev:
+            entry["framework_evidence"] = dict(fw_ev)
+        st.setdefault("features", {})[feature_id] = dict(entry)
         st.setdefault("features_by_target", {}).setdefault(tgt, {})[feature_id] = dict(entry)
-        if isinstance(st.get("in_flight_checkpoint"), dict) and st["in_flight_checkpoint"].get("feature_id") == feature_id:
-            st["in_flight_checkpoint"] = None
-        if isinstance((st.get("in_flight_by_target") or {}).get(tgt), dict) and st["in_flight_by_target"][tgt].get("feature_id") == feature_id:
-            st["in_flight_by_target"][tgt] = None
+
+        in_flight_map = st.get("in_flight_checkpoints")
+        if isinstance(in_flight_map, dict):
+            cur_tgt_ckpt = in_flight_map.get(tgt)
+            if (
+                isinstance(cur_tgt_ckpt, dict)
+                and cur_tgt_ckpt.get("feature_id") == feature_id
+                and cur_tgt_ckpt.get("target") in (None, expected_tgt)
+            ):
+                in_flight_map.pop(tgt, None)
+
+        legacy_map = st.get("in_flight_by_target")
+        if isinstance(legacy_map, dict):
+            cur_legacy = legacy_map.get(tgt)
+            if (
+                isinstance(cur_legacy, dict)
+                and cur_legacy.get("feature_id") == feature_id
+                and cur_legacy.get("target") in (None, expected_tgt)
+            ):
+                legacy_map[tgt] = None
+
+        top_ckpt = st.get("in_flight_checkpoint")
+        if (
+            isinstance(top_ckpt, dict)
+            and top_ckpt.get("feature_id") == feature_id
+            and top_ckpt.get("target") in (None, expected_tgt)
+        ):
+            _sync_top_level_in_flight(st)
 
     with workspace_lock(ws, holder=holder):
         st = _mutate_state_unlocked(ws, _mutate)
-        act_t = str(resolved_target[0] if resolved_target and resolved_target[0] != "default" else (st.get("active_target") or ""))
-        t_path_raw = ((st.get("targets") or {}).get(act_t) or {}).get("path") if act_t else None
-        if t_path_raw:
-            _write_target_fingerprint_unlocked(ws, act_t, Path(str(t_path_raw)))
-    journal_path.parent.mkdir(parents=True, exist_ok=True)
-    with journal_path.open("a", encoding="utf-8") as jf:
-        jf.write(json.dumps({"event": "complete", "target": resolved_target[0] if resolved_target else None, "feature_id": feature_id, "step": step_name, "status": status, "ts": now}) + "\n")
-        jf.flush()
-        os.fsync(jf.fileno())
+        _append_journal_unlocked(
+            journal_path,
+            {
+                "event": "complete",
+                "target": resolved_target[0] if resolved_target else None,
+                "feature_id": feature_id,
+                "step": step_name,
+                "status": status,
+                "ts": now,
+            },
+        )
+
+    act_t = str(resolved_target[0] if resolved_target and resolved_target[0] != "default" else (st.get("active_target") or ""))
+    t_path_raw = ((st.get("targets") or {}).get(act_t) or {}).get("path") if act_t else None
+    if t_path_raw and Path(str(t_path_raw)).is_dir() and is_supported_target(act_t, workspace=ws):
+        fp = compute_target_fingerprint(Path(str(t_path_raw)), act_t, workspace=ws)
+        with workspace_lock(ws, holder=f"{holder}_fingerprint"):
+            cur_active = _active_target_from_state(ws)
+            _write_target_fingerprint_unlocked(
+                ws,
+                act_t,
+                Path(str(t_path_raw)),
+                fp_data=fp,
+                sync_default=(cur_active is None or cur_active == act_t),
+            )
     return st
 
 
+def _read_journal_latest(journal_path: Path) -> tuple[dict[tuple[str, str], dict[str, Any]], int]:
+    latest: dict[tuple[str, str], dict[str, Any]] = {}
+    entries_read = 0
+    if not journal_path.is_file():
+        return latest, entries_read
+    try:
+        lines = journal_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return latest, entries_read
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            ev = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        fid = str(ev.get("feature_id") or "").strip()
+        event = str(ev.get("event") or "").strip()
+        if not fid or event not in ("begin", "complete"):
+            continue
+        tgt = str(ev.get("target") or "default").strip() or "default"
+        latest[(tgt, fid)] = ev
+        entries_read += 1
+    return latest, entries_read
+
+
 def resume_from_crash(workspace: Path, *, target: str | None = None) -> dict[str, Any]:
-    """M44/M51: Recover from an interrupted migration inside exclusive lock, enforcing fail-closed source & target drift checks."""
+    """Recover from an interrupted migration inside exclusive lock, enforcing fail-closed source & target drift checks."""
     ws = workspace.resolve()
     mig = ws / ".laravel-migrate"
+    journal_path = mig / "progress" / "journal.jsonl"
 
     cleaned_tmp: list[str] = []
+    journal_reconciled: list[dict[str, Any]] = []
+    journal_latest, journal_entries_read = _read_journal_latest(journal_path)
 
-    def _clear_inflight(st: dict[str, Any]) -> None:
+    def _reconcile_and_resume(st: dict[str, Any]) -> None:
         st["last_resumed_at"] = utc_now()
+        f_by_t = st.setdefault("features_by_target", {})
+        f_top = st.setdefault("features", {})
+        in_flight_map = st.setdefault("in_flight_checkpoints", {})
+        legacy_in_flight = st.setdefault("in_flight_by_target", {})
+        fw_by_t = st.get("framework_evidence_by_target") or {}
+
+        for (tgt, fid), ev in journal_latest.items():
+            expected_tgt = tgt if tgt != "default" else None
+            tgt_feats = f_by_t.setdefault(tgt, {})
+            cur_rec = tgt_feats.get(fid) if isinstance(tgt_feats.get(fid), dict) else None
+            cur_status = str(cur_rec.get("status") or "") if cur_rec else ""
+            ev_kind = ev.get("event")
+            fw_ev = (cur_rec or {}).get("framework_evidence") or (fw_by_t.get(tgt) or {}).get(fid)
+
+            if ev_kind == "complete":
+                target_status = str(ev.get("status") or "implemented")
+                if cur_rec is None or cur_status in ("", "planned", "in_progress"):
+                    new_rec: dict[str, Any] = {
+                        "status": target_status,
+                        "target": expected_tgt,
+                        "notes": f"Reconciled from journal: {ev.get('step') or 'complete'}",
+                        "updated_at": str(ev.get("ts") or utc_now()),
+                    }
+                    if isinstance(fw_ev, dict) and fw_ev:
+                        new_rec["framework_evidence"] = dict(fw_ev)
+                    tgt_feats[fid] = dict(new_rec)
+                    if fid not in f_top or (isinstance(f_top.get(fid), dict) and f_top[fid].get("target") in (None, expected_tgt)):
+                        f_top[fid] = dict(new_rec)
+                    if isinstance(in_flight_map.get(tgt), dict) and in_flight_map[tgt].get("feature_id") == fid:
+                        in_flight_map.pop(tgt, None)
+                    if isinstance(legacy_in_flight.get(tgt), dict) and legacy_in_flight[tgt].get("feature_id") == fid:
+                        legacy_in_flight[tgt] = None
+                    journal_reconciled.append({"target": tgt, "feature_id": fid, "event": "complete", "status": target_status})
+            elif ev_kind == "begin":
+                if cur_rec is None or cur_status in ("", "planned"):
+                    step = str(ev.get("step") or "implement")
+                    ts = str(ev.get("ts") or utc_now())
+                    new_rec = {
+                        "status": "in_progress",
+                        "target": expected_tgt,
+                        "notes": f"Reconciled in_progress from journal: {step}",
+                        "updated_at": ts,
+                    }
+                    if isinstance(fw_ev, dict) and fw_ev:
+                        new_rec["framework_evidence"] = dict(fw_ev)
+                    tgt_feats[fid] = dict(new_rec)
+                    if fid not in f_top or (isinstance(f_top.get(fid), dict) and f_top[fid].get("target") in (None, expected_tgt)):
+                        f_top[fid] = dict(new_rec)
+                    if not isinstance(in_flight_map.get(tgt), dict):
+                        ckpt = {
+                            "feature_id": fid,
+                            "target": expected_tgt,
+                            "step": step,
+                            "started_at": ts,
+                            "pid": 0,
+                        }
+                        in_flight_map[tgt] = dict(ckpt)
+                        legacy_in_flight[tgt] = dict(ckpt)
+                    journal_reconciled.append({"target": tgt, "feature_id": fid, "event": "begin", "status": "in_progress"})
+
+        _sync_top_level_in_flight(st)
 
     with workspace_lock(ws, holder="crash_recovery") as lock_ctx:
-        for p in sorted(mig.glob(".state.json.*")):
-            if p.is_file():
-                try:
-                    p.unlink()
-                    cleaned_tmp.append(p.name)
-                except OSError:
-                    pass
+        tmp_candidates: list[Path] = []
+        for pat in (".state.json.*", ".source-fingerprint.json.*", ".target-fingerprint*.json.*"):
+            tmp_candidates.extend(sorted(mig.glob(pat)))
+        ver_dir = mig / "verification"
+        if ver_dir.is_dir():
+            tmp_candidates.extend(sorted(ver_dir.rglob(".*.json.*")))
+        seen_tmp: set[Path] = set()
+        for p in tmp_candidates:
+            if p in seen_tmp or not p.is_file():
+                continue
+            seen_tmp.add(p)
+            try:
+                p.unlink()
+                cleaned_tmp.append(p.relative_to(mig).as_posix())
+            except OSError:
+                pass
 
         stale_lock_cleared = bool(lock_ctx.get("stale_lock_cleared")) if isinstance(lock_ctx, dict) else False
-        state = _mutate_state_unlocked(ws, _clear_inflight)
+        state = _mutate_state_unlocked(ws, _reconcile_and_resume)
         active_target = target or state.get("active_target")
         features_by_tgt = (state.get("features_by_target") or {}).get(str(active_target)) if active_target else None
         if isinstance(features_by_tgt, dict) and features_by_tgt:
@@ -628,11 +922,18 @@ def resume_from_crash(workspace: Path, *, target: str | None = None) -> dict[str
         all_ids = plan_order + [fid for fid in sorted(features) if fid not in plan_order]
         completed = [fid for fid in all_ids if (features.get(fid) or {}).get("status") in ("implemented", "verified")]
         interrupted = [fid for fid in all_ids if (features.get(fid) or {}).get("status") == "in_progress"]
-        in_flight = (
-            ((state.get("in_flight_by_target") or {}).get(str(active_target)))
-            if active_target
-            else None
-        ) or state.get("in_flight_checkpoint")
+        in_flight: dict[str, Any] | None = None
+        if active_target:
+            tgt_key = str(active_target)
+            cand_ckpt = (state.get("in_flight_checkpoints") or {}).get(tgt_key) or (state.get("in_flight_by_target") or {}).get(tgt_key)
+            if isinstance(cand_ckpt, dict):
+                in_flight = cand_ckpt
+            else:
+                top_ckpt = state.get("in_flight_checkpoint")
+                if isinstance(top_ckpt, dict) and top_ckpt.get("target") in (None, tgt_key):
+                    in_flight = top_ckpt
+        else:
+            in_flight = state.get("in_flight_checkpoint")
         if (
             isinstance(in_flight, dict)
             and in_flight.get("feature_id")
@@ -643,8 +944,8 @@ def resume_from_crash(workspace: Path, *, target: str | None = None) -> dict[str
             interrupted.insert(0, str(in_flight["feature_id"]))
         pending = [fid for fid in all_ids if fid not in completed and fid not in interrupted]
 
-        drift = check_source_drift(ws, fail_closed=True)
-        target_drift = check_target_drift(ws, kind=str(active_target) if active_target else None, fail_closed=True)
+    drift = check_source_drift(ws, fail_closed=True)
+    target_drift = check_target_drift(ws, kind=str(active_target) if active_target else None, fail_closed=True)
 
     source_drifted = bool(drift.get("has_drift", True))
     target_drifted = bool(target_drift.get("has_drift", False))
@@ -652,6 +953,8 @@ def resume_from_crash(workspace: Path, *, target: str | None = None) -> dict[str
         "resumable": (not source_drifted) and (not target_drifted),
         "cleaned_temp_files": cleaned_tmp,
         "stale_lock_cleared": stale_lock_cleared,
+        "journal_entries_read": journal_entries_read,
+        "journal_reconciled": journal_reconciled,
         "completed_features": completed,
         "interrupted_features": interrupted,
         "pending_features": pending,
@@ -663,13 +966,27 @@ def resume_from_crash(workspace: Path, *, target: str | None = None) -> dict[str
     }
 
 
+def _is_excluded_source_file(source_dir: Path, rel: str) -> bool:
+    parts = Path(rel).parts
+    if any(part in (".git", "vendor", "node_modules") for part in parts):
+        return True
+    if len(parts) >= 2 and parts[0] == "public" and parts[1] == "build":
+        return True
+    probe = source_dir
+    for part in parts:
+        probe = probe / part
+        if probe.is_symlink():
+            return True
+    return False
+
+
 def compute_source_fingerprint(
     source_dir: Path,
     *,
     workspace: Path | None = None,
     extra_patterns: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
-    """Compute SHA-256 fingerprint of key Laravel PHP source files (M67: configurable & inventory-derived)."""
+    """Compute SHA-256 fingerprint of key Laravel PHP source files (configurable & inventory-derived)."""
     if not source_dir.is_dir():
         raise FileNotFoundError(f"Source directory does not exist: {source_dir}")
     files: dict[str, str] = {}
@@ -683,7 +1000,7 @@ def compute_source_fingerprint(
         for file_path in sorted(source_dir.glob(pattern)):
             if file_path.is_file():
                 rel = file_path.relative_to(source_dir).as_posix()
-                if rel in files or any(part in (".git", "vendor", "node_modules") for part in Path(rel).parts):
+                if rel in files or _is_excluded_source_file(source_dir, rel):
                     continue
                 digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
                 files[rel] = digest
@@ -715,7 +1032,7 @@ def init_workspace(
     rust_target: Path | None = None,
     active_target: str | None = None,
 ) -> dict[str, Any]:
-    """Initialize .laravel-migrate/ directory tree, state.json, and source fingerprint."""
+    """Initialize .laravel-migrate/ directory tree, state.json, and source/target fingerprints."""
     ws = workspace.resolve()
     mig_dir = ws / ".laravel-migrate"
     for sub in STATE_SUBDIRS:
@@ -778,21 +1095,37 @@ def init_workspace(
             "scope_changes": existing.get("scope_changes", []),
             "features": existing.get("features", {}),
             "features_by_target": existing.get("features_by_target", {}),
+            "in_flight_checkpoint": existing.get("in_flight_checkpoint"),
+            "in_flight_checkpoints": existing.get("in_flight_checkpoints", {}),
+            "in_flight_by_target": existing.get("in_flight_by_target", {}),
             "framework_evidence": existing.get("framework_evidence", {}),
             "framework_evidence_by_target": existing.get("framework_evidence_by_target", {}),
         }
 
         atomic_write_json(state_path, state)
 
-        if source_path and source_path.is_dir():
-            fp = compute_source_fingerprint(source_path, workspace=ws)
-            atomic_write_json(mig_dir / "source-fingerprint.json", fp)
+    # Compute expensive SHA-256 fingerprints outside workspace_lock
+    source_fp: dict[str, Any] | None = None
+    if source_path and source_path.is_dir():
+        source_fp = compute_source_fingerprint(source_path, workspace=ws)
 
-        for t_kind, t_meta in (state.get("targets") or {}).items():
-            if t_kind and is_supported_target(str(t_kind), workspace=ws) and isinstance(t_meta, dict) and t_meta.get("path"):
-                _write_target_fingerprint_unlocked(ws, str(t_kind), Path(str(t_meta["path"])))
+    target_fps: dict[str, tuple[Path, dict[str, Any]]] = {}
+    for t_kind, t_meta in (state.get("targets") or {}).items():
+        if t_kind and is_supported_target(str(t_kind), workspace=ws) and isinstance(t_meta, dict) and t_meta.get("path"):
+            t_dir = Path(str(t_meta["path"]))
+            if t_dir.is_dir():
+                target_fps[str(t_kind)] = (t_dir, compute_target_fingerprint(t_dir, str(t_kind), workspace=ws))
 
-        return state
+    if source_fp is not None or target_fps:
+        with workspace_lock(ws, holder="init_workspace_fingerprints"):
+            if source_fp is not None:
+                atomic_write_json(mig_dir / "source-fingerprint.json", source_fp)
+            cur_active = _active_target_from_state(ws)
+            for t_kind, (t_dir, t_fp) in target_fps.items():
+                sync_default = (cur_active is None) or (cur_active == t_kind)
+                _write_target_fingerprint_unlocked(ws, t_kind, t_dir, fp_data=t_fp, sync_default=sync_default)
+
+    return state
 
 
 def update_target(
@@ -816,9 +1149,11 @@ def update_target(
         }
         state["active_target"] = kind
 
+    target_fp = compute_target_fingerprint(resolved_tgt, kind, workspace=ws) if resolved_tgt.is_dir() else None
     with workspace_lock(ws, holder="update_target"):
         state = _mutate_state_unlocked(ws, _mut)
-        _write_target_fingerprint_unlocked(ws, kind, resolved_tgt)
+        if target_fp is not None:
+            _write_target_fingerprint_unlocked(ws, kind, resolved_tgt, fp_data=target_fp, sync_default=True)
         return state
 
 
@@ -1417,7 +1752,7 @@ def register_probe_test_manifest(
     *,
     output_path: Path | None = None,
 ) -> Path:
-    """M52: Register a trusted test-ID -> boundary-checks mapping inside .laravel-migrate/verification/."""
+    """Register a trusted test-ID -> boundary-checks mapping inside .laravel-migrate/verification/."""
     ws = workspace.resolve()
     ver_dir = (ws / ".laravel-migrate" / "verification").resolve()
     dest = output_path if output_path is not None else (ver_dir / "test-manifest.json")
@@ -1426,10 +1761,11 @@ def register_probe_test_manifest(
     dest_resolved = dest.resolve()
     if dest_resolved.parent != ver_dir and ver_dir not in dest_resolved.parents:
         raise ValueError(f"Test manifest must reside inside .laravel-migrate/verification: {dest}")
-    atomic_write_json(
-        dest_resolved,
-        {"schema_version": 1, "boundaries": boundaries_manifest},
-    )
+    with workspace_lock(ws, holder="register_probe_manifest"):
+        atomic_write_json(
+            dest_resolved,
+            {"schema_version": 1, "boundaries": boundaries_manifest},
+        )
     return dest_resolved
 
 
@@ -1461,9 +1797,16 @@ def _load_probe_test_manifest(
     return {}
 
 
+def _normalize_exe_name(cmd_token: str) -> str:
+    name = Path(cmd_token).name.lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name
+
+
 def _detect_and_prepare_probe_command(command: list[str]) -> tuple[list[str], str, Path | None, str]:
     """Rewrite known test runner invocations to emit tamper-resistant non-stdout reports; reject fake print scripts."""
-    exe = Path(command[0]).name
+    exe = _normalize_exe_name(command[0])
     if exe.startswith("python"):
         # Direct `.py` test file
         if len(command) >= 2 and not command[1].startswith("-") and command[1].endswith(".py"):
@@ -1500,7 +1843,16 @@ def _detect_and_prepare_probe_command(command: list[str]) -> tuple[list[str], st
         os.close(fd)
         return (list(command) + [f"--junitxml={rep}"], "pytest", Path(rep), "")
 
-    if exe == "phpunit" or (exe == "php" and len(command) >= 3 and command[1].endswith("artisan") and command[2] == "test"):
+    if exe == "pest" or (exe == "php" and len(command) >= 2 and _normalize_exe_name(command[1]) == "pest"):
+        fd, rep = tempfile.mkstemp(prefix=".lm-probe-pest-", suffix=".xml")
+        os.close(fd)
+        return (list(command) + [f"--log-junit={rep}"], "pest", Path(rep), "")
+
+    if (
+        exe == "phpunit"
+        or (exe == "php" and len(command) >= 2 and _normalize_exe_name(command[1]) == "phpunit")
+        or (exe == "php" and len(command) >= 3 and _normalize_exe_name(command[1]) == "artisan" and command[2] == "test")
+    ):
         fd, rep = tempfile.mkstemp(prefix=".lm-probe-phpunit-", suffix=".xml")
         os.close(fd)
         return (list(command) + [f"--log-junit={rep}"], "phpunit", Path(rep), "")
@@ -1553,7 +1905,7 @@ def _collect_structured_probe_results(
             "test_cases": cases,
         }
 
-    if runner_kind in ("pytest", "phpunit") and report_path is not None and report_path.is_file():
+    if runner_kind in ("pytest", "phpunit", "pest") and report_path is not None and report_path.is_file():
         try:
             tree = ET.parse(report_path)
             root = tree.getroot()
@@ -1816,6 +2168,32 @@ def _workspace_fingerprints(ws: Path, active_target: str | None) -> tuple[str, s
     return audit_sha, source_sha, plan_sha
 
 
+def _terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
+    if os.name == "nt":
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return
+    killpg = getattr(os, "killpg", None)
+    getpgid = getattr(os, "getpgid", None)
+    sigkill = getattr(signal, "SIGKILL", None)
+    if killpg is not None and getpgid is not None and sigkill is not None:
+        try:
+            killpg(getpgid(proc.pid), sigkill)
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def execute_state_probe(
     workspace: Path,
     boundary_id: str,
@@ -1846,12 +2224,13 @@ def execute_state_probe(
     ws = workspace.resolve()
     mig = ws / ".laravel-migrate"
     state = load_state(ws)
-    active_target = str(target or state.get("active_target") or "go")
+    state_active_target = str(state.get("active_target") or "").strip() or None
+    active_target = str(target or state_active_target or "go")
     audit_sha, source_sha, plan_sha = _workspace_fingerprints(ws, active_target)
 
     slug = boundary_id.replace(".", "-")
     default_name = f"{slug}-rollback.json" if is_rollback else f"{slug}-evidence.json"
-    default_rel_dir = Path(active_target) if target else Path(".")
+    default_rel_dir = Path(active_target) if (target or state_active_target) else Path(".")
     target_out = output_path if output_path is not None else (mig / "verification" / default_rel_dir / default_name)
     if not target_out.is_absolute():
         target_out = ws / target_out
@@ -1883,22 +2262,35 @@ def execute_state_probe(
         probe_env["_LM_PROBE_ARGS"] = json.dumps(meta["args"])
 
     probe_cwd = ws
-    t_meta = (state.get("targets") or {}).get(active_target)
-    if isinstance(t_meta, dict) and t_meta.get("path"):
-        t_dir = Path(str(t_meta["path"]))
-        if t_dir.is_dir() and runner_kind in ("go-test-json", "cargo-test"):
-            probe_cwd = t_dir
+    if runner_kind in ("phpunit", "pest"):
+        src_path_raw = (state.get("source") or {}).get("path")
+        if src_path_raw:
+            src_dir = Path(str(src_path_raw))
+            if src_dir.is_dir():
+                probe_cwd = src_dir
+    elif runner_kind in ("go-test-json", "cargo-test"):
+        t_meta = (state.get("targets") or {}).get(active_target)
+        if isinstance(t_meta, dict) and t_meta.get("path"):
+            t_dir = Path(str(t_meta["path"]))
+            if t_dir.is_dir():
+                probe_cwd = t_dir
+
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(probe_cwd),
+        "env": probe_env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "nt":
+        create_new_pg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if create_new_pg:
+            popen_kwargs["creationflags"] = create_new_pg
+    else:
+        popen_kwargs["start_new_session"] = True
 
     try:
-        proc = subprocess.Popen(
-            actual_cmd,
-            cwd=str(probe_cwd),
-            env=probe_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
+        proc = subprocess.Popen(actual_cmd, **popen_kwargs)
         try:
             out, err = proc.communicate(timeout=bound_timeout)
             stdout_raw = (out or "")[:max_bytes]
@@ -1906,10 +2298,7 @@ def execute_state_probe(
             exit_code = int(proc.returncode)
         except subprocess.TimeoutExpired:
             timed_out = True
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except OSError:
-                proc.kill()
+            _terminate_process_tree(proc)
             out, err = proc.communicate()
             stdout_raw = (out or "")[:max_bytes]
             stderr_raw = f"Probe timed out after {bound_timeout}s\n{(err or '')}"[:max_bytes]
@@ -1973,7 +2362,8 @@ def execute_state_probe(
         "stdout_tail": stdout_raw[-1000:],
         "stderr_tail": stderr_raw[-1000:],
     }
-    atomic_write_json(target_out, payload)
+    with workspace_lock(ws, holder="state_probe_result"):
+        atomic_write_json(target_out, payload)
     return {"artifact": target_out.relative_to(ws).as_posix(), "payload": payload}
 
 
@@ -2036,17 +2426,18 @@ def import_state_evidence(
     imp_dir.mkdir(parents=True, exist_ok=True)
     fname = Path(dest_name or src.name).name
     dest = imp_dir / fname
-    atomic_write_json(dest, imported_payload)
-    _validate_evidence_artifact(
-        ws,
-        dest,
-        expected_boundary_id=boundary_id,
-        expected_target=active_target,
-        expected_audit_sha=audit_sha,
-        expected_source_fp_sha=source_sha,
-        expected_plan_sha=plan_sha,
-        is_rollback=bool(imported_payload.get("rollback_tested") is True),
-    )
+    with workspace_lock(ws, holder="import_evidence"):
+        atomic_write_json(dest, imported_payload)
+        _validate_evidence_artifact(
+            ws,
+            dest,
+            expected_boundary_id=boundary_id,
+            expected_target=active_target,
+            expected_audit_sha=audit_sha,
+            expected_source_fp_sha=source_sha,
+            expected_plan_sha=plan_sha,
+            is_rollback=bool(imported_payload.get("rollback_tested") is True),
+        )
     return {"artifact": dest.relative_to(ws).as_posix(), "external_sha256": ext_sha}
 
 
@@ -2071,107 +2462,108 @@ def record_state_verification(
     *,
     target: str | None = None,
 ) -> dict[str, Any]:
-    """Record M37.3/M37.4 strict evidence-backed state boundary verification & rollback recovery contract."""
+    """Record strict evidence-backed state boundary verification & rollback recovery contract under workspace lock."""
     if strategy_selected not in ROLLBACK_CONTRACTS:
         raise ValueError(f"Unsupported strategy '{strategy_selected}'")
     ws = workspace.resolve()
     mig = ws / ".laravel-migrate"
-    inv_path = mig / "audit" / "inventory.json"
-    if not inv_path.is_file():
-        raise ValueError("Cannot verify state boundary before audit/inventory.json exists.")
-    inv_data = json.loads(inv_path.read_text(encoding="utf-8"))
-    audited_boundaries = {
-        str(b.get("boundary_id")): b
-        for b in (inv_data.get("state_compatibility") or [])
-        if isinstance(b, dict) and b.get("boundary_id")
-    }
-    if boundary_id not in audited_boundaries:
-        raise ValueError(f"Unknown boundary_id '{boundary_id}' not present in current audit/inventory.json")
 
-    state = load_state(ws)
-    active_target = target or state.get("active_target")
-    active_target_str = str(active_target) if active_target else None
-    planned_strategy: str | None = None
-    if active_target_str:
-        plan_path = mig / "plans" / active_target_str / "plan.json"
-        if plan_path.is_file():
-            plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
-            for pb in plan_data.get("state_boundaries") or []:
-                if isinstance(pb, dict) and pb.get("boundary_id") == boundary_id:
-                    planned_strategy = str(pb.get("strategy_selected") or pb.get("strategy") or "")
-                    break
-
-    if planned_strategy and strategy_selected != planned_strategy:
-        if not (strategy_override_approved and approved_by.strip() and override_reason.strip()):
-            raise ValueError(
-                f"Strategy '{strategy_selected}' does not match planned strategy '{planned_strategy}' "
-                "without explicit strategy_override_approved=True, approved_by, and override_reason"
-            )
-
-    audit_sha256, source_fp_sha, plan_sha256 = _workspace_fingerprints(ws, active_target_str)
-
-    evidence_obj: dict[str, Any] | None = None
-    if verification_status in ("verified", "partially_verified") or evidence_artifact is not None:
-        if evidence_artifact is None:
-            raise ValueError(f"verification_status='{verification_status}' requires a real JSON evidence_artifact")
-        ev_rel, ev_sha = _validate_evidence_artifact(
-            ws,
-            Path(evidence_artifact),
-            expected_boundary_id=boundary_id,
-            expected_target=active_target_str,
-            expected_audit_sha=audit_sha256,
-            expected_source_fp_sha=source_fp_sha,
-            expected_plan_sha=plan_sha256,
-            is_rollback=False,
-        )
-        ev_payload = json.loads((ws / ev_rel).read_text(encoding="utf-8"))
-        recorded_exit = 0 if exit_code is None else int(exit_code)
-        if recorded_exit != 0:
-            raise ValueError(f"Cannot record passing state verification with non-zero exit_code={recorded_exit}")
-        evidence_obj = {
-            "artifact": ev_rel,
-            "sha256": ev_sha,
-            "producer": ev_payload.get("producer", "laravel-migrate-db-comparator"),
-            "run_id": ev_payload.get("run_id"),
-            "test_suite": test_suite or str(ev_payload.get("test_suite") or ""),
-            "command": command or str(ev_payload.get("command") or ""),
-            "exit_code": recorded_exit,
-            "verified_at": utc_now(),
-        }
-
-    contract_tpl = ROLLBACK_CONTRACTS[strategy_selected]
-    rollback_obj: dict[str, Any] = {
-        "verified": False,
-        "artifact": None,
-        "sha256": None,
-        "rollback_possible": contract_tpl["rollback_possible"],
-        "recovery_mode": contract_tpl["recovery_mode"],
-        "limitation_acknowledged": bool(recovery_limitation_acknowledged),
-        "limitation_reason": recovery_limitation_reason,
-    }
-    if rollback_verified:
-        if rollback_artifact is None:
-            raise ValueError("rollback_verified=True requires a real JSON rollback_artifact")
-        rb_rel, rb_sha = _validate_evidence_artifact(
-            ws,
-            Path(rollback_artifact),
-            expected_boundary_id=boundary_id,
-            expected_target=active_target_str,
-            expected_audit_sha=audit_sha256,
-            expected_source_fp_sha=source_fp_sha,
-            expected_plan_sha=plan_sha256,
-            is_rollback=True,
-        )
-        rollback_obj.update({"verified": True, "artifact": rb_rel, "sha256": rb_sha, "verified_at": utc_now()})
-    elif (not contract_tpl["requires_rollback_artifact"]) and verification_status in ("verified", "partially_verified"):
-        if not (recovery_limitation_acknowledged and approved and approved_by.strip() and recovery_limitation_reason.strip()):
-            raise ValueError(
-                f"Irreversible strategy '{strategy_selected}' requires either a passing rollback_artifact or explicit "
-                "recovery_limitation_acknowledged=True, approved=True, approved_by, and recovery_limitation_reason"
-            )
-
-    ver_path = mig / "verification" / "state-compatibility.json"
     with workspace_lock(ws, holder="record_state_verification"):
+        inv_path = mig / "audit" / "inventory.json"
+        if not inv_path.is_file():
+            raise ValueError("Cannot verify state boundary before audit/inventory.json exists.")
+        inv_data = json.loads(inv_path.read_text(encoding="utf-8"))
+        audited_boundaries = {
+            str(b.get("boundary_id")): b
+            for b in (inv_data.get("state_compatibility") or [])
+            if isinstance(b, dict) and b.get("boundary_id")
+        }
+        if boundary_id not in audited_boundaries:
+            raise ValueError(f"Unknown boundary_id '{boundary_id}' not present in current audit/inventory.json")
+
+        state = load_state(ws)
+        active_target = target or state.get("active_target")
+        active_target_str = str(active_target) if active_target else None
+        planned_strategy: str | None = None
+        if active_target_str:
+            plan_path = mig / "plans" / active_target_str / "plan.json"
+            if plan_path.is_file():
+                plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+                for pb in plan_data.get("state_boundaries") or []:
+                    if isinstance(pb, dict) and pb.get("boundary_id") == boundary_id:
+                        planned_strategy = str(pb.get("strategy_selected") or pb.get("strategy") or "")
+                        break
+
+        if planned_strategy and strategy_selected != planned_strategy:
+            if not (strategy_override_approved and approved_by.strip() and override_reason.strip()):
+                raise ValueError(
+                    f"Strategy '{strategy_selected}' does not match planned strategy '{planned_strategy}' "
+                    "without explicit strategy_override_approved=True, approved_by, and override_reason"
+                )
+
+        audit_sha256, source_fp_sha, plan_sha256 = _workspace_fingerprints(ws, active_target_str)
+
+        evidence_obj: dict[str, Any] | None = None
+        if verification_status in ("verified", "partially_verified") or evidence_artifact is not None:
+            if evidence_artifact is None:
+                raise ValueError(f"verification_status='{verification_status}' requires a real JSON evidence_artifact")
+            ev_rel, ev_sha = _validate_evidence_artifact(
+                ws,
+                Path(evidence_artifact),
+                expected_boundary_id=boundary_id,
+                expected_target=active_target_str,
+                expected_audit_sha=audit_sha256,
+                expected_source_fp_sha=source_fp_sha,
+                expected_plan_sha=plan_sha256,
+                is_rollback=False,
+            )
+            ev_payload = json.loads((ws / ev_rel).read_text(encoding="utf-8"))
+            recorded_exit = 0 if exit_code is None else int(exit_code)
+            if recorded_exit != 0:
+                raise ValueError(f"Cannot record passing state verification with non-zero exit_code={recorded_exit}")
+            evidence_obj = {
+                "artifact": ev_rel,
+                "sha256": ev_sha,
+                "producer": ev_payload.get("producer", "laravel-migrate-db-comparator"),
+                "run_id": ev_payload.get("run_id"),
+                "test_suite": test_suite or str(ev_payload.get("test_suite") or ""),
+                "command": command or str(ev_payload.get("command") or ""),
+                "exit_code": recorded_exit,
+                "verified_at": utc_now(),
+            }
+
+        contract_tpl = ROLLBACK_CONTRACTS[strategy_selected]
+        rollback_obj: dict[str, Any] = {
+            "verified": False,
+            "artifact": None,
+            "sha256": None,
+            "rollback_possible": contract_tpl["rollback_possible"],
+            "recovery_mode": contract_tpl["recovery_mode"],
+            "limitation_acknowledged": bool(recovery_limitation_acknowledged),
+            "limitation_reason": recovery_limitation_reason,
+        }
+        if rollback_verified:
+            if rollback_artifact is None:
+                raise ValueError("rollback_verified=True requires a real JSON rollback_artifact")
+            rb_rel, rb_sha = _validate_evidence_artifact(
+                ws,
+                Path(rollback_artifact),
+                expected_boundary_id=boundary_id,
+                expected_target=active_target_str,
+                expected_audit_sha=audit_sha256,
+                expected_source_fp_sha=source_fp_sha,
+                expected_plan_sha=plan_sha256,
+                is_rollback=True,
+            )
+            rollback_obj.update({"verified": True, "artifact": rb_rel, "sha256": rb_sha, "verified_at": utc_now()})
+        elif (not contract_tpl["requires_rollback_artifact"]) and verification_status in ("verified", "partially_verified"):
+            if not (recovery_limitation_acknowledged and approved and approved_by.strip() and recovery_limitation_reason.strip()):
+                raise ValueError(
+                    f"Irreversible strategy '{strategy_selected}' requires either a passing rollback_artifact or explicit "
+                    "recovery_limitation_acknowledged=True, approved=True, approved_by, and recovery_limitation_reason"
+                )
+
+        ver_path = mig / "verification" / "state-compatibility.json"
         existing = json.loads(ver_path.read_text(encoding="utf-8")) if ver_path.is_file() else {"schema_version": 1, "boundaries": {}}
         boundaries = existing.setdefault("boundaries", {})
         rec_entry = {
@@ -2212,42 +2604,57 @@ def record_state_verification(
 
 
 def main(argv: list[str] | None = None) -> int:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--lock-timeout",
+        type=float,
+        default=None,
+        help="Workspace lock timeout in seconds (overrides LARAVEL_MIGRATE_LOCK_TIMEOUT).",
+    )
     parser = argparse.ArgumentParser(description="Manage .laravel-migrate persistent state.")
+    parser.add_argument(
+        "--lock-timeout",
+        dest="top_lock_timeout",
+        type=float,
+        default=None,
+        help="Workspace lock timeout in seconds (overrides LARAVEL_MIGRATE_LOCK_TIMEOUT).",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Initialize .laravel-migrate state directory.")
+    p_init = sub.add_parser("init", parents=[common], help="Initialize .laravel-migrate state directory.")
     p_init.add_argument("--workspace", default=".")
     p_init.add_argument("--source", help="Path to Laravel PHP source directory.")
     p_init.add_argument("--go-target", help="Optional path to Laravel Go target.")
     p_init.add_argument("--rust-target", help="Optional path to Laravel Rust target.")
     p_init.add_argument("--active-target")
 
-    p_status = sub.add_parser("status", help="Show current state.json.")
+    p_status = sub.add_parser("status", parents=[common], help="Show current state.json.")
     p_status.add_argument("--workspace", default=".")
 
-    p_target = sub.add_parser("set-target", help="Register migration target.")
+    p_target = sub.add_parser("set-target", parents=[common], help="Register migration target.")
     p_target.add_argument("--workspace", default=".")
     p_target.add_argument("--kind", required=True)
     p_target.add_argument("--path", required=True)
     p_target.add_argument("--status", default="configured")
     p_target.add_argument("--version", dest="framework_version")
 
-    p_feat = sub.add_parser("update-feature", help="Update a feature status.")
+    p_feat = sub.add_parser("update-feature", parents=[common], help="Update a feature status.")
     p_feat.add_argument("--workspace", default=".")
     p_feat.add_argument("--feature", required=True)
     p_feat.add_argument("--status", required=True)
     p_feat.add_argument("--target")
     p_feat.add_argument("--notes")
 
-    p_mile = sub.add_parser("update-milestone", help="Update a milestone status.")
+    p_mile = sub.add_parser("update-milestone", parents=[common], help="Update a milestone status.")
     p_mile.add_argument("--workspace", default=".")
     p_mile.add_argument("--milestone", required=True)
     p_mile.add_argument("--status", required=True)
 
-    p_drift = sub.add_parser("check-drift", help="Check if PHP source changed since audit.")
+    p_drift = sub.add_parser("check-drift", parents=[common], help="Check if PHP source changed since audit.")
     p_drift.add_argument("--workspace", default=".")
+    p_drift.add_argument("--fail-closed", action="store_true")
 
-    p_app = sub.add_parser("approve-plan", help="Record developer approval of plan & package decisions.")
+    p_app = sub.add_parser("approve-plan", parents=[common], help="Record developer approval of plan & package decisions.")
     p_app.add_argument("--workspace", default=".")
     p_app.add_argument("--target", required=True)
     p_app.add_argument(
@@ -2261,7 +2668,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Package decision in 'vendor/pkg=strategy' format (repeatable).",
     )
 
-    p_scope = sub.add_parser("propose-scope-change", help="Log or confirm an out-of-plan scope change.")
+    p_scope = sub.add_parser("propose-scope-change", parents=[common], help="Log or confirm an out-of-plan scope change.")
     p_scope.add_argument("--workspace", default=".")
     p_scope.add_argument(
         "--kind",
@@ -2273,17 +2680,17 @@ def main(argv: list[str] | None = None) -> int:
     p_scope.add_argument("--target")
     p_scope.add_argument("--confirm", action="store_true")
 
-    p_gate = sub.add_parser("check-plan-gate", help="Verify plan approval & no pending scope changes.")
+    p_gate = sub.add_parser("check-plan-gate", parents=[common], help="Verify plan approval & no pending scope changes.")
     p_gate.add_argument("--workspace", default=".")
     p_gate.add_argument("--target")
 
-    p_bf = sub.add_parser("begin-feature", help="Start atomic crash-safe feature checkpoint.")
+    p_bf = sub.add_parser("begin-feature", parents=[common], help="Start atomic crash-safe feature checkpoint.")
     p_bf.add_argument("--workspace", default=".")
     p_bf.add_argument("--feature", required=True)
     p_bf.add_argument("--step", default="implement")
     p_bf.add_argument("--target")
 
-    p_cf = sub.add_parser("complete-feature", help="Complete atomic feature checkpoint & refresh target fingerprint.")
+    p_cf = sub.add_parser("complete-feature", parents=[common], help="Complete atomic feature checkpoint & refresh target fingerprint.")
     p_cf.add_argument("--workspace", default=".")
     p_cf.add_argument("--feature", required=True)
     p_cf.add_argument("--step", default="implement")
@@ -2291,16 +2698,16 @@ def main(argv: list[str] | None = None) -> int:
     p_cf.add_argument("--notes")
     p_cf.add_argument("--target")
 
-    p_tfp = sub.add_parser("record-target-fingerprint", help="Record per-target fingerprint under lock.")
+    p_tfp = sub.add_parser("record-target-fingerprint", parents=[common], help="Record per-target fingerprint under lock.")
     p_tfp.add_argument("--workspace", default=".")
     p_tfp.add_argument("--kind")
 
-    p_tdr = sub.add_parser("check-target-drift", help="Check target code/config drift against fingerprint.")
+    p_tdr = sub.add_parser("check-target-drift", parents=[common], help="Check target code/config drift against fingerprint.")
     p_tdr.add_argument("--workspace", default=".")
     p_tdr.add_argument("--kind")
     p_tdr.add_argument("--fail-closed", action="store_true")
 
-    p_fwe = sub.add_parser("record-framework-evidence", help="Record per-feature loaded target skill instructions.")
+    p_fwe = sub.add_parser("record-framework-evidence", parents=[common], help="Record per-feature loaded target skill instructions.")
     p_fwe.add_argument("--workspace", default=".")
     p_fwe.add_argument("--feature", required=True)
     p_fwe.add_argument("--framework", required=True)
@@ -2310,7 +2717,7 @@ def main(argv: list[str] | None = None) -> int:
     p_fwe.add_argument("--reviewed", action="store_true")
     p_fwe.add_argument("--target")
 
-    p_st = sub.add_parser("verify-state", help="Record M37.1 evidence-backed state boundary verification & rollback proof.")
+    p_st = sub.add_parser("verify-state", parents=[common], help="Record evidence-backed state boundary verification & rollback proof.")
     p_st.add_argument("--workspace", default=".")
     p_st.add_argument("--target")
     p_st.add_argument("--boundary-id", required=True)
@@ -2330,7 +2737,7 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--recovery-limitation-acknowledged", action="store_true")
     p_st.add_argument("--recovery-limitation-reason", default="")
 
-    p_probe = sub.add_parser("run-state-probe", help="Execute a state verification test runner command using a trusted test manifest.")
+    p_probe = sub.add_parser("run-state-probe", parents=[common], help="Execute a state verification test runner command using a trusted test manifest.")
     p_probe.add_argument("--workspace", default=".")
     p_probe.add_argument("--target")
     p_probe.add_argument("--boundary-id", required=True)
@@ -2344,26 +2751,35 @@ def main(argv: list[str] | None = None) -> int:
     p_probe.add_argument("--output", help="Optional artifact path inside .laravel-migrate/verification.")
     p_probe.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute after `--`.")
 
-    p_man = sub.add_parser("register-probe-manifest", help="Register trusted test-ID -> boundary-checks manifest in .laravel-migrate/verification.")
+    p_man = sub.add_parser("register-probe-manifest", parents=[common], help="Register trusted test-ID -> boundary-checks manifest in .laravel-migrate/verification.")
     p_man.add_argument("--workspace", default=".")
     p_man.add_argument("--file", required=True, help="JSON file mapping boundaries -> test_id -> [checks].")
     p_man.add_argument("--output")
 
-    p_imp = sub.add_parser("import-evidence", help="Import an external CI schema-v1 evidence JSON into .laravel-migrate/verification/imported/.")
+    p_imp = sub.add_parser("import-evidence", parents=[common], help="Import an external CI schema-v1 evidence JSON into .laravel-migrate/verification/imported/.")
     p_imp.add_argument("--workspace", default=".")
     p_imp.add_argument("--source-file", required=True)
     p_imp.add_argument("--boundary-id", required=True)
     p_imp.add_argument("--dest-name", help="Optional filename inside verification/imported/.")
 
-    p_res = sub.add_parser("resume", help="Recover from interrupted migration crash & return resume plan.")
+    p_res = sub.add_parser("resume", parents=[common], help="Recover from interrupted migration crash & return resume plan.")
     p_res.add_argument("--workspace", default=".")
     p_res.add_argument("--target")
 
-    p_lck = sub.add_parser("lock-status", help="Inspect workspace concurrency lock status.")
+    p_lck = sub.add_parser("lock-status", parents=[common], help="Inspect workspace concurrency lock status.")
     p_lck.add_argument("--workspace", default=".")
 
     args = parser.parse_args(argv)
     ws = Path(args.workspace)
+    lock_timeout_val = args.lock_timeout if args.lock_timeout is not None else args.top_lock_timeout
+    lock_tok = _CLI_LOCK_TIMEOUT.set(lock_timeout_val)
+    try:
+        return _dispatch_cli(args, ws)
+    finally:
+        _CLI_LOCK_TIMEOUT.reset(lock_tok)
+
+
+def _dispatch_cli(args: argparse.Namespace, ws: Path) -> int:
 
     if args.command == "init":
         res = init_workspace(
@@ -2409,7 +2825,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "update-milestone":
         res = update_milestone(ws, milestone=args.milestone, status=args.status)
     elif args.command == "check-drift":
-        res = check_source_drift(ws)
+        res = check_source_drift(ws, fail_closed=bool(args.fail_closed))
     elif args.command == "approve-plan":
         decisions: dict[str, str] = {}
         if args.decisions_file:

@@ -1,6 +1,20 @@
 name: laravel-migrate
 version: 0.1.0
-description: Local, deterministic discovery and audit tools for Laravel PHP to Go/Rust migration.
+description: Local, deterministic discovery, audit, planning, verification, and safety tools for Laravel PHP to Go/Rust migration.
 provides_tools:
   - laravel_migrate_discover
   - laravel_migrate_audit
+  - laravel_migrate_state
+  - laravel_migrate_framework_intel
+  - laravel_migrate_package_advisor
+  - laravel_migrate_plan
+  - laravel_migrate_orchestrate_features
+  - laravel_migrate_inspect_target
+  - laravel_migrate_scaffold
+  - laravel_migrate_capture
+  - laravel_migrate_replay
+  - laravel_migrate_compare_database
+  - laravel_migrate_deployment
+  - laravel_migrate_verify_target
+  - laravel_migrate_report
+  - laravel_migrate_safety_check

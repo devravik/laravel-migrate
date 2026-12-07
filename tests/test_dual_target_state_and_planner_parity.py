@@ -212,6 +212,149 @@ class TestDualTargetStateAndPlannerParity(unittest.TestCase):
         self.assertGreaterEqual(len(registered), 8)
         self.assertIn("laravel_migrate_safety_check", registered)
 
+    def test_per_target_checkpoints_evidence_probes_and_drift_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php = ws / "app-php"
+            go_dir = ws / "app-go"
+            rust_dir = ws / "app-rust"
+            (php / "routes").mkdir(parents=True)
+            (go_dir / "routes").mkdir(parents=True)
+            (rust_dir / "src").mkdir(parents=True)
+            (php / "composer.json").write_text('{"require":{"laravel/framework":"^12.0"}}', encoding="utf-8")
+            (php / "routes" / "web.php").write_text("<?php\n", encoding="utf-8")
+            (go_dir / "go.mod").write_text("module appgo\n\ngo 1.25\nrequire go.laravel.com v0.2.0\n", encoding="utf-8")
+            (go_dir / "routes" / "api.go").write_text("package routes\n", encoding="utf-8")
+            (rust_dir / "Cargo.toml").write_text('[package]\nname="apprs"\nedition="2024"\n[dependencies]\nlaravel="0.2"\n', encoding="utf-8")
+            (rust_dir / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+            state_mod.init_workspace(ws, source_path=php, go_target=go_dir, rust_target=rust_dir, active_target="go")
+            mig = ws / ".laravel-migrate"
+            self.assertTrue((mig / "target-fingerprint.go.json").is_file())
+            self.assertTrue((mig / "target-fingerprint.rust.json").is_file())
+            active_fp = json.loads((mig / "target-fingerprint.json").read_text(encoding="utf-8"))
+            self.assertEqual(active_fp["target_kind"], "go")
+
+            # record-framework-evidence followed by begin-feature must preserve framework_evidence
+            state_mod.record_framework_evidence(
+                ws, "billing", "laravel-go", "v0.2.0", ["AGENTS.md"], implementation_reviewed=True, target="go"
+            )
+            st_after_begin = state_mod.begin_feature_checkpoint(ws, "billing", "impl_go", target="go")
+            self.assertIn("framework_evidence", st_after_begin["features_by_target"]["go"]["billing"])
+
+            # Concurrent in-flight checkpoints across targets stay isolated and match target on complete
+            state_mod.begin_feature_checkpoint(ws, "billing", "impl_rust", target="rust")
+            st_both = state_mod.load_state(ws)
+            self.assertIn("go", st_both["in_flight_checkpoints"])
+            self.assertIn("rust", st_both["in_flight_checkpoints"])
+
+            st_go_done = state_mod.complete_feature_checkpoint(ws, "billing", "impl_go", target="go")
+            self.assertNotIn("go", st_go_done["in_flight_checkpoints"])
+            self.assertIn("rust", st_go_done["in_flight_checkpoints"])
+            self.assertEqual((st_go_done.get("in_flight_checkpoint") or {}).get("target"), "rust")
+            resumed_go = state_mod.resume_from_crash(ws, target="go")
+            self.assertIsNone(resumed_go["in_flight_checkpoint"])
+
+            st_all_done = state_mod.complete_feature_checkpoint(ws, "billing", "impl_rust", target="rust")
+            self.assertIsNone(st_all_done.get("in_flight_checkpoint"))
+
+            # execute_state_probe stores under verification/<active_target>/ when target is omitted
+            probe_py = ws / "ok_probe.py"
+            probe_py.write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            probe_res = state_mod.execute_state_probe(ws, "state.external_integrations", [sys.executable, str(probe_py)])
+            self.assertTrue(probe_res["artifact"].startswith(".laravel-migrate/verification/go/"))
+
+            # Pest recognition, .exe stripping, and PHP source.path cwd
+            cmd_pest, rk_pest, rep_pest, _ = state_mod._detect_and_prepare_probe_command(["vendor/bin/pest.exe", "--filter=Order"])
+            if rep_pest and rep_pest.exists():
+                rep_pest.unlink()
+            self.assertEqual(rk_pest, "pest")
+            self.assertTrue(any(arg.startswith("--log-junit=") for arg in cmd_pest))
+
+            cmd_php_pest, rk_php_pest, rep_php_pest, _ = state_mod._detect_and_prepare_probe_command(["php.exe", "vendor/bin/pest"])
+            if rep_php_pest and rep_php_pest.exists():
+                rep_php_pest.unlink()
+            self.assertEqual(rk_php_pest, "pest")
+            self.assertTrue(any(arg.startswith("--log-junit=") for arg in cmd_php_pest))
+
+            # PHP probe sets cwd to source.path
+            from unittest import mock
+
+            captured_cwd: list[str] = []
+
+            class _FakeProc:
+                returncode = 0
+
+                def communicate(self, timeout=None):
+                    return "", ""
+
+            def _fake_popen(*args, **kwargs):
+                captured_cwd.append(kwargs.get("cwd", ""))
+                return _FakeProc()
+
+            with mock.patch.object(state_mod.subprocess, "Popen", side_effect=_fake_popen):
+                state_mod.execute_state_probe(ws, "state.external_integrations", ["vendor/bin/pest"])
+            self.assertEqual(captured_cwd, [str(php.resolve())])
+
+            # check-drift --fail-closed CLI handles corrupt/missing fingerprint without crashing
+            (mig / "source-fingerprint.json").write_text("{corrupt", encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "engine" / "checkpoint-manager" / "state_manager.py"), "check-drift", "--workspace", str(ws), "--fail-closed"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            drift_out = json.loads(proc.stdout)
+            self.assertTrue(drift_out["has_drift"])
+            self.assertTrue(drift_out["fingerprint_corrupt"])
+
+    def test_monorepo_reverse_sibling_rust_workspace_and_toolchains(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            # Depth-2 monorepo folders: backend/, api/, legacy/, web/
+            (ws / "backend" / "orders-php" / "routes").mkdir(parents=True)
+            (ws / "backend" / "orders-php" / "composer.json").write_text('{"require":{"laravel/framework":"^12.0"}}', encoding="utf-8")
+            (ws / "api" / "orders-go" / "bootstrap").mkdir(parents=True)
+            (ws / "api" / "orders-go" / "go.mod").write_text("module ordersgo\n\ngo 1.25\nrequire go.laravel.com v0.2.0\n", encoding="utf-8")
+            (ws / "api" / "orders-go" / "bootstrap" / "app.go").write_text("package bootstrap\n", encoding="utf-8")
+
+            # Rust Cargo workspace with member crate using underscore laravel_* crate
+            rust_ws = ws / "web" / "orders-rust"
+            (rust_ws / "crates" / "app" / "src").mkdir(parents=True)
+            (rust_ws / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n', encoding="utf-8")
+            (rust_ws / "crates" / "app" / "Cargo.toml").write_text(
+                '[package]\nname = "orders-app"\nedition = "2024"\n[dependencies]\nlaravel_core = "0.2"\n',
+                encoding="utf-8",
+            )
+            (rust_ws / "crates" / "app" / "src" / "app.rs").write_text("pub struct Application;\n", encoding="utf-8")
+
+            found = proj_mod.discover_workspace(ws)
+            self.assertEqual(len(found["php_sources"]), 1)
+            self.assertEqual(len(found["go_targets"]), 1)
+            self.assertEqual(len(found["rust_targets"]), 1)
+            self.assertTrue(found["rust_targets"][0]["verified"])
+
+            # Reverse sibling lookup from inside a Go target directory discovers sibling PHP source
+            sib_ws = ws / "siblings"
+            sib_php = sib_ws / "billing-php"
+            sib_go = sib_ws / "billing-go"
+            (sib_php / "routes").mkdir(parents=True)
+            (sib_php / "composer.json").write_text('{"require":{"laravel/framework":"^12.0"}}', encoding="utf-8")
+            (sib_go / "bootstrap").mkdir(parents=True)
+            (sib_go / "go.mod").write_text("module billing\n\ngo 1.25\nrequire go.laravel.com v0.2.0\n", encoding="utf-8")
+            (sib_go / "bootstrap" / "app.go").write_text("package bootstrap\n", encoding="utf-8")
+            rev_found = proj_mod.discover_workspace(sib_go)
+            self.assertEqual(rev_found["execution_mode"], "target-root")
+            self.assertEqual(len(rev_found["php_sources"]), 1)
+            self.assertEqual(Path(rev_found["php_sources"][0]["path"]), sib_php.resolve())
+
+            for tool_key in ("python", "python3", "golangci-lint", "rustfmt", "pg_dump", "mysqldump"):
+                self.assertIn(tool_key, found["toolchains"])
+
 
 if __name__ == "__main__":
     unittest.main()

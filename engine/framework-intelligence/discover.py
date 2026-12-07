@@ -26,6 +26,13 @@ AREA_SKILL_HINTS = {
     "testing": ("testing-laravel-go-apps", "testing-laravel-rust-apps"),
     "frontend": ("inertia-frontend",),
     "upgrading": ("upgrading-laravel-go", "upgrading-laravel-rust"),
+    "console": ("console-and-commands", "console-commands", "artisan-commands", "writing-laravel-go-apps", "writing-laravel-rust-apps"),
+    "scheduler": ("scheduling", "scheduler", "queues-and-workflows"),
+    "mail": ("mail-and-notifications", "mail", "notifications", "queues-and-workflows"),
+    "storage": ("files-and-storage", "storage", "filesystems", "writing-laravel-go-apps", "writing-laravel-rust-apps"),
+    "broadcasting": ("broadcasting", "websockets", "queues-and-workflows"),
+    "cache": ("cache-and-redis", "cache", "caching", "writing-laravel-go-apps", "writing-laravel-rust-apps"),
+    "routing": ("routing", "http-routing", "writing-laravel-go-apps", "writing-laravel-rust-apps"),
 }
 
 
@@ -36,13 +43,41 @@ def _read_text(path: Path) -> str:
         return ""
 
 
-def parse_skill_frontmatter(skill_md: Path) -> dict[str, str]:
+def _extract_skill_body_details(body: str) -> tuple[list[str], str]:
+    headings: list[str] = []
+    summary_lines: list[str] = []
+    in_fence = False
+    for raw_line in body.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped:
+            continue
+        hm = re.match(r"^#{1,6}\s+(.+?)\s*$", stripped)
+        if hm:
+            heading = hm.group(1).strip()
+            if heading:
+                headings.append(heading)
+            continue
+        summary_lines.append(stripped)
+    return headings, " ".join(summary_lines).strip()
+
+
+def parse_skill_frontmatter(skill_md: Path) -> dict[str, Any]:
     text = _read_text(skill_md).replace("\r\n", "\n").replace("\r", "\n")
     match = re.match(r"^---\s*\n(.*?)\n---\s*(?:\n|$)", text, re.DOTALL)
     if not match:
-        return {"name": skill_md.parent.name, "description": ""}
+        headings, summary = _extract_skill_body_details(text)
+        return {
+            "name": skill_md.parent.name,
+            "description": "",
+            "headings": headings,
+            "summary": summary,
+        }
 
     block = match.group(1)
+    body = text[match.end():]
     name = skill_md.parent.name
     desc_lines: list[str] = []
     capture_desc = False
@@ -64,9 +99,12 @@ def parse_skill_frontmatter(skill_md: Path) -> dict[str, str]:
         elif re.match(r"^[a-zA-Z0-9_-]+:", line):
             capture_desc = False
 
+    headings, summary = _extract_skill_body_details(body)
     return {
         "name": name,
         "description": " ".join(desc_lines).strip(),
+        "headings": headings,
+        "summary": summary,
     }
 
 
@@ -217,13 +255,22 @@ def discover_skills(target_dir: Path) -> dict[str, Any]:
                         "dir": entry.name,
                         "name": meta["name"],
                         "description": meta["description"],
+                        "headings": meta.get("headings") or [],
+                        "summary": meta.get("summary") or "",
                         "skill_path": str(skill_md.relative_to(target_dir).as_posix()),
                         "supporting_files": refs,
                     }
                 )
                 for area, hints in AREA_SKILL_HINTS.items():
-                    if entry.name in hints or meta["name"] in hints:
-                        area_map[area].append(meta["name"])
+                    area_token_re = rf"(?:^|[-_]){re.escape(area)}(?:$|[-_])"
+                    if (
+                        entry.name in hints
+                        or meta["name"] in hints
+                        or re.search(area_token_re, entry.name.lower())
+                        or re.search(area_token_re, str(meta["name"]).lower())
+                    ):
+                        if meta["name"] not in area_map[area]:
+                            area_map[area].append(meta["name"])
 
     return {
         "skills_directory_present": any(r.is_dir() for r in skill_roots),
@@ -241,7 +288,7 @@ def _is_safe_validation_command(cmd: str, cmd_prefixes: tuple[str, ...]) -> bool
     s = " ".join(cmd.strip().split())
     if not s or _PLACEHOLDER_CMD_RE.search(s):
         return False
-    if not any(s.startswith(pfx) for pfx in cmd_prefixes):
+    if not any(s == pfx.strip() or s.startswith(pfx.strip() + " ") for pfx in cmd_prefixes):
         return False
     # Reject mutating formatter / scaffold invocations accidentally extracted from docs
     if s.startswith("gofmt ") and "-l" not in s:
@@ -251,6 +298,9 @@ def _is_safe_validation_command(cmd: str, cmd_prefixes: tuple[str, ...]) -> bool
     if s.startswith("laravel ") and ("make:" in s or "new " in s):
         return False
     return True
+
+
+_SHELL_FENCE_LANGS = {"", "bash", "sh", "shell", "zsh", "console", "terminal"}
 
 
 def extract_commands_and_docs(
@@ -296,21 +346,50 @@ def extract_commands_and_docs(
         "laravel ",
     )
     cmd_prefixes = tuple(command_prefixes) if command_prefixes else default_prefixes
-    for line in agents_text.splitlines():
+
+    def _maybe_add(candidate: str) -> bool:
+        c = candidate.strip()
+        if c.startswith(("$ ", "> ")):
+            c = c[2:].strip()
+        if _is_safe_validation_command(c, cmd_prefixes):
+            if c not in commands:
+                commands.append(c)
+            return True
+        return False
+
+    in_fence = False
+    fence_lang = ""
+    for line in combined_doc_text.splitlines():
+        stripped_line = line.strip()
+        if stripped_line.startswith("```"):
+            if not in_fence:
+                in_fence = True
+                fence_lang = stripped_line[3:].strip().split()[0].lower() if stripped_line[3:].strip() else ""
+            else:
+                in_fence = False
+                fence_lang = ""
+            continue
+
+        if in_fence:
+            if fence_lang not in _SHELL_FENCE_LANGS:
+                continue
+            if not stripped_line or stripped_line.startswith("#") or _NEGATIVE_CMD_LINE_RE.search(stripped_line):
+                continue
+            if not _maybe_add(stripped_line) and "&&" in stripped_line:
+                for part in stripped_line.split("&&"):
+                    _maybe_add(part)
+            continue
+
         if _NEGATIVE_CMD_LINE_RE.search(line):
             continue
         snippets = re.findall(r"`([^`]+)`", line)
         matched = False
         for snip in snippets:
-            s = snip.strip()
-            if _is_safe_validation_command(s, cmd_prefixes):
-                if s not in commands:
-                    commands.append(s)
+            if _maybe_add(snip):
                 matched = True
         if not matched:
-            stripped = line.strip().strip("`")
-            if _is_safe_validation_command(stripped, cmd_prefixes) and stripped not in commands:
-                commands.append(stripped)
+            no_bullet = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", stripped_line).strip().strip("`")
+            _maybe_add(no_bullet)
     return doc_refs, commands
 
 

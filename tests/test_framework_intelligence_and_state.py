@@ -23,6 +23,8 @@ def _load_module(name: str, rel_path: str):
 fi_mod = _load_module("framework_intel", "engine/framework-intelligence/discover.py")
 state_mod = _load_module("state_manager", "engine/checkpoint-manager/state_manager.py")
 guard_mod = _load_module("safety_guard", "hooks/scripts/safety-guard.py")
+adapter_mod = _load_module("target_adapter", "engine/target-adapters/adapter.py")
+reg_mod = _load_module("target_registry", "engine/target-adapters/target_registry.py")
 
 
 class TestFrameworkIntelligenceStateAndHooks(unittest.TestCase):
@@ -247,6 +249,149 @@ class TestFrameworkIntelligenceStateAndHooks(unittest.TestCase):
         with patch("sys.stdin", io.StringIO("")):
             rc_claude = guard_mod.main(["--runtime", "claude"])
         self.assertEqual(rc_claude, 2)
+
+    def test_framework_intelligence_areas_body_headings_and_multi_doc_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            go_app = ws / "orders-go"
+            for skill_name in (
+                "console-commands",
+                "scheduler",
+                "mail",
+                "storage",
+                "broadcasting",
+                "cache",
+                "routing",
+            ):
+                sdir = go_app / ".agents" / "skills" / skill_name
+                sdir.mkdir(parents=True)
+                (sdir / "SKILL.md").write_text(
+                    f"---\nname: {skill_name}\ndescription: Guide for {skill_name}.\n---\n"
+                    f"# {skill_name.title()} Overview\n"
+                    f"## Patterns\n"
+                    f"Use native {skill_name} primitives.\n",
+                    encoding="utf-8",
+                )
+            (go_app / "go.mod").write_text("module ordersgo\n\ngo 1.25\nrequire go.laravel.com v0.2.0\n", encoding="utf-8")
+            (go_app / "AGENTS.md").write_text(
+                "# Go App\n- go build ./...\n",
+                encoding="utf-8",
+            )
+            (go_app / "CLAUDE.md").write_text(
+                "```bash\n$ golangci-lint run\npnpm run check\n```\n",
+                encoding="utf-8",
+            )
+            (go_app / "GEMINI.md").write_text(
+                "- make test\n",
+                encoding="utf-8",
+            )
+
+            res = fi_mod.discover_framework_intelligence(go_app, "go")
+            area_map = res["skills_index"]["area_mapping"]
+            for area in ("console", "scheduler", "mail", "storage", "broadcasting", "cache", "routing"):
+                self.assertTrue(area_map.get(area), f"Missing area_mapping for {area}: {area_map}")
+
+            routing_skill = next(s for s in res["skills_index"]["skills"] if s["name"] == "routing")
+            self.assertEqual(routing_skill["headings"], ["Routing Overview", "Patterns"])
+            self.assertIn("Use native routing primitives.", routing_skill["summary"])
+
+            cmds = res["api_capabilities"]["detected_commands"]
+            self.assertIn("go build ./...", cmds)
+            self.assertIn("golangci-lint run", cmds)
+            self.assertIn("pnpm run check", cmds)
+            self.assertIn("make test", cmds)
+
+    def test_target_registry_precision_and_adapter_quality_gates_hardening(self) -> None:
+        import re
+        from unittest import mock
+
+        go_prof = reg_mod.get_target_profile("go")
+        rust_prof = reg_mod.get_target_profile("rust")
+        assert go_prof is not None and rust_prof is not None
+
+        # Non-mutating validation defaults and no --all-features on Rust clippy
+        self.assertIn("gofmt -l .", go_prof["default_validation_commands"])
+        self.assertNotIn("gofmt -w .", go_prof["default_validation_commands"])
+        self.assertIn("cargo fmt --check", rust_prof["default_validation_commands"])
+        self.assertNotIn("cargo fmt", rust_prof["default_validation_commands"])
+        clippy_gate = next(g for g in rust_prof["quality_gates"] if g["command"][:2] == ["cargo", "clippy"])
+        self.assertNotIn("--all-features", clippy_gate["command"])
+
+        # Expanded Rust layout_globs
+        for key in ("services", "observers", "listeners", "notifications", "views", "seeders", "config"):
+            self.assertIn(key, rust_prof["layout_globs"])
+
+        # Tightened framework_marker_regex avoids unrelated bare 'laravel' references
+        self.assertIsNone(re.search(go_prof["framework_marker_regex"], "module github.com/acme/laravel-helper\n", re.IGNORECASE))
+        self.assertIsNotNone(re.search(go_prof["framework_marker_regex"], "require go.laravel.com v0.2.0\n", re.IGNORECASE))
+        self.assertIsNone(
+            re.search(rust_prof["framework_marker_regex"], '[package]\nname = "laravel-helper"\n[dependencies]\nserde = "1.0"\n', re.IGNORECASE)
+        )
+        self.assertIsNotNone(
+            re.search(rust_prof["framework_marker_regex"], '[dependencies]\nlaravel_core = "0.2"\n', re.IGNORECASE)
+        )
+
+        # Additive list merging in _merge_profile
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / ".laravel-migrate" / "targets").mkdir(parents=True)
+            (ws / ".laravel-migrate" / "targets" / "go.json").write_text(
+                json.dumps({"kind": "go", "command_prefixes": ["staticcheck"], "layout_globs": {"routes": ["custom_routes/**/*.go"]}}),
+                encoding="utf-8",
+            )
+            merged_go = reg_mod.get_target_profile("go", workspace=ws)
+            assert merged_go is not None
+            self.assertIn("go test", merged_go["command_prefixes"])
+            self.assertIn("staticcheck", merged_go["command_prefixes"])
+            self.assertIn("routes/**/*.go", merged_go["layout_globs"]["routes"])
+            self.assertIn("custom_routes/**/*.go", merged_go["layout_globs"]["routes"])
+
+            # Partial AGENTS.md commands do NOT skip mandatory profile gates, clean_stdout is honored,
+            # and package.json scripts without node_modules are blocked without execution
+            go_tgt = ws / "app-go"
+            go_tgt.mkdir()
+            (go_tgt / "package.json").write_text(json.dumps({"scripts": {"build": "vite build"}}), encoding="utf-8")
+            intel_file = ws / "api-capabilities.json"
+            intel_file.write_text(json.dumps({"detected_commands": ["go test ./..."]}), encoding="utf-8")
+
+            invoked: list[list[str]] = []
+
+            class _FakeRes:
+                def __init__(self, rc: int, stdout: str = "", stderr: str = "") -> None:
+                    self.returncode = rc
+                    self.stdout = stdout
+                    self.stderr = stderr
+
+            def _fake_run(cmd, cwd=None, capture_output=True, text=True, check=False, timeout=180):
+                invoked.append(list(cmd))
+                if cmd[:2] == ["gofmt", "-l"]:
+                    return _FakeRes(0, stdout="main.go\n")
+                return _FakeRes(0, stdout="ok")
+
+            with (
+                mock.patch.object(adapter_mod.shutil, "which", return_value="/usr/bin/fake"),
+                mock.patch.object(adapter_mod.subprocess, "run", side_effect=_fake_run),
+            ):
+                gates = adapter_mod.run_native_quality_gates(go_tgt, "go", framework_intel_json=intel_file)
+
+            by_cmd = {g["command"]: g for g in gates["gates"]}
+            self.assertIn("go test ./...", by_cmd)
+            self.assertIn("gofmt -l .", by_cmd)
+            self.assertIn("go vet ./...", by_cmd)
+            self.assertEqual(by_cmd["gofmt -l ."]["status"], "failed")
+            self.assertEqual(by_cmd["npm run build"]["status"], "blocked")
+            self.assertFalse(any(c[0] == "npm" for c in invoked))
+            self.assertEqual(gates["overall_status"], "failed")
+
+            # Hardened PHP_RUNTIME_DEP_RE and expanded config/env/Dockerfile file scanning
+            (go_tgt / ".env.staging").write_text("DEV_SERVER=php -S 0.0.0.0:8000\n", encoding="utf-8")
+            (go_tgt / "Dockerfile.prod").write_text("FROM php8.3-fpm\nRUN composer require foo/bar\n", encoding="utf-8")
+            (go_tgt / "nginx.conf").write_text("fastcgi_pass php:9000;\n", encoding="utf-8")
+            (go_tgt / "boot.sh").write_text("/usr/local/bin/php -r 'echo 1;'\n# vendor/laravel\n", encoding="utf-8")
+            php_ind = adapter_mod.check_php_independence(go_tgt)
+            self.assertFalse(php_ind["independent"])
+            matched_files = {f["file"] for f in php_ind["findings"]}
+            self.assertTrue({".env.staging", "Dockerfile.prod", "nginx.conf", "boot.sh"}.issubset(matched_files))
 
 
 if __name__ == "__main__":

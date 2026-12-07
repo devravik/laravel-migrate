@@ -41,6 +41,7 @@ Create an evidence-backed, framework-native migration plan for `--target=go` or 
 4. **Generate deterministic plan, verify candidates & persist reproducible discovery evidence**
    ```bash
    python3 <plugin-root>/engine/migration-planner/planner.py \
+     --workspace . \
      --audit-dir .laravel-migrate/audit \
      --framework-intel .laravel-migrate/framework-intelligence/<go|rust> \
      --contracts-dir .laravel-migrate/contracts \
