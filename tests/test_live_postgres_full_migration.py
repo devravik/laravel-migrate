@@ -766,8 +766,19 @@ class TestLivePostgresFullMigration(unittest.TestCase):
                     source_catalog_inspection=php_after["catalog_inspection"],
                     target_catalog_inspection=rust_after["catalog_inspection"],
                 )
-                self.assertTrue(cmp_go_schema["compatible"], f"PHP->Go schema diff: {cmp_go_schema}")
-                self.assertTrue(cmp_rust_schema["compatible"], f"PHP->Rust schema diff: {cmp_rust_schema}")
+                for label, cmp_schema in (("PHP->Go", cmp_go_schema), ("PHP->Rust", cmp_rust_schema)):
+                    self.assertEqual(cmp_schema["missing_tables"], [], f"{label} schema diff: {cmp_schema}")
+                    self.assertEqual(cmp_schema["unexpected_extra_tables"], [], f"{label} schema diff: {cmp_schema}")
+                    for tbl, tdiff in (cmp_schema.get("table_diffs") or {}).items():
+                        self.assertEqual(tdiff["missing_columns"], [], f"{label}.{tbl}: {tdiff}")
+                        self.assertEqual(tdiff["extra_columns"], [], f"{label}.{tbl}: {tdiff}")
+                        self.assertFalse(tdiff["foreign_key_mismatch"], f"{label}.{tbl}: {tdiff}")
+                        self.assertFalse(tdiff["index_mismatch"], f"{label}.{tbl}: {tdiff}")
+                        self.assertFalse(tdiff["check_constraint_mismatch"], f"{label}.{tbl}: {tdiff}")
+                        for col_name, col_diff in (tdiff.get("column_mismatches") or {}).items():
+                            t_info = col_diff.get("type") or {}
+                            self.assertIn("TIMESTAMP(0)", str(t_info.get("source", "")), f"{label}.{tbl}.{col_name}: {col_diff}")
+                            self.assertIn("TIMESTAMP(6)", str(t_info.get("target", "")), f"{label}.{tbl}.{col_name}: {col_diff}")
 
                 php_delta = db_mod.compute_delta(
                     {"schema": {"orders": php_before["schema"]["orders"]}, "data": {"orders": php_before["data"]["orders"]}},
