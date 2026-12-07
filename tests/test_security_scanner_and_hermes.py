@@ -328,6 +328,320 @@ class TestSecurityScannerAndHermes(unittest.TestCase):
             )
             self.assertEqual(orch["status"], "verified")
 
+    def test_security_scanner_rust_lifetimes_and_char_literals_preserve_detection(self) -> None:
+        rust_snippet = (
+            "pub async fn process<'a, 'b: 'a>(tx: &mut AnyTransaction<'_>, label: &'static str) {\n"
+            "    let c = '\\n';\n"
+            "    let q = '\\'';\n"
+            "    let u = '\\u{1F600}';\n"
+            "    let raw = r#\"https://example.com//not-a-comment\"#;\n"
+            "    // commented out sqlx::query(&format!(\"SELECT * FROM orders\"));\n"
+            "    'outer: loop { break 'outer; }\n"
+            "    let _ = sqlx::query_scalar::<_, i64>(&format!(\"SELECT count(*) FROM orders WHERE id = {}\", 1));\n"
+            "}\n"
+        )
+        cleaned = sec_mod._strip_comments_preserve_lines(rust_snippet)
+        self.assertNotIn("commented out", cleaned)
+        self.assertIn("sqlx::query_scalar", cleaned)
+        self.assertIn("https://example.com//not-a-comment", cleaned)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rust_app = Path(tmp) / "rust-lifetimes"
+            (rust_app / "src" / "http" / "handlers").mkdir(parents=True)
+            (rust_app / "src" / "http" / "handlers" / "orders.rs").write_text(
+                "pub fn sync_handler<'a>(tx: &mut AnyTransaction<'_>, user: &'static str) -> String {\n"
+                "    let _ch = '\\x41';\n"
+                "    let secret = \"sk_live_AbCdEf1234567890\";\n"
+                "    let _ = laravel::db::raw!(format!(\"orders.status = '{}'\", 1));\n"
+                "    let _ = db::unprepared(&format!(\"DELETE FROM orders WHERE id = {}\", 1));\n"
+                "    user.parse::<i64>().unwrap().to_string()\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            inv_path = Path(tmp) / "inv.json"
+            inv_path.write_text(
+                json.dumps({"tenancy_and_databases": {"multi_tenancy": {"detected": True, "tenant_scoped_tables": ["orders"]}}}),
+                encoding="utf-8",
+            )
+            res = sec_mod.scan_target(rust_app, "rust", audit_inventory_json=inv_path)
+            self.assertFalse(res["passed"])
+            block_rules = {f["rule"] for f in res["blocking_findings"]}
+            adv_rules = {f["rule"] for f in res["advisory_warnings"]}
+            self.assertIn("hardcoded_secret", block_rules)
+            self.assertIn("raw_sql_rust_laravel_raw", block_rules)
+            self.assertIn("raw_sql_rust_unprepared", block_rules)
+            self.assertIn("rust_handler_unwrap", adv_rules)
+            self.assertIn("tenant_scope_missing", adv_rules)
+
+    def test_security_scanner_expanded_file_scope_secrets_and_dsns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "go-secrets"
+            (app / "resources" / "js").mkdir(parents=True)
+            (app / "resources" / "views").mkdir(parents=True)
+            (app / "deployment").mkdir(parents=True)
+
+            # Safe example and commented files must pass
+            (app / ".env.example").write_text(
+                "# Example env\n"
+                "APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+                "DB_PASSWORD=changeme\n"
+                "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n"
+                "DATABASE_URL=postgres://user:pass@localhost:5432/app\n",
+                encoding="utf-8",
+            )
+            (app / "deployment" / "docker-compose.yml").write_text(
+                "services:\n  app:\n    environment:\n"
+                "      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}\n"
+                "      DATABASE_URL: postgres://app:${DB_PASSWORD}@db:5432/app\n",
+                encoding="utf-8",
+            )
+            (app / "resources" / "views" / "app.blade.php").write_text(
+                "{{-- const token = \"ghp_1234567890abcdef\"; --}}\n"
+                "<!-- <script>const k = \"sk_live_AbCdEf1234567890\";</script> -->\n"
+                "<div>Safe Template</div>\n",
+                encoding="utf-8",
+            )
+            (app / "resources" / "js" / "app.ts").write_text(
+                "// const secret = \"ghp_1234567890abcdef\";\n"
+                "const apiUrl = 'https://example.com/api';\n",
+                encoding="utf-8",
+            )
+            clean_res = sec_mod.scan_target(app, "go")
+            self.assertTrue(clean_res["passed"], clean_res)
+
+            # Now introduce real leaks across .env, Dockerfile, compose, toml, html, and ts
+            (app / ".env").write_text("DB_PASSWORD=ProdRealPassword99!\n", encoding="utf-8")
+            (app / "Dockerfile").write_text("FROM golang:1.25\nENV AWS_ACCESS_KEY_ID=AKIA1234567890ABCDEF\n", encoding="utf-8")
+            (app / "deployment" / "docker-compose.prod.yml").write_text(
+                "services:\n  db:\n    environment:\n      - POSTGRES_PASSWORD=RealComposePassword1\n",
+                encoding="utf-8",
+            )
+            (app / "config.toml").write_text('dsn = "postgres://admin:prodpass@db.internal:5432/app"\n', encoding="utf-8")
+            (app / "resources" / "views" / "page.html").write_text(
+                '<script>const stripeKey = "sk_live_AbCdEf1234567890";</script>\n',
+                encoding="utf-8",
+            )
+            (app / "resources" / "js" / "leak.ts").write_text(
+                'const ghToken = "ghp_1234567890abcdef1234";\nconst jwtSecret = "camelCaseSecretValue";\n',
+                encoding="utf-8",
+            )
+            (app / ".env.example").write_text("STRIPE_SECRET=sk_live_LeakedEvenInExample1\n", encoding="utf-8")
+
+            bad_res = sec_mod.scan_target(app, "go")
+            self.assertFalse(bad_res["passed"])
+            secret_files = {f["file"] for f in bad_res["blocking_findings"] if f["rule"] == "hardcoded_secret"}
+            self.assertEqual(
+                secret_files,
+                {
+                    ".env",
+                    ".env.example",
+                    "Dockerfile",
+                    "config.toml",
+                    "deployment/docker-compose.prod.yml",
+                    "resources/js/leak.ts",
+                    "resources/views/page.html",
+                },
+            )
+
+    def test_security_scanner_expanded_sqli_cors_csrf_and_webhook_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            go_app = Path(tmp) / "go-vulns"
+            (go_app / "handlers" / "webhooks").mkdir(parents=True)
+            (go_app / "routes").mkdir(parents=True)
+
+            (go_app / "handlers" / "orders.go").write_text(
+                "package handlers\n"
+                "import (\n\t\"fmt\"\n\t\"strings\"\n)\n"
+                "func BadQueries(id string, col string) {\n"
+                "\t_ = db.Select(&rows, fmt.Sprintf(\"status = '%s'\", id))\n"
+                "\t_ = db.SelectOne(&row, \"SELECT * FROM orders WHERE id = \" + id)\n"
+                "\t_ = db.Where(\"tenant_id = \" + id)\n"
+                "\t_ = db.First(&row, \"slug = \" + id)\n"
+                "\tfrag := fmt.Sprintf(\"AND %s = ?\", col)\n"
+                "\tvar sb strings.Builder\n"
+                "\tsb.WriteString(fmt.Sprintf(\"WHERE id = %s\", id))\n"
+                "\tq := \"SELECT * FROM orders \" +\n"
+                "\t\t\"WHERE user_id = \" + id\n"
+                "\t_, _ = frag, q\n"
+                "}\n"
+                "func SafeQueries(id string) {\n"
+                "\t_ = db.Where(\"a + b = ?\", id)\n"
+                "\t_ = db.Select(&rows, \"SELECT a + b FROM orders WHERE id = $1\", id)\n"
+                "\tq := \"SELECT * FROM orders \" +\n"
+                "\t\t\"WHERE id = $1\"\n"
+                "\t_ = q\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (go_app / "routes" / "api.go").write_text(
+                "package routes\n"
+                "func resolveCorsOrigin(r *web.Request) string {\n"
+                "\torigin := r.Header.Get(\"Origin\")\n"
+                "\treturn origin\n"
+                "}\n"
+                "var badCORS = HandleCORS{\n"
+                "\tAllowedOrigins: []string{\"*\"},\n"
+                "\tAllowCredentials: true,\n"
+                "}\n"
+                "var badFunc = AllowOriginFunc: func(r *web.Request, o string) bool { return true }\n"
+                "func mount(route *routing.Router) {\n"
+                "\troute.Without(ValidateCSRFToken{}).Post(\"/x\", h)\n"
+                "\t_ = ValidateCSRFToken{Except: []string{\"*\"}}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (go_app / "handlers" / "webhooks" / "github.go").write_text(
+                "package webhooks\n"
+                "func Verify(computed string, headerVal string, a string, signature string) bool {\n"
+                "\tif computed == headerVal { return true }\n"
+                "\treturn a == signature\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            res = sec_mod.scan_target(go_app, "go")
+            self.assertFalse(res["passed"])
+            rules = {f["rule"] for f in res["blocking_findings"]}
+            self.assertIn("raw_sql_concat", rules)
+            self.assertIn("raw_sql_sprintf", rules)
+            self.assertIn("raw_sql_multiline_builder", rules)
+            self.assertIn("cors_origin_reflection", rules)
+            self.assertIn("wildcard_cors_with_credentials", rules)
+            self.assertIn("csrf_protection_disabled", rules)
+            self.assertIn("non_constant_time_webhook_sig", rules)
+
+            # Verify safe queries on lines 18-24 did not trigger false positives
+            sqli_lines = {
+                f["line"]
+                for f in res["blocking_findings"]
+                if f["file"] == "handlers/orders.go" and f["rule"].startswith("raw_sql")
+            }
+            self.assertTrue(all(ln < 17 for ln in sqli_lines), sqli_lines)
+            self.assertTrue({7, 8, 9, 10, 11, 13, 15}.issubset(sqli_lines), sqli_lines)
+
+    def test_security_scanner_mass_assignment_route_downgrade_traversal_and_tenant(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            go_app = ws / "go-authz"
+            (go_app / "handlers" / "orders").mkdir(parents=True)
+            (go_app / "handlers" / "downloads").mkdir(parents=True)
+            (go_app / "routes").mkdir(parents=True)
+
+            (go_app / "handlers" / "orders" / "orders.go").write_text(
+                "package orders\n"
+                "type OrderHandler struct{}\n"
+                "func (h *OrderHandler) List(r *web.Request) {\n"
+                "\tif tid := r.Header.Get(\"X-Tenant-ID\"); tid != \"\" {\n"
+                "\t\t_ = db.Table(\"orders\").Where(\"tenant_id\", \"=\", tid)\n"
+                "\t}\n"
+                "}\n"
+                "func (h *OrderHandler) Update(r *web.Request) {\n"
+                "\tvar order models.Order\n"
+                "\t_ = r.BindInto(&order)\n"
+                "\t_ = db.Table(\"orders\").Where(\"id\", r.Param(\"id\"))\n"
+                "}\n"
+                "func (h *OrderHandler) SafeDTO(r *web.Request) {\n"
+                "\tvar form UpdateOrder\n"
+                "\t_ = r.BindInto(&form)\n"
+                "\t_ = tid_tenant\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (go_app / "handlers" / "downloads" / "downloads.go").write_text(
+                "package downloads\n"
+                "func DownloadPublic(r *web.Request) *web.Response {\n"
+                "\tp := filepath.Join(\"storage\", r.PathValue(\"path\"))\n"
+                "\treturn web.Download(p, \"file\")\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (go_app / "routes" / "laravel_migrate_generated.go").write_text(
+                "package routes\n"
+                "func RegisterGeneratedAPI(route *routing.Router) {\n"
+                "\tapi := route\n"
+                "\tauthAPI := api.Middleware(middleware.RequireSanctumBearer())\n"
+                "\trbacAPI0 := authAPI.Middleware(middleware.RequireRoleOrPermission(\"role:admin\"))\n"
+                "\tapi.Get(\"/orders\", orders.List)\n"
+                "\tauthAPI.Post(\"/admin/invoices\", invoices.Store)\n"
+                "\trbacAPI0.Delete(\"/admin/invoices/{id}\", invoices.Destroy)\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            inv_path = ws / "inv.json"
+            inv_path.write_text(
+                json.dumps(
+                    {
+                        "tenancy_and_databases": {"multi_tenancy": {"detected": True, "tenant_scoped_tables": ["orders"]}},
+                        "routes": [
+                            {"method": "get", "uri": "/api/orders", "middleware": ["auth:sanctum"]},
+                            {"method": "post", "uri": "/api/admin/invoices", "middleware": ["auth:sanctum", "role:admin"]},
+                            {"method": "delete", "uri": "/api/admin/invoices/{id}", "middleware": ["auth:sanctum", "role:admin"]},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            res = sec_mod.scan_target(go_app, "go", audit_inventory_json=inv_path)
+            self.assertFalse(res["passed"])
+            block_rules = {f["rule"] for f in res["blocking_findings"]}
+            adv_rules = {f["rule"] for f in res["advisory_warnings"]}
+            self.assertIn("mass_assignment_model_bind", block_rules)
+            self.assertIn("symlink_path_traversal_risk", block_rules)
+            self.assertIn("route_auth_downgrade", block_rules)
+            self.assertIn("untrusted_tenant_header", adv_rules)
+            self.assertIn("tenant_scope_missing", adv_rules)
+
+            # Verify only the downgraded routes flagged (DELETE /admin/invoices/{id} has auth + role:admin so passes)
+            downgrades = [f for f in res["blocking_findings"] if f["rule"] == "route_auth_downgrade"]
+            self.assertEqual(len(downgrades), 2, downgrades)
+            self.assertTrue(any("GET /orders" in d["snippet"] for d in downgrades))
+            self.assertTrue(any("POST /admin/invoices" in d["snippet"] for d in downgrades))
+            self.assertFalse(any("DELETE /admin/invoices" in d["snippet"] for d in downgrades))
+
+            # Verify Rust route auth downgrade + sync fn tenant check
+            rs_app = ws / "rust-authz"
+            (rs_app / "src" / "http" / "handlers").mkdir(parents=True)
+            (rs_app / "src" / "http" / "middleware").mkdir(parents=True)
+            (rs_app / "src" / "routes").mkdir(parents=True)
+            (rs_app / "src" / "http" / "handlers" / "orders.rs").write_text(
+                "pub fn list(req: Request) -> Response {\n"
+                "    let _ = sqlx::query(\"SELECT * FROM orders\");\n"
+                "    Response::default()\n"
+                "}\n"
+                "pub async fn create(Json(body): Json<models::Order>) -> Response {\n"
+                "    let _ = body;\n"
+                "    Response::default()\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (rs_app / "src" / "http" / "middleware" / "rbac.rs").write_text(
+                "pub async fn require_rbac_role_admin() {}\n",
+                encoding="utf-8",
+            )
+            (rs_app / "src" / "routes" / "api.rs").write_text(
+                "pub fn routes(route: &mut Router) {\n"
+                "    route.get(\"/orders\", orders::list);\n"
+                "    route.middleware(require_sanctum_bearer).group(|route| {\n"
+                "        route.post(\"/admin/invoices\", invoices::store);\n"
+                "        route.middleware(require_rbac_role_admin).group(|route| {\n"
+                "            route.delete(\"/admin/invoices/{id}\", invoices::destroy);\n"
+                "        });\n"
+                "    });\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rs_res = sec_mod.scan_target(rs_app, "rust", audit_inventory_json=inv_path)
+            self.assertFalse(rs_res["passed"])
+            rs_blocks = {f["rule"] for f in rs_res["blocking_findings"]}
+            rs_adv = {f["rule"] for f in rs_res["advisory_warnings"]}
+            self.assertIn("mass_assignment_model_bind", rs_blocks)
+            self.assertIn("route_auth_downgrade", rs_blocks)
+            self.assertIn("tenant_scope_missing", rs_adv)
+            rs_down = [f for f in rs_res["blocking_findings"] if f["rule"] == "route_auth_downgrade"]
+            self.assertEqual(len(rs_down), 2, rs_down)
+
 
 if __name__ == "__main__":
     unittest.main()
