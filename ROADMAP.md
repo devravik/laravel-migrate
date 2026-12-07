@@ -1486,3 +1486,71 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
   - `_compute_switch_readiness` (`L493-666`): reads wrong unscoped `verification/security-scan.json` instead of `_resolve_ver_json(mig, "security-scan.json", active)` (`L636`); passes `model_hidden_redaction` via `any(...)` across all `$hidden` columns & file-wide substrings (`L582-586`); passes `route_crud_coverage` from `route-mapping.json` without checking missing audited routes (`L526-540`); passes `three_way_runtime_parity` on stale/trivial specs (`L610-614`); omits `native_gates`, non-CORS security findings, `migration_history`, `applied_migrations`, `source_drift`, `target_drift`, `deployment_readiness`, and `compatibility_ledger` from `ready_to_switch`.
   - `build_parity_report` (`L822-1256`): can emit `overall_status = "verified"` (`L1126-1127`) when `switch_readiness["status"]` or `dual_target["dual_target_status"]` is `"partially_verified"`/`"unverified"`; `_compute_dual_target_summary` (`L733-740`) marks `"verified"` even with `native_gates = "unverified"`, `security_scan = "unverified"`, `plan_approved = False`, and `0` verified features; stateless `state_compatibility` conflicts with `_compute_switch_readiness` (`L1047` vs `L623`); omits `check_target_drift`; leaks Go artifacts into Rust via unscoped fallback (`L30-35, L843`) and renders legacy unscoped `state["features"]` (`L1150, L1240`); test translation coverage (`L108`) uses substring match (`test_user` matches unrelated tests) and ignores test pass status.
 - **Acceptance Criteria**: Require complete, non-empty, target-scoped evidence across all routes/tables/jobs/gates/drift checks in `build_compatibility_ledger`, `_compute_switch_readiness`, `_compute_dual_target_summary`, and `build_parity_report`, eliminating all false `"verified"` promotions and unscoped cross-target leakage.
+
+---
+
+## Phase 25: Production Evidence, Benchmark Integrity & Live Cutover Validation (`M119 - M122`)
+
+### 129. M119 - P0: Eliminate Manufactured Evidence & Fix Three-Way Benchmark Integrity (`test_live_three_way_production_switch.py`)
+- **Status**: `[x]` Completed
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `tests/test_live_three_way_production_switch.py`
+- **Practical Gaps Identified**:
+  - Manually writes passing verification artifacts (`native-gates.json`, `security-scan.json`, `differential-results.json`, `migration-history.json`, `applied-migrations.json`, and `compatible=True` / `parity=True` DB parity) instead of executing the actual engines and tools.
+  - Checks only that `switch_readiness` is not `"failed"` instead of requiring `ready_to_switch == True`.
+  - Uses conditional assertions on route mappings so missing CRUD routes can escape detection.
+  - Approves only the Go plan (`approve_plan(ws, "go")`) while invoking the Rust scaffold directly without explicit plan approval.
+  - Uses a custom `Auth::viaRequest` closure guard imitating Sanctum instead of installing/exercising `laravel/sanctum` (or labeling the fixture accurately when offline), and leaves a large block of unresolved development narration comments.
+- **Acceptance Criteria**:
+  - Remove all manually manufactured passing verification JSON artifacts and development narration comments.
+  - Execute the actual `run_native_quality_gates`, `scan_target`, `compare_migrations` / `compare_applied_migrations`, `replay_all` / `compare_three_way_runtimes`, and `compare_schemas` + `compute_delta` checks for both Go and Rust targets.
+  - Approve plans for both Go and Rust targets (`approve_plan(ws, "go")` and `approve_plan(ws, "rust")`).
+  - Require exact unconditional route-mapping coverage for every audited route and assert `switch_readiness["ready_to_switch"] is True`.
+  - Install and exercise real `laravel/sanctum` package token issuance/validation/revocation (or clearly separate and label custom guard fixtures if testing custom auth).
+
+### 130. M120 - P0: Independent Database Migration, Populated Data Reconciliation & Recovery Validation
+- **Status**: `[x]` Completed
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `tests/test_live_three_way_production_switch.py`
+  - `tests/test_live_postgres_full_migration.py`
+  - `engine/database-comparator/compare_database.py`
+- **Practical Gaps Identified**:
+  - Live three-way benchmark shares a single PostgreSQL database across PHP, Go, and Rust, which proves coexistence but does not prove independent target database provisioning, migration, and reconciliation.
+- **Acceptance Criteria**:
+  - Provision separate source and target PostgreSQL databases (and schemas).
+  - Translate source schema DDL cleanly and run native Go and Rust migrations against independent target databases.
+  - Populate representative production-like data (foreign keys, enums, JSON, decimals, timestamps, nullable/soft-deleted rows, large text/binary values) and execute chunked `etl_sync_tables`.
+  - Run full live `compare_schemas`, row-level `stream_compare_tables`, sequence `setval` continuity, index, and constraint comparisons between source and target databases.
+  - Test interrupted ETL (mid-batch failure/checkpoint abort) followed by idempotent checkpointed resume and recovery with zero duplicate or missing rows.
+  - Test rollback back to PHP after target writes without losing writes or regressing sequences.
+
+### 131. M121 - P0: End-to-End Genuine Laravel Workflow & Unsupported-Feature Blocking Validation
+- **Status**: `[x]` Completed
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `tests/test_live_three_way_production_switch.py`
+  - `tests/test_e2e_real_laravel_migration.py`
+- **Practical Gaps Identified**:
+  - Need full unpatched `audit -> plan -> approval -> migrate -> verify` validation independently for both Go and Rust targets against a genuine Laravel PHP app, plus explicit negative proof that unsupported features block switch readiness.
+- **Acceptance Criteria**:
+  - Execute the full pipeline (`audit -> plan -> approve-plan -> generate/migrate -> verify`) independently for both Go and Rust against a genuine Composer-installed Laravel PHP app.
+  - Assert generated Go and Rust apps pass native build/tests, security scans, and differential replay cleanly without manually patching generated target code or verification reports.
+  - Add negative E2E coverage verifying that unsupported or unverified features/routes/tables block `switch_readiness["ready_to_switch"]` and `compatibility_ledger` rather than being silently skipped.
+
+### 132. M122 - P1: Production Operational, Gateway Switching, Continuity & Soak Validation
+- **Status**: `[x]` Completed
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `tests/test_live_three_way_production_switch.py`
+  - `tests/test_live_docker_compose_stack.py`
+  - `tests/test_live_coexistence_and_rollback.py`
+- **Practical Gaps Identified**:
+  - Live benchmarks need end-to-end operational proof of real gateway HTTP traffic switching, full PHP rollback after Go and Rust writes, queue/session/Redis/storage/external integration continuity, zero-drop graceful shutdown during active requests, and representative workload/soak stability.
+- **Acceptance Criteria**:
+  - Route live client HTTP requests through the Nginx coexistence gateway, dynamically switch active backend (`PHP -> Go -> Rust -> PHP` via `switch-backend.sh`), and verify zero customer-visible contract breaks.
+  - Perform concurrent Go and Rust writes followed by full rollback to PHP and verify PHP reads all target writes and continues monotonic writes cleanly.
+  - Verify live queue worker job execution, Redis/DB session & cache sharing, storage upload/download continuity, and outbound VCR/external webhook continuity across runtimes.
+  - Issue active in-flight HTTP requests during backend switching and `SIGTERM` graceful shutdown and assert zero dropped/5xx responses.
+  - Add a repeatable representative workload and multi-minute/multi-iteration soak test checking latency p95, error rate, and memory stability.

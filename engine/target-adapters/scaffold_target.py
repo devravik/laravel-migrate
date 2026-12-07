@@ -3302,7 +3302,7 @@ def generate_from_audit(
             if has_timestamps:
                 r_lines.append("            table.timestamps();")
             if len(pk_cols) > 1:
-                r_lines.append(f"            table.primary(&[{', '.join(_go_escape(c) for c in pk_cols)}]);")
+                r_lines.append(f"            table.primary([{', '.join(_go_escape(c) for c in pk_cols)}]);")
             raw_index_sqls_rs: list[str] = []
             db_driver_rs = str(
                 ((inventory.get("tenancy_and_databases") or {}).get("default_connection"))
@@ -3315,22 +3315,22 @@ def generate_from_audit(
                 if ix["where"] or ix["expressions"] or ix["include"] or ix["orders"] or ix["deferrable"]:
                     raw_index_sqls_rs.append(_build_index_raw_sql(tbl, ix, driver=db_driver_rs))
                 elif ix["unique"]:
-                    line = f"            table.unique(&[{', '.join(_go_escape(c) for c in ix['columns'])}])"
+                    line = f"            table.unique([{', '.join(_go_escape(c) for c in ix['columns'])}])"
                     if ix["name"]:
                         line += f".name({_go_escape(ix['name'])})"
                     r_lines.append(line + ";")
                 elif ix["kind"] == "fulltext":
-                    line = f"            table.full_text(&[{', '.join(_go_escape(c) for c in ix['columns'])}])"
+                    line = f"            table.full_text([{', '.join(_go_escape(c) for c in ix['columns'])}])"
                     if ix["name"]:
                         line += f".name({_go_escape(ix['name'])})"
                     r_lines.append(line + ";")
                 elif ix["kind"] == "spatial":
-                    line = f"            table.spatial_index(&[{', '.join(_go_escape(c) for c in ix['columns'])}])"
+                    line = f"            table.spatial_index([{', '.join(_go_escape(c) for c in ix['columns'])}])"
                     if ix["name"]:
                         line += f".name({_go_escape(ix['name'])})"
                     r_lines.append(line + ";")
                 else:
-                    line = f"            table.index(&[{', '.join(_go_escape(c) for c in ix['columns'])}])"
+                    line = f"            table.index([{', '.join(_go_escape(c) for c in ix['columns'])}])"
                     if ix["algorithm"]:
                         line += f".algorithm({_go_escape(ix['algorithm'])})"
                     if ix["name"]:
@@ -3365,12 +3365,12 @@ def generate_from_audit(
                 if ix["where"] or ix["expressions"] or ix["include"] or ix["orders"] or ix["deferrable"]:
                     ext_raw_sqls_rs.append(_build_index_raw_sql(tbl, ix))
                 elif ix["unique"]:
-                    line = f"            table.unique(&[{', '.join(_go_escape(c) for c in ix['columns'])}])"
+                    line = f"            table.unique([{', '.join(_go_escape(c) for c in ix['columns'])}])"
                     if ix["name"]:
                         line += f".name({_go_escape(ix['name'])})"
                     ext_lines_rs.append(line + ";")
                 else:
-                    line = f"            table.index(&[{', '.join(_go_escape(c) for c in ix['columns'])}])"
+                    line = f"            table.index([{', '.join(_go_escape(c) for c in ix['columns'])}])"
                     if ix["name"]:
                         line += f".name({_go_escape(ix['name'])})"
                     ext_lines_rs.append(line + ";")
@@ -3959,7 +3959,7 @@ def generate_from_audit(
             ]
             rs_index_query_init = _rs_base_query("q", include_request_tenant=True, skip_soft_delete=soft_deletes_rs)
             rh_lines.extend([
-                "fn decode_query_component(raw: &str) -> String {",
+                "#[allow(clippy::collapsible_if)]\nfn decode_query_component(raw: &str) -> String {",
                 "    let replaced = raw.replace('+', \" \");",
                 "    let bytes = replaced.as_bytes();",
                 "    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());",
@@ -4067,7 +4067,7 @@ def generate_from_audit(
                 show_sig_rs = (
                     "pub async fn show(Params(params): Params<HashMap<String, String>>, request: Request) -> laravel::Result<Response> {"
                     if nested_p_rs
-                    else f"pub async fn show(Params(id): Params<{lookup_rust_t}>, request: Request) -> laravel::Result<Response> {{"
+                    else f"pub async fn show(Params(id): Params<{lookup_rust_t}>, {'request' if (has_tenant_rs and tenant_col_rs) else '_request'}: Request) -> laravel::Result<Response> {{"
                 )
                 show_id_bind = (
                     [f'    let id = params.get("id").cloned().unwrap_or_default();']
@@ -4248,13 +4248,13 @@ def generate_from_audit(
                         upd_sig_rs,
                         *upd_id_bind,
                         *_rs_base_query("q", include_request_tenant=True),
-                        f'    let mut item: {m_name} = q.filter(col("{lookup_col_rs}").eq(id.clone())).first().await?.or_abort(404)?;',
+                        f'    let mut item: {m_name} = q.filter(col("{lookup_col_rs}").eq(id{".clone()" if (nested_p_rs or lookup_rust_t == "String") else ""})).first().await?.or_abort(404)?;',
                         f"    let form: Update{m_name} = request.validate::<Update{m_name}>().await?;",
                         *hashed_upd_prep_rs,
                         f"    item.update().fill(&form){upd_extra_chain}.await?;",
                         *[f"    {ln}" for ln in extra_upd_chains_rs],
                         *_rs_base_query("q_ref", include_request_tenant=False),
-                        f'    let refreshed: {m_name} = q_ref.filter(col("{pk_col}").eq(item.{pk_col}.clone())).first().await?.or_abort(404)?;',
+                        f'    let refreshed: {m_name} = q_ref.filter(col("{pk_col}").eq(item.{pk_col}{".clone()" if _col_rust_type(pk_col, cols.get(pk_col, {}), True, force_nullable=False)[0] == "String" else ""})).first().await?.or_abort(404)?;',
                         f"    Ok(Json({_rs_wrap_expr('refreshed')}).into_response())",
                         "}",
                     ])
@@ -4271,7 +4271,7 @@ def generate_from_audit(
                 del_sig_rs = (
                     "pub async fn destroy(Params(params): Params<HashMap<String, String>>, request: Request) -> laravel::Result<Response> {"
                     if nested_p_rs
-                    else f"pub async fn destroy(Params(id): Params<{lookup_rust_t}>, request: Request) -> laravel::Result<Response> {{"
+                    else f"pub async fn destroy(Params(id): Params<{lookup_rust_t}>, {'request' if (has_tenant_rs and tenant_col_rs) else '_request'}: Request) -> laravel::Result<Response> {{"
                 )
                 rh_lines.extend([
                     "",
@@ -4282,7 +4282,7 @@ def generate_from_audit(
                     *(
                         [
                             "    db::transaction(async |_| {",
-                            f'        db::table("{tbl}").filter(col("{pk_col}").eq(item.{pk_col}.clone())).update(db::values! {{ deleted_at: laravel::now() }}).await',
+                            f'        db::table("{tbl}").filter(col("{pk_col}").eq(item.{pk_col}{".clone()" if _col_rust_type(pk_col, cols.get(pk_col, {}), True, force_nullable=False)[0] == "String" else ""})).update(db::values! {{ deleted_at: laravel::now() }}).await',
                             "    }).await?;",
                         ]
                         if soft_deletes_rs
@@ -4297,7 +4297,7 @@ def generate_from_audit(
                     rest_sig_rs = (
                         "pub async fn restore(Params(params): Params<HashMap<String, String>>, request: Request) -> laravel::Result<Response> {"
                         if nested_p_rs
-                        else f"pub async fn restore(Params(id): Params<{lookup_rust_t}>, request: Request) -> laravel::Result<Response> {{"
+                        else f"pub async fn restore(Params(id): Params<{lookup_rust_t}>, {'request' if (has_tenant_rs and tenant_col_rs) else '_request'}: Request) -> laravel::Result<Response> {{"
                     )
                     rh_lines.extend([
                         "",
@@ -4306,7 +4306,7 @@ def generate_from_audit(
                         *_rs_base_query("q", include_request_tenant=True, skip_soft_delete=True),
                         f'    let item: {m_name} = q.filter(col("{lookup_col_rs}").eq(id)).first().await?.or_abort(404)?;',
                         "    db::transaction(async |_| {",
-                        f'        db::table("{tbl}").filter(col("{pk_col}").eq(item.{pk_col}.clone())).update(db::values! {{ deleted_at: Option::<laravel::time::Timestamp>::None }}).await',
+                        f'        db::table("{tbl}").filter(col("{pk_col}").eq(item.{pk_col}{".clone()" if _col_rust_type(pk_col, cols.get(pk_col, {}), True, force_nullable=False)[0] == "String" else ""})).update(db::values! {{ deleted_at: Option::<laravel::time::Timestamp>::None }}).await',
                         "    }).await?;",
                         *_rs_base_query("q_after", include_request_tenant=False),
                         f'    let restored: {m_name} = q_after.filter(col("{pk_col}").eq(item.{pk_col})).first().await?.or_abort(404)?;',
@@ -4690,14 +4690,18 @@ def generate_from_audit(
 
         _emit_rust_async_artifacts(inventory, _write, existing_root=t_root)
 
+        cargo_bin = shutil.which("cargo")
         rustfmt = shutil.which("rustfmt")
-        if rustfmt and generated_files:
-            rs_paths = [str(t_root / rel) for rel in generated_files if rel.endswith(".rs") and (t_root / rel).is_file()]
-            if rs_paths:
-                subprocess.run([rustfmt, *rs_paths], check=False, capture_output=True, text=True)
-                for rel in generated_files:
-                    if rel.endswith(".rs") and (t_root / rel).is_file():
-                        new_manifest[rel] = hashlib.sha256((t_root / rel).read_bytes()).hexdigest()
+        if generated_files:
+            if cargo_bin and (t_root / "Cargo.toml").is_file():
+                subprocess.run([cargo_bin, "fmt", "--quiet"], cwd=str(t_root), check=False, capture_output=True, text=True)
+            elif rustfmt:
+                rs_paths = [str(t_root / rel) for rel in generated_files if rel.endswith(".rs") and (t_root / rel).is_file()]
+                if rs_paths:
+                    subprocess.run([rustfmt, "--edition", "2021", *rs_paths], check=False, capture_output=True, text=True)
+            for rel in generated_files:
+                if rel.endswith(".rs") and (t_root / rel).is_file():
+                    new_manifest[rel] = hashlib.sha256((t_root / rel).read_bytes()).hexdigest()
 
     stage_dir.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps({"schema_version": 1, "kind": kind, "files": new_manifest}, indent=2) + "\n", encoding="utf-8")
@@ -4861,7 +4865,7 @@ def _sanctum_rust_source(eff_tables: dict[str, Any] | None = None, user_morph: s
                 "    data.push(0x80);",
                 "    while (data.len() % 64) != 56 { data.push(0); }",
                 "    data.extend_from_slice(&bit_len.to_be_bytes());",
-                "    for chunk in data.chunks_exact(64) {",
+                "    #[allow(clippy::chunks_exact_to_as_chunks)] for chunk in data.chunks_exact(64) {",
                 "        let mut w = [0u32; 64];",
                 "        for i in 0..16 {",
                 "            w[i] = u32::from_be_bytes([chunk[i*4], chunk[i*4+1], chunk[i*4+2], chunk[i*4+3]]);",
@@ -4932,7 +4936,7 @@ def _sanctum_rust_source(eff_tables: dict[str, Any] | None = None, user_morph: s
                 "        return Ok(Some(unauth_response()));",
                 "    }",
                 f'    if tok_row.tokenable_type.ends_with("\\\\User") || tok_row.tokenable_type == "{user_morph}" {{',
-                "        let uid = tok_row.tokenable_id.clone();",
+                "        let uid = tok_row.tokenable_id;",
                 f'        let cnt: Option<i64> = db::query!("SELECT COUNT(*) FROM users WHERE {u_pk_col} = {{uid}}").scalar().await?;',
                 "        if cnt == Some(0) {",
                 "            return Ok(Some(unauth_response()));",
@@ -5235,7 +5239,7 @@ def _emit_rust_compat_artifacts(
             "    data.push(0x80);",
             "    while (data.len() % 64) != 56 { data.push(0); }",
             "    data.extend_from_slice(&bit_len.to_be_bytes());",
-            "    for chunk in data.chunks_exact(64) {",
+            "    #[allow(clippy::chunks_exact_to_as_chunks)] for chunk in data.chunks_exact(64) {",
             "        let mut w = [0u32; 64];",
             "        for i in 0..16 { w[i] = u32::from_be_bytes([chunk[i*4], chunk[i*4+1], chunk[i*4+2], chunk[i*4+3]]); }",
             "        for i in 16..64 {",
@@ -5735,7 +5739,7 @@ def _emit_rust_auth_handler(
         "    data.push(0x80);",
         "    while (data.len() % 64) != 56 { data.push(0); }",
         "    data.extend_from_slice(&bit_len.to_be_bytes());",
-        "    for chunk in data.chunks_exact(64) {",
+        "    #[allow(clippy::chunks_exact_to_as_chunks)] for chunk in data.chunks_exact(64) {",
         "        let mut w = [0u32; 64];",
         "        for i in 0..16 { w[i] = u32::from_be_bytes([chunk[i*4], chunk[i*4+1], chunk[i*4+2], chunk[i*4+3]]); }",
         "        for i in 16..64 {",
@@ -5798,7 +5802,7 @@ def _emit_rust_auth_handler(
         "        .insert_get_id(",
         "            db::values! {",
         f'                tokenable_type: "{user_morph}",',
-        f"                tokenable_id: u.{u_pk_col}.clone(),",
+        f"                tokenable_id: u.{u_pk_col}{'.clone()' if rs_uid_t == 'String' else ''},",
         "                name: dev_name,",
         "                token: hashed,",
         '                abilities: r#"["*"]"#,',
@@ -6528,7 +6532,7 @@ def _rbac_rust_source(
     u_pk_col = _users_pk_col(eff_tables)
     _, _, rs_uid_t = _users_pk_spec(eff_tables)
     role_fetch: list[str] = [
-        "        let uid = tok_row.tokenable_id.clone();",
+        "        let uid = tok_row.tokenable_id;",
         "        let mtype = &tok_row.tokenable_type;",
         f'        let morph_alias = "{user_morph}";',
     ]
@@ -6553,7 +6557,7 @@ def _rbac_rust_source(
         if has_spatie_perms or has_spatie_model_perms:
             if not has_spatie and not has_user_role:
                 role_fetch = [
-                    "        let uid = tok_row.tokenable_id.clone();",
+                    "        let uid = tok_row.tokenable_id;",
                     "        let mtype = &tok_row.tokenable_type;",
                     f'        let morph_alias = "{user_morph}";',
                 ]
