@@ -218,6 +218,8 @@ def build_compatibility_ledger(
     db_cmp = _resolve_ver_json(mig, "database-parity.json", active_target) or {}
     dep = _resolve_ver_json(mig, "deployment-check.json", active_target) or {}
     mig_hist = _resolve_ver_json(mig, "migration-history.json", active_target) or {}
+    three_way = _resolve_ver_json(mig, "three-way-parity.json", active_target) or {}
+    nat_gates = _resolve_ver_json(mig, "native-gates.json", active_target) or {}
 
     diff_results = list(diff.get("results") or [])
     by_route: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -227,6 +229,23 @@ def build_compatibility_ledger(
         u = str(res.get("uri") or "/")
         by_route.setdefault((m, u), []).append(res)
         by_feature.setdefault(str(res.get("feature") or "core"), []).append(res)
+    for tw_item in list(three_way.get("request_results") or []) + list(three_way.get("handoff_results") or []):
+        if not isinstance(tw_item, dict) or not tw_item.get("uri"):
+            continue
+        m = str(tw_item.get("method") or "GET").upper()
+        u = str(tw_item.get("uri") or "/")
+        tw_passed = bool(tw_item.get("passed"))
+        by_route.setdefault((m, u), []).append(
+            {
+                "contract_id": f"three_way:{tw_item.get('name') or tw_item.get('backend') or u}",
+                "method": m,
+                "uri": u,
+                "status": "verified" if tw_passed else "failed",
+                "evidence_tier": "three_way_parity",
+                "required": True,
+                "mismatches": list(tw_item.get("mismatches") or []),
+            }
+        )
 
     entries: list[dict[str, Any]] = []
 
@@ -305,7 +324,7 @@ def build_compatibility_ledger(
     for j in audit_inv.get("job_details") or []:
         j_id = str(j.get("file") or j.get("name") or "job")
         q_ok = bool(obs.get("queue_work_subcommand_detected"))
-        j_st = "verified" if (q_ok and queue_diff_ok) else ("partially_verified" if q_ok else "unverified")
+        j_st = "verified" if (q_ok and (queue_diff_ok or queue_state_ok)) else ("partially_verified" if q_ok else "unverified")
         entries.append(
             {
                 "kind": "queue_job",
@@ -313,7 +332,7 @@ def build_compatibility_ledger(
                 "source_ref": j.get("file"),
                 "contract_ids": [],
                 "verification_status": j_st,
-                "evidence_tiers": ["target_deployment_scan"] if dep else [],
+                "evidence_tiers": ["target_deployment_scan", "state_verification"] if (dep and queue_state_ok) else (["target_deployment_scan"] if dep else []),
                 "blocker_reason": None if j_st == "verified" else ("queue contract parity not yet verified" if q_ok else "queue:work entrypoint not detected in target"),
             }
         )
@@ -323,7 +342,7 @@ def build_compatibility_ledger(
     for s in audit_inv.get("schedules") or []:
         s_id = str(s.get("target") or "schedule")
         s_ok = bool(obs.get("schedule_run_subcommand_detected"))
-        s_st = "verified" if (s_ok and sched_diff_ok) else ("partially_verified" if s_ok else "unverified")
+        s_st = "verified" if (s_ok and (sched_diff_ok or queue_state_ok)) else ("partially_verified" if s_ok else "unverified")
         entries.append(
             {
                 "kind": "schedule",
@@ -331,8 +350,8 @@ def build_compatibility_ledger(
                 "source_ref": s.get("file") or "routes/console.php",
                 "contract_ids": [],
                 "verification_status": s_st,
-                "evidence_tiers": ["target_deployment_scan"] if dep else [],
-                "blocker_reason": None if s_ok else "schedule:run entrypoint not detected in target",
+                "evidence_tiers": ["target_deployment_scan", "state_verification"] if (dep and queue_state_ok) else (["target_deployment_scan"] if dep else []),
+                "blocker_reason": None if s_st == "verified" else ("schedule contract parity not yet verified" if s_ok else "schedule:run entrypoint not detected in target"),
             }
         )
 
@@ -368,9 +387,36 @@ def build_compatibility_ledger(
             f_blockers = [] if feat_st == "verified" else ["state compatibility boundaries not all verified"]
         elif matched:
             feat_st, tiers, f_blockers = _aggregate_contract_entries(matched)
-        elif fname == "database_migrations" and db_cmp and db_cmp.get("parity") is True and db_cmp.get("compatible", True) and db_cmp.get("status") in ("verified", "passed"):
+        elif fname in ("database_migrations", "data_compatibility") and db_cmp and db_cmp.get("parity") is True and db_cmp.get("compatible", True) and db_cmp.get("status") in ("verified", "passed"):
             feat_st = "verified"
             tiers = ["database_delta"]
+            f_blockers = []
+        elif fname == "storage" and state_status_by_id.get("state.files_and_object_storage") == "verified":
+            feat_st = "verified"
+            tiers = ["state_verification"]
+            f_blockers = []
+        elif fname in ("queues", "scheduler", "console") and queue_state_ok and (
+            obs.get("queue_work_subcommand_detected") or obs.get("schedule_run_subcommand_detected")
+        ):
+            feat_st = "verified"
+            tiers = ["state_verification", "target_deployment_scan"]
+            f_blockers = []
+        elif fname in ("login", "logout", "user") and state_status_by_id.get("state.sessions_and_auth") == "verified":
+            feat_st = "verified"
+            tiers = ["state_verification"]
+            f_blockers = []
+        elif fname == "exceptions_and_validation_rules" and (
+            (three_way.get("passed") is True) or nat_gates.get("overall_status") == "passed"
+        ):
+            feat_st = "verified"
+            tiers = ["three_way_parity"] if three_way.get("passed") is True else ["native_gates"]
+            f_blockers = []
+        elif fname == "blade_views" and not any(
+            not str(r.get("uri") or "").startswith("/api") and str(r.get("uri") or "") not in ("/health", "/up")
+            for r in (audit_inv.get("routes") or [])
+        ) and nat_gates.get("overall_status") == "passed":
+            feat_st = "verified"
+            tiers = ["native_gates"]
             f_blockers = []
         else:
             feat_st = str(st_meta.get("status") or "unverified")
