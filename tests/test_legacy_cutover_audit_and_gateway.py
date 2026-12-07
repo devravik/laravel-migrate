@@ -649,13 +649,14 @@ class TestOfflineLegacyCutoverParity(unittest.TestCase):
             for fn in ("func Index(", "func Show(", "func Store(", "func Update(", "func Destroy("):
                 self.assertIn(fn, go_orders_h)
             self.assertIn('WhereNull("deleted_at")', go_orders_h)
-            self.assertIn('.Where("tenant_id", "=", tid)', go_orders_h)
+            self.assertIn('.Where("tenant_id", "=", tenantID)', go_orders_h)
+            self.assertIn("verifyTenantMembership(r)", go_orders_h)
             self.assertIn(".Paginate(r, r.Page(perPage))", go_orders_h)
             self.assertIn('db.Values{"deleted_at": time.Now().UTC()}', go_orders_h)
             self.assertIn("model.Unique[models.Order]().Ignore(&item)", go_orders_h)
 
             go_routes = (go_dir / "routes" / "laravel_migrate_generated.go").read_text(encoding="utf-8")
-            self.assertIn('route.Get("/health"', go_routes)
+            self.assertIn('api.Get("/health"', go_routes)
             self.assertIn("authAPI :=", go_routes)
             self.assertIn("middleware.RequireSanctumBearer()", go_routes)
             self.assertIn('authAPI.Put("/orders/{id}"', go_routes)
@@ -796,22 +797,40 @@ class TestOfflineLegacyCutoverParity(unittest.TestCase):
             (go_dir / "models").mkdir(parents=True, exist_ok=True)
             (go_dir / "models" / "user.go").write_text('type User struct {\n\tPassword string `json:"-"`\n}\n', encoding="utf-8")
 
+            php_dir = ws / "legacy-php"
+            php_dir.mkdir(parents=True, exist_ok=True)
+            (php_dir / "composer.json").write_text('{"require":{"laravel/framework":"^12.0"}}', encoding="utf-8")
             (mig / "audit" / "inventory.json").write_text(
-                json.dumps({"models": [{"name": "User", "table": "users", "hidden": ["password"]}], "state_compatibility": []}),
+                json.dumps(
+                    {
+                        "models": [{"name": "User", "table": "users", "hidden": ["password"]}],
+                        "routes": [{"method": "GET", "uri": "/api/orders", "status": "implemented"}],
+                        "state_compatibility": [],
+                    }
+                ),
                 encoding="utf-8",
             )
-            (mig / "plans" / "go" / "plan.json").write_text(json.dumps({"features": []}), encoding="utf-8")
-            (mig / "state.json").write_text(
-                json.dumps({"active_target": "go", "targets": {"go": {"path": str(go_dir)}}, "features": {}}),
+            (mig / "audit" / "database.json").write_text(
+                json.dumps({"created_tables": ["orders"], "effective_schema": {"tables": {"orders": {"columns": {"id": {"type": "BIGINT"}}}}}}),
                 encoding="utf-8",
             )
+            (mig / "plans" / "go" / "plan.json").write_text(
+                json.dumps({"features": [{"feature": "orders", "name": "orders", "routes": [{"method": "GET", "uri": "/api/orders"}], "tables": ["orders"]}]}),
+                encoding="utf-8",
+            )
+            state_mod = _load("cutover_state", "engine/checkpoint-manager/state_manager.py")
+            state_mod.init_workspace(ws, source_path=php_dir, go_target=go_dir, active_target="go")
+            state_mod.update_feature(ws, "orders", "verified", target="go")
             (go_dir / ".laravel-migrate-generated" / "route-mapping.json").write_text(
                 json.dumps({"routes": [{"method": "GET", "uri": "/api/orders", "status": "implemented"}]}),
                 encoding="utf-8",
             )
             (mig / "verification" / "native-gates.json").write_text(json.dumps({"overall_status": "passed"}), encoding="utf-8")
             (mig / "verification" / "security-scan.json").write_text(json.dumps({"status": "verified", "passed": True}), encoding="utf-8")
-            (mig / "verification" / "differential-results.json").write_text(json.dumps({"overall_status": "verified", "results": []}), encoding="utf-8")
+            (mig / "verification" / "differential-results.json").write_text(
+                json.dumps({"overall_status": "verified", "results": [{"contract_id": "orders.get.1", "feature": "orders", "method": "GET", "uri": "/api/orders", "status": "verified", "evidence_tier": "target_replay"}]}),
+                encoding="utf-8",
+            )
             (mig / "verification" / "database-parity.json").write_text(json.dumps({"parity": True, "compatible": True, "status": "verified"}), encoding="utf-8")
             (mig / "verification" / "migration-history.json").write_text(json.dumps({"compatible": True}), encoding="utf-8")
             (mig / "verification" / "applied-migrations.json").write_text(json.dumps({"compatible": True}), encoding="utf-8")
@@ -820,7 +839,15 @@ class TestOfflineLegacyCutoverParity(unittest.TestCase):
                 encoding="utf-8",
             )
             (mig / "verification" / "three-way-parity.json").write_text(
-                json.dumps({"overall_status": "verified", "passed": True, "handoff_verified": True, "handoff_results": [{"passed": True}]}),
+                json.dumps(
+                    {
+                        "overall_status": "verified",
+                        "passed": True,
+                        "request_results": [{"name": "orders", "passed": True}],
+                        "handoff_verified": True,
+                        "handoff_results": [{"passed": True}],
+                    }
+                ),
                 encoding="utf-8",
             )
 

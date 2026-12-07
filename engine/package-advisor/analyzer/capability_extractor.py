@@ -344,6 +344,76 @@ _DOMAIN_RULES: list[dict[str, Any]] = [
         "preferred_tier": "existing_target_framework_capability",
         "supports_sidecar": False,
     },
+    {
+        "match_tokens": ("jwt-auth", "jwtauth", "tymon", "php-open-source-saver"),
+        "capabilities": ["jwt_signing_and_verification", "token_refresh_and_blacklist", "auth_guard_integration"],
+        "detected_labels": {
+            "JWTAuth": "JWT token issuing, refresh, and guard validation",
+            "JWTSubject": "User/entity JWT subject & custom claims interface",
+        },
+        "search_queries": {
+            "go": ["jwt authentication"],
+            "rust": ["jwt token validation"],
+        },
+        "compatibility_checks": [
+            "Match exact signing algorithm (HS256/RS256/EdDSA), `JWT_SECRET` / key paths, claim names (`sub`, `exp`, custom claims), and TTL",
+            "Preserve token invalidation/blacklist behavior across cutover",
+        ],
+        "developer_decisions": [
+            "Whether active PHP-issued JWT tokens must validate seamlessly in the Go/Rust service after cutover",
+        ],
+        "preferred_tier": "maintained_ecosystem_library",
+        "supports_sidecar": False,
+    },
+    {
+        "match_tokens": ("laravel-datatables", "datatables", "yajra"),
+        "capabilities": ["server_side_table_pagination", "column_sorting_and_filtering", "json_table_response_contract"],
+        "detected_labels": {
+            "DataTables": "Server-side DataTables JSON endpoint formatting",
+        },
+        "search_queries": {},
+        "compatibility_checks": [
+            "Preserve DataTables request/response schema (`draw`, `recordsTotal`, `recordsFiltered`, `data`, column ordering)",
+            "Allowlist sortable/searchable SQL columns explicitly instead of dynamic raw column interpolation",
+        ],
+        "developer_decisions": [
+            "Confirm which endpoints must retain the exact DataTables JSON wire schema for existing frontend widgets",
+        ],
+        "preferred_tier": "native_stdlib_implementation",
+        "supports_sidecar": False,
+    },
+    {
+        "match_tokens": ("carbon", "nesbot"),
+        "capabilities": ["timezone_aware_datetime", "date_formatting_and_arithmetic"],
+        "detected_labels": {
+            "Carbon": "Timezone-aware date/time formatting and arithmetic",
+        },
+        "search_queries": {},
+        "compatibility_checks": [
+            "Match PHP Carbon serialization formats (ISO-8601, Y-m-d H:i:s, timezone offsets) using Go `time` or Rust `chrono`/`jiff`",
+        ],
+        "developer_decisions": [
+            "Verify serialized timestamp precision and timezone normalization against existing API contracts",
+        ],
+        "preferred_tier": "native_stdlib_implementation",
+        "supports_sidecar": False,
+    },
+    {
+        "match_tokens": ("guzzlehttp", "guzzle"),
+        "capabilities": ["http_client_requests", "retries_timeouts_and_middleware"],
+        "detected_labels": {
+            "GuzzleHttp": "Outbound HTTP client requests, timeouts, and middleware",
+        },
+        "search_queries": {},
+        "compatibility_checks": [
+            "Port timeouts, retry backoff, base URIs, and auth headers using Go `net/http` client or Rust `reqwest`",
+        ],
+        "developer_decisions": [
+            "Audit external HTTP client timeouts, TLS settings, and retry idempotency",
+        ],
+        "preferred_tier": "native_stdlib_implementation",
+        "supports_sidecar": False,
+    },
 ]
 
 
@@ -417,28 +487,29 @@ def extract_capabilities(
     )
 
     all_rules = [*_CUSTOM_DOMAIN_RULES, *_load_workspace_capability_rules(source_dir), *_DOMAIN_RULES]
-    matched_rule: dict[str, Any] | None = None
-    best_hits = 0
-    for rule in all_rules:
+    matched_scored: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, rule in enumerate(all_rules):
         hits = sum(
             1
             for tok in rule["match_tokens"]
             if re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", signal_blob)
         )
-        if hits > best_hits:
-            best_hits = hits
-            matched_rule = rule
+        if hits > 0:
+            matched_scored.append((hits, -idx, rule))
+    matched_scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    matched_rules = [item[2] for item in matched_scored]
+    matched_rule = matched_rules[0] if matched_rules else None
 
     detected_functionality: list[str] = []
-    if matched_rule:
-        for sym_key, label in (matched_rule.get("detected_labels") or {}).items():
+    for rule in matched_rules:
+        for sym_key, label in (rule.get("detected_labels") or {}).items():
             if (
                 sym_key in (usage.get("used_traits_and_classes") or [])
                 or sym_key in (usage.get("method_calls_sample") or [])
                 or sym_key in (usage.get("related_tables") or [])
                 or sym_key in (usage.get("config_drivers") or [])
                 or any(sym_key in cfg for cfg in (usage.get("config_files") or []))
-            ):
+            ) and label not in detected_functionality:
                 detected_functionality.append(label)
 
     # Fallback directly to observed imports/methods/tables so we never fabricate usage
@@ -463,25 +534,38 @@ def extract_capabilities(
             )
 
     if matched_rule:
-        req_caps = list(matched_rule["capabilities"])
+        req_caps: list[str] = []
+        compat_checks: list[str] = []
+        dev_decisions: list[str] = []
+        queries: dict[str, list[str]] = {}
+        for rule in matched_rules:
+            for cap in rule.get("capabilities") or []:
+                if cap not in req_caps:
+                    req_caps.append(cap)
+            for chk in rule.get("compatibility_checks") or []:
+                if chk not in compat_checks:
+                    compat_checks.append(chk)
+            for dec in rule.get("developer_decisions") or []:
+                if dec not in dev_decisions:
+                    dev_decisions.append(dec)
+            for lang, q_list in (rule.get("search_queries") or {}).items():
+                bucket = queries.setdefault(lang, [])
+                for q in q_list or []:
+                    if q not in bucket:
+                        bucket.append(q)
         if usage.get("config_drivers"):
             for drv in usage["config_drivers"]:
                 cap = f"{drv}_driver"
                 if cap not in req_caps:
                     req_caps.append(cap)
-        queries = {
-            k: list(v) for k, v in (matched_rule.get("search_queries") or {}).items()
-        }
         # Enrich search query dynamically with active config driver when discovered in PHP config
         for lang in ("go", "rust"):
             if usage.get("config_drivers") and queries.get(lang):
                 drv = usage["config_drivers"][0]
                 if drv not in queries[lang][0]:
-                    queries[lang] = [f"{drv} {queries[lang][0]}"]
-        compat_checks = list(matched_rule["compatibility_checks"])
-        dev_decisions = list(matched_rule["developer_decisions"])
+                    queries[lang] = [f"{drv} {queries[lang][0]}", *queries[lang][1:]]
         preferred_tier = str(matched_rule["preferred_tier"])
-        supports_sidecar = bool(matched_rule["supports_sidecar"])
+        supports_sidecar = any(bool(r.get("supports_sidecar")) for r in matched_rules)
     else:
         req_caps = []
         if usage.get("method_calls_sample"):

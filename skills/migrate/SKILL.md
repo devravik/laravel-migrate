@@ -33,10 +33,9 @@ Implement planned features incrementally into the target Laravel Go or Laravel R
    - Re-read version-matched framework docs inside `<target_path>` whenever an API is uncertain.
    - Persist per-feature instruction evidence before/after writing each slice:
      ```bash
-     python3 <plugin-root>/engine/checkpoint-manager/state_manager.py record-framework-evidence --workspace . --feature <feature_id> --framework <laravel-go|laravel-rust> --framework-version <ver> --instruction AGENTS.md --instruction "<skill>/SKILL.md" --reviewed
+     python3 <plugin-root>/engine/checkpoint-manager/state_manager.py record-framework-evidence --workspace . --target <go|rust> --feature <feature_id> --framework <laravel-go|laravel-rust> --framework-version <ver> --instruction AGENTS.md --instruction "<skill>/SKILL.md" --reviewed
+     python3 <plugin-root>/engine/checkpoint-manager/state_manager.py begin-feature --workspace . --target <go|rust> --feature <feature_id> --step implement
      ```
-    python3 <plugin-root>/engine/checkpoint-manager/state_manager.py begin-feature --workspace . --target <go|rust> --feature <feature_id> --step implement
-    ```
 3. **Implement a complete vertical slice** following `<plugin-root>/targets/<go|rust>/architecture-rules.md` and `<plugin-root>/references/pragmatic-solid.md`:
    - When implementing `database_migrations` (priority 1), read the target's `database-and-models` skill and replicate all historical PHP migrations from `.laravel-migrate/audit/database.json` (`migration_history` and any squashed `schema_dump_tables`) into target `database/migrations/` in exact chronological order, preserving migration IDs/timestamps (`YYYY_MM_DD_NNNNNN_name`) so fresh `laravel migrate` builds the identical schema and existing production databases seamlessly accept new migrations.
    - Optionally bootstrap schema-faithful models, CRUD handlers (`Index`/`Show`/`Store`/`Update`/`Destroy` with `$hidden`/`$visible`/`SoftDeletes`/pagination/tenant scoping), Sanctum middleware, crypto/webhook/policy helpers, and async stubs via safe staged code generation (never overwriting developer-edited files without `--allow-overwrite`):

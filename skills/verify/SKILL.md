@@ -22,8 +22,10 @@ Validate that the migrated target application compiles cleanly, passes native ch
 1. **Native Build, Format, Lint, Tests, Security Scan & PHP Independence**
    ```bash
    python3 <plugin-root>/engine/target-adapters/adapter.py run-gates --workspace . --target <target_path> --kind <go|rust> --output .laravel-migrate/verification/<go|rust>/native-gates.json
-   python3 <plugin-root>/engine/target-adapters/security_scan.py --target <target_path> --kind <go|rust> --output .laravel-migrate/verification/<go|rust>/security-scan.json
+   python3 <plugin-root>/engine/target-adapters/security_scan.py --target <target_path> --kind <go|rust> --audit-inventory .laravel-migrate/audit/inventory.json --workspace . --output .laravel-migrate/verification/<go|rust>/security-scan.json
    python3 <plugin-root>/engine/target-adapters/adapter.py check-php-independence --target <target_path>
+   python3 <plugin-root>/engine/checkpoint-manager/state_manager.py check-target-drift --workspace . --kind <go|rust> --fail-closed
+   python3 <plugin-root>/engine/checkpoint-manager/state_manager.py lock-status --workspace .
    ```
 
 2. **Behavioural Contract, 3-Way Runtime & Shadow Replay** (against isolated local target server / CLI)
@@ -60,7 +62,8 @@ Validate that the migrated target application compiles cleanly, passes native ch
      ```
    - Record verified state boundary & verify deployment artifacts + gateway switcher:
      ```bash
-     python3 <plugin-root>/engine/deployment-generator/generator.py verify --target <target_path> --kind <go|rust> --audit-inventory .laravel-migrate/audit/inventory.json --output .laravel-migrate/verification/<go|rust>/deployment-check.json
+     python3 <plugin-root>/engine/checkpoint-manager/state_manager.py verify-state --workspace . --target <go|rust> --boundary-id state.sessions_and_auth --strategy preserve --implementation-status implemented --verification-status verified --rollback-verified --approved --evidence-artifact .laravel-migrate/verification/<go|rust>/<probe>.json
+     python3 <plugin-root>/engine/deployment-generator/generator.py verify --target <target_path> --audit-inventory .laravel-migrate/audit/inventory.json --output .laravel-migrate/verification/<go|rust>/deployment-check.json
      ```
      Inspect `<target_path>/deployment/cutover-checklist.md` and `rollback.md` before any cutover window.
 

@@ -827,6 +827,100 @@ class TestDiscoveryAndAudit(unittest.TestCase):
             )
             self.assertEqual((match_v, match_st), ("", "unsupported_expression"))
 
+    def test_route_wrappers_artisan_merge_sql_dump_objects_and_rename_cascade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            php_app = Path(tmp) / "app"
+            for d in ("app/Providers", "app/Http/Controllers", "app/Services", "routes", "database/migrations", "database/schema"):
+                (php_app / d).mkdir(parents=True, exist_ok=True)
+            (php_app / "composer.json").write_text('{"require":{"laravel/framework":"^11.0"}}', encoding="utf-8")
+            (php_app / "app" / "Providers" / "RouteServiceProvider.php").write_text(
+                "<?php\nRoute::middleware(['api'])->prefix('v1')->group(base_path('routes/api.php'));\n",
+                encoding="utf-8",
+            )
+            (php_app / "routes" / "web.php").write_text(
+                "<?php\nRoute::controller(ReportController::class)->prefix('reports')->group(function () { Route::get('/daily', 'daily'); });\n",
+                encoding="utf-8",
+            )
+            (php_app / "routes" / "api.php").write_text(
+                "<?php\nRoute::apiResource('widgets', WidgetController::class);\n",
+                encoding="utf-8",
+            )
+            (php_app / "app" / "Services" / "CryptoService.php").write_text(
+                "<?php\nclass CryptoService { public function box($v) { return encrypt($v); } }\n",
+                encoding="utf-8",
+            )
+            (php_app / "database" / "schema" / "pgsql-schema.sql").write_text(
+                "CREATE TABLE audit_logs (id BIGINT PRIMARY KEY, event_type VARCHAR(32) NOT NULL, CONSTRAINT chk_evt CHECK (event_type <> ''));\nCREATE VIEW active_audit_logs AS SELECT id, event_type FROM audit_logs;\n",
+                encoding="utf-8",
+            )
+            (php_app / "database" / "migrations" / "2026_02_01_000001_rename_idx.php").write_text(
+                """<?php
+Schema::table('audit_logs', function (Blueprint $table) {
+    $table->index('event_type', 'idx_audit_evt');
+    $table->renameColumn('event_type', 'kind');
+});
+""",
+                encoding="utf-8",
+            )
+
+            # Create fake artisan to verify multi-verb PUT|PATCH + static metadata merge
+            (php_app / "artisan").write_text(
+                """#!/usr/bin/env php
+<?php
+echo json_encode([
+    ['method' => 'GET|HEAD', 'uri' => 'v1/widgets', 'name' => 'widgets.index', 'action' => 'App\\\\Http\\\\Controllers\\\\WidgetController@index', 'middleware' => ['api']],
+    ['method' => 'PUT|PATCH', 'uri' => 'v1/widgets/{widget}', 'name' => 'widgets.update', 'action' => 'App\\\\Http\\\\Controllers\\\\WidgetController@update', 'middleware' => ['api']]
+]);
+""",
+                encoding="utf-8",
+            )
+            (php_app / "artisan").chmod(0o755)
+            # Test static route wrappers + SQL dump preservation + rename cascade directly
+            rep = audit_mod.audit_laravel_app(php_app, run_artisan=False)
+            inv = rep["inventory"]
+            db = rep["database"]
+
+            # Static prefix propagation from RouteServiceProvider & Route::controller()
+            uris = {r["uri"] for r in inv["routes"]}
+            self.assertIn("/api/v1/widgets", uris)
+            self.assertIn("/reports/daily", uris)
+            upd = next(r for r in inv["routes"] if r.get("controller") == "WidgetController@update")
+            self.assertEqual(upd["methods"], ["put", "patch"])
+
+            # Artisan merge test with mocked _inspect_routes_artisan behavior
+            old_run = audit_mod._inspect_routes_artisan
+            try:
+                audit_mod._inspect_routes_artisan = lambda _sd: [
+                    {
+                        "method": "put|patch",
+                        "methods": ["put", "patch"],
+                        "uri": "/api/v1/widgets/{id}",
+                        "name": "widgets.update",
+                        "action": "App\\Http\\Controllers\\WidgetController@update",
+                        "middleware": ["api", "verified"],
+                        "source": "artisan_route_list",
+                    }
+                ]
+                merged_routes, merged_src = audit_mod.inspect_routes(php_app, run_artisan=True)
+                self.assertEqual(merged_src, "artisan")
+                merged_upd = next(r for r in merged_routes if r.get("name") == "widgets.update")
+                self.assertEqual(merged_upd["methods"], ["put", "patch"])
+                self.assertEqual(merged_upd["source_file"], "routes/api.php")
+                self.assertEqual(merged_upd["controller"], "WidgetController@update")
+            finally:
+                audit_mod._inspect_routes_artisan = old_run
+
+            # Unpaired event_type / kind must NOT trigger polymorphic hazard, while encrypt() IS detected
+            self.assertEqual(inv["data_compatibility"]["polymorphic"]["morph_columns"], [])
+            self.assertIn("app/Services/CryptoService.php", inv["data_compatibility"]["encryption"]["crypt_call_files"])
+
+            # SQL dump __objects__ and check_constraints + renameColumn index cascade preserved
+            self.assertIn("active_audit_logs", db["effective_schema"]["__objects__"]["views"])
+            audit_tbl = db["effective_schema"]["audit_logs"]
+            self.assertIn("kind", audit_tbl["indexes"][0]["columns"])
+            self.assertTrue(any("event_type <> ''" in str(c.get("condition", "")) for c in audit_tbl["checks"]))
+            self.assertIn("event_type <> ''", audit_tbl["check_constraints"])
+
 
 if __name__ == "__main__":
     unittest.main()

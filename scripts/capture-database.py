@@ -23,6 +23,7 @@ _SUBCOMMANDS = {
     "compare-migrations",
     "compare-applied-migrations",
     "compare-stream",
+    "etl-sync",
 }
 
 if __name__ == "__main__":

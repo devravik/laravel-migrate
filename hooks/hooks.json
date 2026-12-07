@@ -6,7 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/safety-guard.py\" --runtime claude"
+            "command": "sh -c 'PY=\"\"; for cmd in python3 python \"py -3\"; do if command -v ${cmd%% *} >/dev/null 2>&1; then PY=\"$cmd\"; break; fi; done; [ -n \"$PY\" ] || { echo \"Blocked: Python interpreter not found for safety-guard.py (fail-closed)\" >&2; exit 2; }; for p in \"${CLAUDE_PLUGIN_ROOT:-}/hooks/scripts/safety-guard.py\" \"${LARAVEL_MIGRATE_ROOT:-}/hooks/scripts/safety-guard.py\" \"./hooks/scripts/safety-guard.py\" \"${HOME}/.local/share/laravel-migrate/hooks/scripts/safety-guard.py\"; do [ -f \"$p\" ] && exec $PY \"$p\" --runtime claude; done; echo \"Blocked: laravel-migrate safety-guard.py not found (fail-closed)\" >&2; exit 2'",
+            "timeout": 10
           }
         ]
       }

@@ -32,7 +32,20 @@ def _resolve_ver_json(mig: Path, filename: str, target_kind: str | None = None) 
         scoped = _load_optional(mig / "verification" / str(target_kind) / filename)
         if scoped is not None:
             return scoped
+        other_kind = "rust" if str(target_kind) == "go" else "go"
+        unscoped = _load_optional(mig / "verification" / filename)
+        if unscoped is not None:
+            fw = str(unscoped.get("framework") or "").lower()
+            tgt = str(unscoped.get("target") or "").lower()
+            if (fw and other_kind in fw) or (tgt and tgt == other_kind):
+                return None
+        return unscoped
     return _load_optional(mig / "verification" / filename)
+
+
+_STATIC_ROUTE_SEGMENT_RESERVES = frozenset(
+    {"create", "edit", "export", "import", "search", "restore", "health", "version", "login", "logout", "user", "stats", "summary"}
+)
 
 
 def _match_route_contracts(
@@ -43,23 +56,43 @@ def _match_route_contracts(
     exact = by_route.get((method, template_uri), [])
     if exact:
         return exact
+    any_matches = by_route.get(("ANY", template_uri), []) + by_route.get(("MATCH", template_uri), [])
+    if any_matches:
+        return any_matches
     # Match concrete runtime URIs (e.g. /api/users/42) against route templates (/api/users/{user})
-    norm_tpl = "/" + template_uri.strip("/")
+    norm_tpl = "/" + template_uri.strip("/").split("?", 1)[0]
     if "{" not in norm_tpl and ":" not in norm_tpl:
         return []
     parts = [p for p in norm_tpl.split("/") if p]
+    static_sibling_uris = {
+        "/" + str(u).strip("/").split("?", 1)[0]
+        for (m, u) in by_route.keys()
+        if m in (method, "ANY", "MATCH") and "{" not in str(u) and ":" not in str(u)
+    }
     regex_parts: list[str] = []
-    for p in parts:
+    param_indices: list[int] = []
+    for idx, p in enumerate(parts):
         if p.startswith("{") and p.endswith("?}"):
             regex_parts.append(r"(?:/[^/]+)?")
+            param_indices.append(idx)
         elif (p.startswith("{") and p.endswith("}")) or p.startswith(":"):
             regex_parts.append(r"/[^/]+")
+            param_indices.append(idx)
         else:
             regex_parts.append("/" + re.escape(p))
     pat = re.compile("^" + "".join(regex_parts) + "$") if regex_parts else re.compile("^/$")
     matched: list[dict[str, Any]] = []
     for (m, u), items in by_route.items():
-        if m == method and pat.match("/" + str(u).strip("/")):
+        clean_u = "/" + str(u).strip("/").split("?", 1)[0]
+        if m in (method, "ANY", "MATCH") and pat.match(clean_u):
+            if clean_u in static_sibling_uris and clean_u != norm_tpl:
+                # Never let a static sibling route (e.g. /api/orders/export) satisfy {order}
+                u_parts = [up for up in clean_u.split("/") if up]
+                if any(
+                    pi < len(u_parts) and u_parts[pi].lower() in _STATIC_ROUTE_SEGMENT_RESERVES
+                    for pi in param_indices
+                ):
+                    continue
             matched.extend(items)
     return matched
 
@@ -105,7 +138,7 @@ def _compute_test_translation_coverage(
         norm_src = re.sub(r"[^a-z0-9]+", "", raw_name.lower())
         norm_core = norm_src[4:] if norm_src.startswith("test") else norm_src
         if any(
-            norm_core and ((nt == norm_core) if len(norm_core) < 4 else (norm_core in nt))
+            norm_core and (nt == norm_core or nt == f"test{norm_core}" or nt.endswith(f"_{norm_core}"))
             for nt in norm_targets
         ):
             matched.append(raw_name)
@@ -231,7 +264,13 @@ def build_compatibility_ledger(
         elif tbl in table_diffs:
             st = "failed"
             blocker = f"schema diff: {sorted(k for k, v in table_diffs[tbl].items() if v)}"
-        elif db_cmp.get("status") in ("verified", "passed") and db_cmp.get("parity") is True:
+        elif (
+            db_cmp.get("status") in ("verified", "passed")
+            and db_cmp.get("parity") is True
+            and db_cmp.get("compatible", True) is True
+            and not db_cmp.get("unverified_objects")
+            and ((db_cmp.get("catalog_inspection") or {}).get("status") not in ("partial", "fallback", "failed"))
+        ):
             st = "verified"
             blocker = None
         elif db_cmp:
@@ -266,7 +305,7 @@ def build_compatibility_ledger(
     for j in audit_inv.get("job_details") or []:
         j_id = str(j.get("file") or j.get("name") or "job")
         q_ok = bool(obs.get("queue_work_subcommand_detected"))
-        j_st = "verified" if (q_ok and (queue_state_ok or queue_diff_ok)) else ("partially_verified" if q_ok else "unverified")
+        j_st = "verified" if (q_ok and queue_diff_ok) else ("partially_verified" if q_ok else "unverified")
         entries.append(
             {
                 "kind": "queue_job",
@@ -275,7 +314,7 @@ def build_compatibility_ledger(
                 "contract_ids": [],
                 "verification_status": j_st,
                 "evidence_tiers": ["target_deployment_scan"] if dep else [],
-                "blocker_reason": None if q_ok else "queue:work entrypoint not detected in target",
+                "blocker_reason": None if j_st == "verified" else ("queue contract parity not yet verified" if q_ok else "queue:work entrypoint not detected in target"),
             }
         )
 
@@ -450,16 +489,16 @@ def build_compatibility_ledger(
 
     entries.extend(feat_entries)
 
-    feat_statuses = {fe["verification_status"] for fe in feat_entries}
-    if not feat_entries:
-        ledger_gate = "verified"
-    elif "failed" in feat_statuses:
+    all_statuses = {e["verification_status"] for e in entries}
+    if not entries:
+        ledger_gate = "unverified"
+    elif "failed" in all_statuses:
         ledger_gate = "failed"
-    elif "blocked" in feat_statuses:
+    elif "blocked" in all_statuses:
         ledger_gate = "blocked"
-    elif feat_statuses == {"verified"}:
+    elif all_statuses == {"verified"}:
         ledger_gate = "verified"
-    elif "verified" in feat_statuses or "partially_verified" in feat_statuses:
+    elif "verified" in all_statuses or "partially_verified" in all_statuses:
         ledger_gate = "partially_verified"
     else:
         ledger_gate = "unverified"
@@ -528,11 +567,25 @@ def _compute_switch_readiness(
         non_impl = [
             f"{r.get('method')} {r.get('uri')} ({r.get('status')})"
             for r in rm_list
-            if str(r.get("status") or "").lower() not in ("implemented", "verified")
+            if str(r.get("status") or "").lower() not in ("implemented", "verified", "intentionally_removed_with_approval")
+        ]
+        mapped_keys = {
+            (str(r.get("method") or "GET").upper(), "/" + str(r.get("uri") or "/").strip("/"))
+            for r in rm_list
+            if isinstance(r, dict)
+        }
+        audited_missing = [
+            f"{str(ar.get('method') or 'GET').upper()} /{str(ar.get('uri') or '/').strip('/')}"
+            for ar in ((audit_inv or {}).get("routes") or [])
+            if isinstance(ar, dict)
+            and (str(ar.get("method") or "GET").upper(), "/" + str(ar.get("uri") or "/").strip("/")) not in mapped_keys
         ]
         if non_impl:
             checks["route_crud_coverage"] = "partially_verified"
             blockers.append(f"unimplemented routes in target mapping: {non_impl[:5]}")
+        elif audited_missing:
+            checks["route_crud_coverage"] = "partially_verified"
+            blockers.append(f"audited routes missing from route-mapping.json: {audited_missing[:5]}")
         elif rm_list:
             checks["route_crud_coverage"] = "verified"
         else:
@@ -579,10 +632,11 @@ def _compute_switch_readiness(
             for mf in cand_files:
                 txt = mf.read_text(encoding="utf-8", errors="replace")
                 txt_alnum = re.sub(r"[^a-z0-9]+", "", txt.lower())
-                if any(
+                hidden_cols = [c for c in (hm.get("hidden") or []) if str(c).strip()]
+                if hidden_cols and all(
                     re.sub(r"[^a-z0-9]+", "", col.lower()) in txt_alnum
                     and ('json:"-"' in txt or "#[serde(skip_serializing" in txt or "#[serde(skip)]" in txt or "#[serde(skip," in txt)
-                    for col in (hm.get("hidden") or [])
+                    for col in hidden_cols
                 ):
                     found_guard = True
                     break
@@ -610,8 +664,15 @@ def _compute_switch_readiness(
     if three_way is not None:
         tw_st = str(three_way.get("overall_status") or ("verified" if three_way.get("passed") else "failed"))
         handoff_ok = bool(three_way.get("handoff_verified", True)) if three_way.get("handoff_results") else True
-        if tw_st == "verified" and handoff_ok:
+        has_evidence = bool(three_way.get("request_results") or three_way.get("handoff_results"))
+        if tw_st == "failed":
+            checks["three_way_runtime_parity"] = "failed"
+            blockers.extend(list(three_way.get("mismatches") or ["three-way runtime parity check failed"])[:5])
+        elif tw_st == "verified" and handoff_ok and has_evidence:
             checks["three_way_runtime_parity"] = "verified"
+        elif not has_evidence:
+            checks["three_way_runtime_parity"] = "unverified"
+            blockers.append("three-way parity artifact has zero executed requests or handoffs")
         else:
             checks["three_way_runtime_parity"] = "failed"
             blockers.extend(list(three_way.get("mismatches") or ["three-way runtime parity check failed"])[:5])
@@ -631,9 +692,15 @@ def _compute_switch_readiness(
     if checks["database_parity"] == "failed":
         blockers.append("database_parity gate failed")
 
+    for extra_gate in ("native_gates", "security_scan", "migration_history", "applied_migrations", "source_drift", "deployment_readiness", "compatibility_ledger"):
+        if extra_gate in component_statuses:
+            checks[extra_gate] = component_statuses[extra_gate]
+            if component_statuses[extra_gate] in ("failed", "blocked"):
+                blockers.append(f"{extra_gate} gate is {component_statuses[extra_gate]}")
+
     cors_creds_req = bool(((audit_inv or {}).get("config_policies") or {}).get("cors_supports_credentials"))
     if cors_creds_req:
-        sec_doc = _load_optional(mig / "verification" / "security-scan.json") or {}
+        sec_doc = _resolve_ver_json(mig, "security-scan.json", active) or {}
         has_cors_err = any(
             isinstance(f, dict) and f.get("rule") == "wildcard_cors_with_credentials"
             for f in (sec_doc.get("blocking_findings") or [])
@@ -651,9 +718,9 @@ def _compute_switch_readiness(
         status = "failed"
     elif "blocked" in vals:
         status = "blocked"
-    elif all(v == "verified" for v in vals):
+    elif all(v in ("verified", "passed") for v in vals):
         status = "verified"
-    elif any(v in ("verified", "partially_verified") for v in vals):
+    elif any(v in ("verified", "passed", "partially_verified") for v in vals):
         status = "partially_verified"
     else:
         status = "unverified"
@@ -732,6 +799,14 @@ def _compute_dual_target_summary(
         dual_status = "failed"
     elif (
         tw_ok
+        and per_target["go"]["plan_approved"]
+        and per_target["rust"]["plan_approved"]
+        and per_target["go"]["native_gates"] in ("passed", "verified")
+        and per_target["rust"]["native_gates"] in ("passed", "verified")
+        and per_target["go"]["security_scan"] in ("verified", "passed")
+        and per_target["rust"]["security_scan"] in ("verified", "passed")
+        and (per_target["go"]["features_count"] == 0 or per_target["go"]["verified_features_count"] > 0)
+        and (per_target["rust"]["features_count"] == 0 or per_target["rust"]["verified_features_count"] > 0)
         and per_target["go"]["route_mapping_present"]
         and per_target["rust"]["route_mapping_present"]
         and per_target["go"]["routes_implemented"] == per_target["go"]["routes_total"] > 0
@@ -1123,7 +1198,11 @@ def build_parity_report(
         overall = "failed"
     elif "blocked" in vals or switch_readiness["status"] == "blocked":
         overall = "blocked"
-    elif all(v in ("verified", "passed") for v in vals):
+    elif (
+        all(v in ("verified", "passed") for v in vals)
+        and switch_readiness["status"] == "verified"
+        and (not dual_target["both_targets_configured"] or dual_target["dual_target_status"] == "verified")
+    ):
         overall = "verified"
     elif any(v in ("verified", "passed", "partially_verified") for v in vals):
         overall = "partially_verified"

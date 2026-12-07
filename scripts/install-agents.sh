@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -P "${SCRIPT_DIR}/.." && pwd -P)"
 
 usage() {
   cat <<'EOF'
@@ -11,7 +11,7 @@ Usage: install-agents.sh --agent <agent> [--workspace <dir>] [--dry-run]
 Install or link laravel-migrate into any supported agentic coding runtime:
   antigravity   Install via `agy plugin install`
   claude        Install via `claude plugin install` (or print --plugin-dir command)
-  gemini        Link extension via `gemini extensions link`
+  gemini        Link extension via `gemini extensions link` (includes BeforeTool hook in gemini-extension.json)
   hermes        Symlink skills into ~/.hermes/skills/laravel-migrate-*
   codex         Symlink skills into ~/.agents/skills/laravel-migrate-* (or <workspace>/.agents/skills)
   cursor        Symlink skills into <workspace>/.agents/skills/laravel-migrate-* (default: ~/.agents/skills)
@@ -78,6 +78,13 @@ link_skills_to_dir() {
   echo "Linked laravel-migrate skills into ${dest_root}"
 }
 
+print_safety_hook_note() {
+  local runtime_name="$1"
+  echo "Safety guard hook wiring (${runtime_name}): configure PreToolUse/pre-command hook to run:"
+  echo "  python3 \"${REPO_ROOT}/hooks/scripts/safety-guard.py\" --runtime claude"
+  echo "See ${REPO_ROOT}/hooks/hooks.json and ${REPO_ROOT}/rules/AGENTS.md for guard policy details."
+}
+
 case "${AGENT}" in
   antigravity)
     if command -v agy >/dev/null 2>&1; then
@@ -102,6 +109,7 @@ case "${AGENT}" in
     else
       echo "gemini CLI not found. Run: gemini extensions link ${REPO_ROOT}"
     fi
+    echo "Gemini CLI BeforeTool safety guard hook is wired via ${REPO_ROOT}/gemini-extension.json (safety-guard.py --runtime gemini)."
     ;;
   hermes)
     link_skills_to_dir "${HOME}/.hermes/skills"
@@ -120,6 +128,7 @@ case "${AGENT}" in
     else
       run_cmd ln -sfn "${REPO_ROOT}/rules/AGENTS.md" "${dest_ws}/AGENTS.md"
     fi
+    print_safety_hook_note "universal"
     ;;
   codex|cursor|opencode)
     if [ -n "${WORKSPACE}" ]; then
@@ -127,6 +136,7 @@ case "${AGENT}" in
     else
       link_skills_to_dir "${HOME}/.agents/skills"
     fi
+    print_safety_hook_note "${AGENT}"
     ;;
   *)
     echo "Unsupported agent: ${AGENT}" >&2

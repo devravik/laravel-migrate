@@ -152,10 +152,14 @@ def _osv_query_provider(
     http_post: HttpPostFn | None,
     timeout: float,
 ) -> dict[str, Any]:
+    pkg_clean = str(package or "").strip()
+    ver_clean = str(version or "").strip()
+    if not pkg_clean or not ver_clean:
+        return {"status": "unverified", "source": "osv.dev", "advisories": []}
     eco_map = {"go": "Go", "rust": "crates.io", "php": "Packagist", "npm": "npm", "pypi": "PyPI"}
     eco_entry = _ECOSYSTEM_PROVIDERS.get(ecosystem.strip().lower())
     eco_label = (eco_entry or {}).get("osv_ecosystem") or eco_map.get(ecosystem.strip().lower()) or ecosystem
-    payload = {"package": {"name": package, "ecosystem": eco_label}, "version": str(version)}
+    payload = {"package": {"name": pkg_clean, "ecosystem": eco_label}, "version": ver_clean}
     code, data = post_json("https://api.osv.dev/v1/query", payload, http_post=http_post, timeout=timeout)
     if code < 200 or code >= 300 or not isinstance(data, dict):
         return {"status": "unverified", "source": "osv.dev", "advisories": []}

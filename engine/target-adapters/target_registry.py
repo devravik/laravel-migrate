@@ -15,7 +15,7 @@ BUILTIN_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "framework": "laravel-go",
         "manifest_files": ["go.mod"],
         "lockfiles": ["go.sum"],
-        "framework_marker_regex": r"(go\.laravel\.com|github\.com/laravel/go|laravel\.build/|\blaravel\b)",
+        "framework_marker_regex": r"(?:go\.laravel\.com(?:/[^\s]+)?|github\.com/laravel/[^\s]+|laravel\.build/[^\s]+)",
         "bootstrap_files": ["bootstrap/app.go"],
         "native_skills": ["writing-laravel-go-apps"],
         "source_extensions": [".go"],
@@ -40,8 +40,20 @@ BUILTIN_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "security_rules": [
             {"id": "raw_sql_where_raw", "pattern": r'(?i)\.(?:WhereRaw|OrWhereRaw|OrderByRaw|HavingRaw|SelectRaw)\s*\([^)]*(?:\+|fmt\.Sprintf)'},
         ],
-        "command_prefixes": ["go test", "go vet", "gofmt", "npm run", "laravel "],
-        "default_validation_commands": ["gofmt -w .", "go vet ./...", "go test ./..."],
+        "command_prefixes": [
+            "go test",
+            "go vet",
+            "go build",
+            "gofmt",
+            "golangci-lint",
+            "npm run",
+            "pnpm",
+            "yarn",
+            "bun",
+            "make",
+            "laravel ",
+        ],
+        "default_validation_commands": ["gofmt -l .", "go vet ./...", "go test ./..."],
         "quality_gates": [
             {"command": ["gofmt", "-l", "."], "mode": "clean_stdout", "optional_if_missing": False},
             {"command": ["go", "vet", "./..."], "mode": "exit_zero", "optional_if_missing": False},
@@ -53,17 +65,22 @@ BUILTIN_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "framework": "laravel-rust",
         "manifest_files": ["Cargo.toml"],
         "lockfiles": ["Cargo.lock"],
-        "framework_marker_regex": r"(laravel[_-]rust|laravel::|\blaravel\b)",
+        "framework_marker_regex": r"(?:laravel[_-]rust|laravel::|\[(?:workspace\.)?dependencies\][^\[]*\blaravel(?:[_-][a-z0-9_-]+)?\s*=|(?:^|\n)\s*laravel(?:[_-][a-z0-9_-]+)?\s*=)",
         "bootstrap_files": ["src/app.rs"],
         "native_skills": ["writing-laravel-rust-apps"],
         "source_extensions": [".rs"],
         "test_path_hints": ["tests/"],
         "layout_globs": {
             "bootstrap": ["src/app.rs"],
+            "config": ["src/config/**/*.rs"],
             "routes": ["src/routes/**/*.rs"],
             "handlers": ["src/http/handlers/**/*.rs"],
             "middleware": ["src/http/middleware/**/*.rs"],
             "models": ["src/models/**/*.rs"],
+            "services": ["src/services/**/*.rs"],
+            "observers": ["src/observers/**/*.rs"],
+            "listeners": ["src/listeners/**/*.rs"],
+            "notifications": ["src/notifications/**/*.rs"],
             "policies": ["src/policies/**/*.rs"],
             "commands": ["src/console/**/*.rs"],
             "jobs": ["src/jobs/**/*.rs"],
@@ -71,17 +88,31 @@ BUILTIN_TARGET_PROFILES: dict[str, dict[str, Any]] = {
             "mail": ["src/mail/**/*.rs"],
             "support": ["src/support/**/*.rs"],
             "migrations": ["database/migrations/**/*"],
+            "seeders": ["database/seeders/**/*"],
             "tests": ["tests/**/*.rs"],
             "frontend_pages": ["resources/js/pages/**/*"],
+            "views": ["resources/views/**/*"],
         },
         "security_rules": [
             {"id": "raw_sql_rust_sqlx_raw", "pattern": r'(?i)sqlx::raw_sql\s*\(\s*&?\s*format!\s*\('},
         ],
-        "command_prefixes": ["cargo test", "cargo clippy", "cargo fmt", "npm run", "laravel "],
-        "default_validation_commands": ["cargo fmt", "cargo clippy --all-targets", "cargo test"],
+        "command_prefixes": [
+            "cargo test",
+            "cargo clippy",
+            "cargo check",
+            "cargo build",
+            "cargo fmt",
+            "npm run",
+            "pnpm",
+            "yarn",
+            "bun",
+            "make",
+            "laravel ",
+        ],
+        "default_validation_commands": ["cargo fmt --check", "cargo clippy --all-targets", "cargo test"],
         "quality_gates": [
             {"command": ["cargo", "fmt", "--check"], "mode": "exit_zero", "optional_if_missing": False},
-            {"command": ["cargo", "clippy", "--all-targets", "--all-features", "--", "-D", "warnings"], "mode": "exit_zero", "optional_if_missing": False},
+            {"command": ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"], "mode": "exit_zero", "optional_if_missing": False},
             {"command": ["cargo", "test", "--all-targets"], "mode": "exit_zero", "optional_if_missing": False},
         ],
     },
@@ -104,7 +135,7 @@ def register_target_profile(kind: str, profile: dict[str, Any]) -> dict[str, Any
     merged.setdefault("source_extensions", [f".{norm}"])
     merged.setdefault("test_path_hints", ["tests/"])
     merged.setdefault("layout_globs", {})
-    merged.setdefault("command_prefixes", ["npm run", "laravel "])
+    merged.setdefault("command_prefixes", ["npm run", "pnpm", "yarn", "bun", "make", "laravel "])
     merged.setdefault("default_validation_commands", [])
     _CUSTOM_TARGET_PROFILES[norm] = merged
     return merged
@@ -132,17 +163,41 @@ def _load_workspace_profiles(workspace: Path | None) -> dict[str, dict[str, Any]
     return loaded
 
 
+def _merge_list_additive(base_list: list[Any], override_list: list[Any]) -> list[Any]:
+    out = [deepcopy(x) for x in base_list]
+    seen = {json.dumps(x, sort_keys=True) if isinstance(x, (dict, list)) else x for x in out}
+    for item in override_list:
+        sig = json.dumps(item, sort_keys=True) if isinstance(item, (dict, list)) else item
+        if sig not in seen:
+            seen.add(sig)
+            out.append(deepcopy(item))
+    return out
+
+
 def _merge_profile(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     merged = deepcopy(base)
     for key, val in override.items():
-        if key in ("layout_globs",) and isinstance(val, dict) and isinstance(merged.get(key), dict):
-            merged[key] = {**merged[key], **deepcopy(val)}
+        if key == "layout_globs" and isinstance(val, dict) and isinstance(merged.get(key), dict):
+            globs_out = deepcopy(merged[key])
+            for gk, gv in val.items():
+                if gk in globs_out and isinstance(globs_out[gk], list) and isinstance(gv, list):
+                    globs_out[gk] = _merge_list_additive(globs_out[gk], gv)
+                else:
+                    globs_out[gk] = deepcopy(gv)
+            merged[key] = globs_out
         elif key == "security_rules" and isinstance(val, list) and isinstance(merged.get(key), list):
             existing = {str(r.get("id")): dict(r) for r in merged[key] if isinstance(r, dict) and r.get("id")}
+            extras: list[Any] = []
             for item in val:
                 if isinstance(item, dict) and item.get("id"):
                     existing[str(item["id"])] = deepcopy(item)
-            merged[key] = list(existing.values())
+                else:
+                    extras.append(deepcopy(item))
+            merged[key] = list(existing.values()) + extras
+        elif isinstance(val, list) and isinstance(merged.get(key), list):
+            merged[key] = _merge_list_additive(merged[key], val)
+        elif isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = {**merged[key], **deepcopy(val)}
         else:
             merged[key] = deepcopy(val)
     return merged

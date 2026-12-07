@@ -85,6 +85,8 @@ def _mock_ecosystem_transport():
             )
         if url == "https://docs.rs/crate/meilisearch-sdk/0.28.0/status.json":
             return 200, json.dumps({"doc_status": True})
+        if url == "https://crates.io/api/v1/crates/meilisearch-sdk/0.28.0/dependencies":
+            return 200, json.dumps({"dependencies": [{"crate_id": "serde", "kind": "normal"}]})
         if url == "https://crates.io/api/v1/crates/vuln-crate":
             return 200, json.dumps(
                 {
@@ -432,6 +434,226 @@ class TestPackageAdvisorAndApprovalGate(unittest.TestCase):
             )
             self.assertFalse(allowed)
             self.assertIn("changed after approval", reason)
+
+    def test_spdx_boolean_and_weak_copyleft_classification(self) -> None:
+        sys.path.insert(0, str(ROOT / "engine" / "package-advisor"))
+        from verification.license import classify_spdx
+
+        self.assertEqual(classify_spdx("(MIT OR Apache-2.0) AND GPL-3.0"), "copyleft")
+        self.assertEqual(classify_spdx("MIT OR GPL-3.0"), "permissive")
+        self.assertEqual(classify_spdx("LGPL-3.0-or-later"), "weak_copyleft")
+        self.assertEqual(classify_spdx("LGPL-2.1-or-later"), "weak_copyleft")
+        self.assertEqual(classify_spdx("Apache-2.0 WITH LLVM-exception"), "permissive")
+        self.assertEqual(classify_spdx("CC0-1.0"), "permissive")
+        self.assertEqual(classify_spdx("MIT-0"), "permissive")
+
+    def test_strict_verification_gating_never_promotes_incomplete_candidates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            php_src = Path(tmp) / "php-app"
+            (php_src / "app" / "Services").mkdir(parents=True)
+            (php_src / "app" / "Services" / "Billing.php").write_text(
+                "<?php\nnamespace App\\Services;\nuse Laravel\\Cashier\\Billable;\nclass Billing { use Billable; }\n",
+                encoding="utf-8",
+            )
+            pkgs = {
+                "composer": {
+                    "require": {"laravel/cashier": {"constraint": "^15.0", "locked": "15.1.0"}},
+                    "require_dev": {},
+                }
+            }
+            # Missing integration/license/security online check keeps candidate partially_verified, NOT verified.
+            incomplete_specs = {
+                "laravel/cashier": {
+                    "go": [
+                        {
+                            "package": "github.com/stripe/stripe-go/v81",
+                            "purpose": "Stripe SDK without full online security check",
+                            "latest_version": "v81.2.0",
+                        }
+                    ]
+                }
+            }
+            report = advisor_mod.assess_packages(
+                pkgs,
+                source_dir=php_src,
+                check_versions=False,
+                discover=False,
+                candidate_specs=incomplete_specs,
+                primary_ecosystem="go",
+            )
+            cashier = next(p for p in report["packages"] if p["package"] == "laravel/cashier")
+            self.assertNotEqual(cashier["verification_status"], "verified")
+            self.assertNotEqual(cashier["classification"], "native_alternative_available")
+
+    def test_go_module_root_resolution_go_mod_blocks_and_search_filtering(self) -> None:
+        sys.path.insert(0, str(ROOT / "engine" / "package-advisor"))
+        from discovery.go_ecosystem import fetch_go_module_metadata, parse_go_mod_directive, search_go_packages
+
+        go_mod = """
+module example.com/app
+
+go 1.22
+
+require (
+    github.com/gin-gonic/gin v1.10.0
+    golang.org/x/crypto v0.28.0 // indirect
+)
+
+replace (
+    github.com/old/pkg => github.com/new/pkg v1.2.3
+)
+
+exclude (
+    github.com/bad/dep v0.1.0
+)
+"""
+        parsed_mod = parse_go_mod_directive(go_mod)
+        self.assertEqual(parsed_mod["go_version_required"], "1.22")
+        self.assertEqual(parsed_mod["dependency_count"], 1)
+
+        html = """
+        <header><nav><a href="/go.dev/doc">Docs</a><a href="/github.com/golang/go/issues">Issues</a></nav></header>
+        <main>
+          <div class="SearchSnippet">
+            <h2><a href="/gorm.io/gorm">gorm.io/gorm</a></h2>
+          </div>
+        </main>
+        <footer><a href="/blog.golang.org/using-go-modules">Blog</a></footer>
+        """
+        hits = search_go_packages("orm", http_get=lambda _u, _h, _t: (200, html))
+        self.assertEqual([h["package"] for h in hits], ["gorm.io/gorm"])
+
+        def vanity_get(url: str, headers=None, timeout=4.0):
+            if url == "https://proxy.golang.org/gorm.io/gorm/clause/@latest":
+                return 404, "not found"
+            if url == "https://proxy.golang.org/gorm.io/gorm/@latest":
+                return 200, json.dumps({"Version": "v1.25.12", "Time": "2026-10-01T00:00:00Z"})
+            if url == "https://proxy.golang.org/gorm.io/gorm/@v/v1.25.12.mod":
+                return 200, "module gorm.io/gorm\n\ngo 1.18\n"
+            if url.startswith("https://pkg.go.dev/gorm.io/gorm"):
+                return 200, "<html><h1>gorm</h1></html>"
+            return 404, ""
+
+        meta = fetch_go_module_metadata("gorm.io/gorm/clause", http_get=vanity_get)
+        self.assertEqual(meta["package"], "gorm.io/gorm")
+        self.assertEqual(meta["module"], "gorm.io/gorm")
+        self.assertEqual(meta["requested_package"], "gorm.io/gorm/clause")
+
+    def test_usage_scanner_isolation_domain_rules_npm_and_primary_ecosystem_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            php_src = Path(tmp) / "php-app"
+            (php_src / "app" / "Models").mkdir(parents=True)
+            (php_src / "app" / "Http" / "Resources").mkdir(parents=True)
+            (php_src / "app" / "Http" / "Controllers").mkdir(parents=True)
+            (php_src / "config").mkdir(parents=True)
+            (php_src / "tests" / "Feature").mkdir(parents=True)
+            (php_src / "database" / "factories").mkdir(parents=True)
+            (php_src / "app" / "Helpers").mkdir(parents=True)
+
+            (php_src / "composer.json").write_text(
+                json.dumps(
+                    {
+                        "autoload": {
+                            "psr-4": {"App\\": "app/"},
+                            "files": ["app/Helpers/money.php"],
+                        },
+                        "repositories": [{"type": "vcs", "url": "https://git.example.com/private/pkg.git"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (php_src / "app" / "Helpers" / "money.php").write_text("<?php\nfunction fmt_cents() {}\n", encoding="utf-8")
+            (php_src / "config" / "database.php").write_text(
+                "<?php\nreturn ['default' => 'mysql', 'connections' => ['mysql' => ['driver' => 'mysql']], 'redis' => ['client' => env('REDIS_CLIENT', 'phpredis')]];\n",
+                encoding="utf-8",
+            )
+            (php_src / "config" / "auth.php").write_text(
+                "<?php\nreturn ['guards' => ['web' => ['driver' => 'session']]];\n",
+                encoding="utf-8",
+            )
+            (php_src / "config" / "filesystems.php").write_text(
+                "<?php\nreturn ['default' => 'local', 'disks' => ['local' => ['driver' => 'local']]];\n",
+                encoding="utf-8",
+            )
+            # Plain JsonResource & React/generic Component comment must NOT match Filament or Livewire.
+            (php_src / "app" / "Http" / "Resources" / "OrderResource.php").write_text(
+                "<?php\nnamespace App\\Http\\Resources;\nclass OrderResource extends JsonResource { public function toArray($r) { $data = []; return $data; } }\n",
+                encoding="utf-8",
+            )
+            (php_src / "app" / "Models" / "User.php").write_text(
+                "<?php\nnamespace App\\Models;\nuse Tymon\\JWTAuth\\Contracts\\JWTSubject;\nuse Carbon\\Carbon;\nclass User implements JWTSubject {}\n",
+                encoding="utf-8",
+            )
+            (php_src / "tests" / "Feature" / "MockTest.php").write_text(
+                "<?php\nuse Mockery\\MockInterface;\n",
+                encoding="utf-8",
+            )
+
+            seen_urls: list[str] = []
+
+            def scoped_get(url: str, headers=None, timeout=4.0):
+                seen_urls.append(url)
+                return 404, ""
+
+            pkgs = {
+                "composer": {
+                    "require": {
+                        "composer-runtime-api": {"constraint": "^2.2", "locked": None},
+                        "lib-icu": {"constraint": ">=70", "locked": None},
+                        "laravel/jetstream": {"constraint": "^5.0", "locked": "5.0.0"},
+                        "laravel/folio": {"constraint": "^1.0", "locked": "1.1.0"},
+                        "tymon/jwt-auth": {"constraint": "^2.1", "locked": "2.1.0"},
+                        "yajra/laravel-datatables": {"constraint": "^11.0", "locked": "11.0.0"},
+                        "nesbot/carbon": {"constraint": "^3.0", "locked": "3.8.0"},
+                        "guzzlehttp/guzzle": {"constraint": "^7.8", "locked": "7.9.0"},
+                        "predis/predis": {"constraint": "^2.0", "locked": "2.2.0"},
+                        "laravel/passport": {"constraint": "^12.0", "locked": "12.0.0"},
+                        "league/flysystem-aws-s3-v3": {"constraint": "^3.0", "locked": "3.28.0"},
+                        "livewire/livewire": {"constraint": "^3.0", "locked": "3.5.0"},
+                        "filament/filament": {"constraint": "^3.2", "locked": "3.2.0"},
+                        "spatie/laravel-data": {"constraint": "^4.0", "locked": "4.5.0"},
+                    },
+                    "require_dev": {
+                        "mockery/mockery": {"constraint": "^1.6", "locked": "1.6.12"},
+                    },
+                },
+                "npm": {
+                    "dependencies": {"@inertiajs/react": "^2.0.0", "tailwindcss": "^3.4.0"},
+                },
+            }
+
+            report = advisor_mod.assess_packages(
+                pkgs,
+                source_dir=php_src,
+                discover=True,
+                http_get=scoped_get,
+                primary_ecosystem="go",
+            )
+            # Only Go ecosystem should be queried when primary_ecosystem='go'.
+            self.assertFalse(any("crates.io" in u for u in seen_urls), f"Unexpected Rust queries: {seen_urls}")
+
+            by_pkg = {p["package"]: p for p in report["packages"]}
+            self.assertEqual(by_pkg["composer-runtime-api"]["classification"], "runtime_extension")
+            self.assertEqual(by_pkg["lib-icu"]["classification"], "runtime_extension")
+            self.assertEqual(by_pkg["mockery/mockery"]["classification"], "dev_only_review")
+            self.assertEqual(by_pkg["laravel/jetstream"]["classification"], "native_builtin")
+            self.assertEqual(by_pkg["laravel/folio"]["classification"], "native_builtin")
+            self.assertIn("jwt_signing_and_verification", by_pkg["tymon/jwt-auth"]["required_capabilities"])
+            self.assertIn("server_side_table_pagination", by_pkg["yajra/laravel-datatables"]["required_capabilities"])
+            self.assertEqual(by_pkg["nesbot/carbon"]["recommended_approach"]["tier"], "native_stdlib_implementation")
+            self.assertEqual(by_pkg["guzzlehttp/guzzle"]["recommended_approach"]["tier"], "native_stdlib_implementation")
+
+            # Verify no false-positive config drivers or broad class matches.
+            self.assertEqual(by_pkg["predis/predis"]["source_evidence"]["config_drivers"], [])
+            self.assertEqual(by_pkg["laravel/passport"]["source_evidence"]["config_drivers"], [])
+            self.assertEqual(by_pkg["league/flysystem-aws-s3-v3"]["source_evidence"]["config_drivers"], [])
+            self.assertFalse(by_pkg["livewire/livewire"]["source_evidence"]["observed_in_source"])
+            self.assertFalse(by_pkg["filament/filament"]["source_evidence"]["observed_in_source"])
+            self.assertFalse(by_pkg["spatie/laravel-data"]["source_evidence"]["observed_in_source"])
+
+            self.assertTrue(any(n["package"] == "@inertiajs/react" and n["migration_impact"] == "server_protocol_coupled" for n in report["npm_packages"]))
+            self.assertEqual(len(report["custom_repositories"]), 1)
+            self.assertEqual(report["custom_repositories"][0]["type"], "vcs")
 
 
 if __name__ == "__main__":

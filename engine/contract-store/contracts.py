@@ -38,6 +38,11 @@ class HttpRequestSpec:
     query: dict[str, str] = field(default_factory=dict)
     json_body: dict[str, Any] | list[Any] | None = None
     form_body: dict[str, str] | None = None
+    body: str | bytes | None = None
+    body_base64: str | None = None
+    multipart_files: dict[str, Any] | None = None
+    hmac: dict[str, Any] | None = None
+    extract: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -96,33 +101,109 @@ def _render_template(value: Any, variables: dict[str, str]) -> Any:
     return value
 
 
+def _split_combined_set_cookies(raw_cookies: list[str]) -> list[str]:
+    """Split HTTP-combined Set-Cookie headers without splitting Expires=Day, DD Mon YYYY commas."""
+    out: list[str] = []
+    split_re = re.compile(r",\s*(?=[!#$%&'*+\-.^_`|~0-9A-Za-z]+=)")
+    for item in raw_cookies:
+        if not item:
+            continue
+        parts = split_re.split(item)
+        for p in parts:
+            s = p.strip()
+            if s:
+                out.append(s)
+    return out
+
+
 def _extract_headers_and_cookies(headers_obj: Any) -> tuple[dict[str, str], list[str]]:
-    lowered = {k.lower(): v for k, v in headers_obj.items()}
-    cookies = list(headers_obj.get_all("Set-Cookie") or []) if hasattr(headers_obj, "get_all") else []
-    if not cookies and lowered.get("set-cookie"):
-        cookies = [lowered["set-cookie"]]
+    lowered: dict[str, str] = {}
+    if hasattr(headers_obj, "keys") and hasattr(headers_obj, "get_all"):
+        seen_k: set[str] = set()
+        for k in headers_obj.keys():
+            kl = str(k).lower()
+            if kl in seen_k:
+                continue
+            seen_k.add(kl)
+            if kl == "set-cookie":
+                continue
+            vals = [str(v).strip() for v in (headers_obj.get_all(k) or []) if str(v).strip()]
+            if vals:
+                lowered[kl] = ", ".join(vals)
+    else:
+        for k, v in headers_obj.items():
+            kl = str(k).lower()
+            if kl == "set-cookie":
+                continue
+            lowered[kl] = f"{lowered[kl]}, {v}" if kl in lowered else str(v)
+
+    raw_cookies = list(headers_obj.get_all("Set-Cookie") or []) if hasattr(headers_obj, "get_all") else []
+    if not raw_cookies:
+        for k, v in headers_obj.items():
+            if str(k).lower() == "set-cookie" and v:
+                raw_cookies.append(str(v))
+    cookies = _split_combined_set_cookies(raw_cookies)
+    if cookies:
+        lowered["set-cookie"] = ", ".join(cookies)
     return lowered, cookies
 
 
 def parse_set_cookie_attributes(set_cookies: list[str]) -> dict[str, dict[str, Any]]:
-    """Extract safe Set-Cookie flags (HttpOnly, Secure, SameSite) per cookie name without storing values."""
+    """Extract safe Set-Cookie flags per cookie name without storing secret values."""
     attrs: dict[str, dict[str, Any]] = {}
-    for raw in set_cookies:
+    for raw in _split_combined_set_cookies(set_cookies):
         parts = [p.strip() for p in raw.split(";") if p.strip()]
         if not parts or "=" not in parts[0]:
             continue
         name = parts[0].split("=", 1)[0].strip()
         flags = {p.lower(): p for p in parts[1:]}
         samesite = None
+        max_age: int | None = None
+        expires: str | None = None
+        path: str | None = None
+        domain: str | None = None
         for fl_lower, fl_orig in flags.items():
             if fl_lower.startswith("samesite="):
                 samesite = fl_orig.split("=", 1)[1].strip().lower()
+            elif fl_lower.startswith("max-age="):
+                try:
+                    max_age = int(fl_orig.split("=", 1)[1].strip())
+                except ValueError:
+                    max_age = None
+            elif fl_lower.startswith("expires="):
+                expires = fl_orig.split("=", 1)[1].strip()
+            elif fl_lower.startswith("path="):
+                path = fl_orig.split("=", 1)[1].strip()
+            elif fl_lower.startswith("domain="):
+                domain = fl_orig.split("=", 1)[1].strip().lower()
         attrs[name] = {
             "httponly": "httponly" in flags,
             "secure": "secure" in flags,
+            "partitioned": "partitioned" in flags,
             "samesite": samesite,
+            "max_age": max_age,
+            "expires": expires,
+            "path": path,
+            "domain": domain,
         }
     return attrs
+
+
+def parse_content_disposition_filename(header_val: str | None) -> str | None:
+    """Parse RFC 5987 filename* or standard filename parameter from Content-Disposition."""
+    if not header_val:
+        return None
+    m_ext = re.search(r"filename\*\s*=\s*([^;]+)", header_val, re.IGNORECASE)
+    if m_ext:
+        raw_ext = m_ext.group(1).strip().strip('"')
+        if "''" in raw_ext:
+            _, encoded_part = raw_ext.split("''", 1)
+            return urllib.parse.unquote(encoded_part)
+        return urllib.parse.unquote(raw_ext)
+    m_std = re.search(r'filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)', header_val, re.IGNORECASE)
+    if m_std:
+        return (m_std.group(1) or m_std.group(2) or "").strip() or None
+    return None
 
 
 def _mp_escape(val: str) -> str:
@@ -220,18 +301,25 @@ class HttpSessionClient:
             sep = "&" if "?" in url else "?"
             url = f"{url}{sep}{urllib.parse.urlencode(query, doseq=True)}"
 
+        raw_headers = spec.get("headers") or {}
+        redacted_dropped = [str(k) for k, v in raw_headers.items() if v == "<redacted>"]
         headers = {
             k: v
-            for k, v in (spec.get("headers") or {}).items()
+            for k, v in raw_headers.items()
             if v != "<redacted>"
         }
-        headers.setdefault("Accept", "application/json")
+        has_accept = any(str(k).lower() == "accept" for k in headers)
+        if not has_accept:
+            is_api_route = uri.lstrip("/").startswith("api/") or spec.get("json_body") is not None or spec.get("expected_format") == "json"
+            headers["Accept"] = "application/json" if is_api_route else "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8"
 
         body_bytes: bytes | None = None
         multipart_files = spec.get("multipart_files") or spec.get("files")
         if isinstance(multipart_files, dict) and multipart_files:
             body_bytes, mp_ctype = _encode_multipart(spec.get("form_body"), multipart_files)
             headers["Content-Type"] = mp_ctype
+        elif spec.get("body_base64") is not None:
+            body_bytes = base64.b64decode(str(spec["body_base64"]))
         elif spec.get("json_body") is not None:
             body_bytes = json.dumps(spec["json_body"]).encode("utf-8")
             headers.setdefault("Content-Type", "application/json")
@@ -282,32 +370,59 @@ class HttpSessionClient:
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
         set_cookies: list[str] = []
         t_start = time.monotonic()
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                status = resp.status
-                resp_headers, set_cookies = _extract_headers_and_cookies(resp.headers)
-                ctype_low = resp_headers.get("content-type", "").lower()
-                if "text/event-stream" in ctype_low:
-                    max_sse_bytes = int(spec.get("sse_max_bytes") or 65536)
-                    raw_chunks: list[bytes] = []
-                    total_b = 0
-                    while total_b < max_sse_bytes:
-                        line = resp.readline(8192)
-                        if not line:
-                            break
-                        raw_chunks.append(line)
-                        total_b += len(line)
-                        if spec.get("sse_stop_on_blank") and line in (b"\n", b"\r\n"):
-                            if total_b > 2:
+        ttfe_ms: float | None = None
+        sse_timed_out = False
+        redirect_chain: list[dict[str, Any]] = []
+        max_redirects = int(spec.get("max_redirects") or 5) if spec.get("follow_redirects") else 0
+        cur_req = req
+        for hop_idx in range(max_redirects + 1):
+            try:
+                with opener.open(cur_req, timeout=timeout) as resp:
+                    status = resp.status
+                    resp_headers, set_cookies = _extract_headers_and_cookies(resp.headers)
+                    ctype_low = resp_headers.get("content-type", "").lower()
+                    if "text/event-stream" in ctype_low:
+                        max_sse_bytes = int(spec.get("sse_max_bytes") or 65536)
+                        raw_chunks: list[bytes] = []
+                        total_b = 0
+                        seen_data_event = False
+                        while total_b < max_sse_bytes:
+                            try:
+                                line = resp.readline(8192)
+                            except (TimeoutError, OSError):
+                                sse_timed_out = True
                                 break
-                    raw_body = b"".join(raw_chunks)
-                else:
-                    raw_body = resp.read()
-        except urllib.error.HTTPError as err:
-            with err:
-                status = err.code
-                resp_headers, set_cookies = _extract_headers_and_cookies(err.headers)
-                raw_body = err.read()
+                            if not line:
+                                break
+                            if ttfe_ms is None and not line.startswith(b":") and line.strip():
+                                ttfe_ms = round((time.monotonic() - t_start) * 1000.0, 2)
+                            if line.startswith((b"data:", b"event:", b"id:")):
+                                seen_data_event = True
+                            raw_chunks.append(line)
+                            total_b += len(line)
+                            if spec.get("sse_stop_on_blank") and seen_data_event and line in (b"\n", b"\r\n"):
+                                break
+                        raw_body = b"".join(raw_chunks)
+                    else:
+                        raw_body = resp.read()
+            except urllib.error.HTTPError as err:
+                with err:
+                    status = err.code
+                    resp_headers, set_cookies = _extract_headers_and_cookies(err.headers)
+                    try:
+                        raw_body = err.read()
+                    except (TimeoutError, OSError):
+                        raw_body = b""
+            if spec.get("follow_redirects") and status in (301, 302, 303, 307, 308) and hop_idx < max_redirects:
+                loc = resp_headers.get("location")
+                if loc:
+                    redirect_chain.append({"status": status, "location": loc})
+                    next_url = urllib.parse.urljoin(cur_req.full_url, loc)
+                    next_method = "GET" if status in (301, 302, 303) else cur_req.get_method()
+                    next_data = None if next_method == "GET" else cur_req.data
+                    cur_req = urllib.request.Request(next_url, data=next_data, headers=headers, method=next_method)
+                    continue
+            break
         elapsed_ms = round((time.monotonic() - t_start) * 1000.0, 2)
 
         text_body = raw_body.decode("utf-8", errors="replace")
@@ -334,7 +449,10 @@ class HttpSessionClient:
             elif source_kind == "cookie":
                 for cookie in self.cookie_jar:
                     if cookie.name == source_key and cookie.value is not None:
-                        self.variables[var_name] = cookie.value
+                        val = cookie.value
+                        if source_key.upper() == "XSRF-TOKEN":
+                            val = urllib.parse.unquote(val)
+                        self.variables[var_name] = val
                         break
             elif source_kind == "csrf":
                 field_n = re.escape(source_key or "_token")
@@ -354,14 +472,20 @@ class HttpSessionClient:
             "method": method,
             "uri": uri,
             "request_headers": headers,
+            "redacted_headers_dropped": redacted_dropped,
             "status": status,
             "headers": resp_headers,
             "set_cookies": set_cookies,
+            "download_filename": parse_content_disposition_filename(resp_headers.get("content-disposition")),
             "body": text_body,
+            "body_base64": base64.b64encode(raw_body).decode("ascii"),
             "byte_length": len(raw_body),
             "raw_sha256": hashlib.sha256(raw_body).hexdigest(),
             "json": parsed_json,
             "elapsed_ms": elapsed_ms,
+            "ttfe_ms": ttfe_ms,
+            "sse_timed_out": sse_timed_out,
+            "redirect_chain": redirect_chain,
         }
 
 

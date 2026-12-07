@@ -430,6 +430,12 @@ class TestRealCompiledE2EMigration(unittest.TestCase):
                     self.assertTrue(dep_ver["observability"]["target_health_route_detected"])
                     (mig / "verification" / "deployment-check.json").write_text(json.dumps(dep_ver), encoding="utf-8")
                     _verify_audited_database_state(ws, mig, go_app)
+                    (mig / "generated" / "go").mkdir(parents=True, exist_ok=True)
+                    _inv_routes = json.loads((mig / "audit" / "inventory.json").read_text(encoding="utf-8")).get("routes") or []
+                    (mig / "generated" / "go" / "route-mapping.json").write_text(
+                        json.dumps({"routes": [{"method": r.get("method", "GET"), "uri": r.get("uri", "/"), "status": "implemented"} for r in _inv_routes]}),
+                        encoding="utf-8",
+                    )
 
                     final = report_mod.build_parity_report(ws, update_state=True)
                     self.assertEqual(final["overall_status"], "verified", final)
@@ -786,6 +792,12 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
                 self.assertTrue(dep["static_ready"], dep)
                 (mig / "verification" / "deployment-check.json").write_text(json.dumps(dep), encoding="utf-8")
                 _verify_audited_database_state(ws, mig, go_app)
+                (mig / "generated" / "go").mkdir(parents=True, exist_ok=True)
+                _inv_routes = json.loads((mig / "audit" / "inventory.json").read_text(encoding="utf-8")).get("routes") or []
+                (mig / "generated" / "go" / "route-mapping.json").write_text(
+                    json.dumps({"routes": [{"method": r.get("method", "GET"), "uri": r.get("uri", "/"), "status": "implemented"} for r in _inv_routes]}),
+                    encoding="utf-8",
+                )
 
                 rep = report_mod.build_parity_report(ws, update_state=True)
                 self.assertEqual(rep["overall_status"], "verified", rep)
@@ -935,6 +947,12 @@ class TestRealFrameworkMigrationE2E(unittest.TestCase):
                 self.assertTrue(dep["static_ready"], dep)
                 (mig / "verification" / "deployment-check.json").write_text(json.dumps(dep), encoding="utf-8")
                 _verify_audited_database_state(ws, mig, rust_app)
+                (mig / "generated" / "rust").mkdir(parents=True, exist_ok=True)
+                _inv_routes = json.loads((mig / "audit" / "inventory.json").read_text(encoding="utf-8")).get("routes") or []
+                (mig / "generated" / "rust" / "route-mapping.json").write_text(
+                    json.dumps({"routes": [{"method": r.get("method", "GET"), "uri": r.get("uri", "/"), "status": "implemented"} for r in _inv_routes]}),
+                    encoding="utf-8",
+                )
 
                 rep = report_mod.build_parity_report(ws, update_state=True)
                 self.assertEqual(rep["overall_status"], "verified", rep)

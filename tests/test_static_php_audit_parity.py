@@ -312,6 +312,326 @@ return new class {
             pg_cols = pg_res["database"]["effective_schema"]["items"]["columns"]
             self.assertEqual(pg_cols["category_id"]["type"], "BIGINT")
 
+    def test_php8_attributes_heredocs_modular_controllers_and_call_graphs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "laravel-app"
+            for d in (
+                "app/Http/Controllers/Admin",
+                "app/Http/Controllers/Api/V1",
+                "app/Domains/Billing/Controllers",
+                "app/Actions",
+                "app/Enums",
+                "app/Rules",
+                "app/Casts",
+                "app/Models",
+                "app/Observers",
+                "app/Policies",
+                "app/Http/Requests",
+                "app/Http/Resources",
+                "app/Http/Middleware",
+                "app/Listeners",
+                "app/Exceptions",
+                "bootstrap",
+                "config",
+                "database/migrations",
+                "database/factories",
+                "database/seeders",
+                "Modules/Shop/Http/Controllers",
+                "resources/views/pages",
+                "lang/en",
+                "routes",
+            ):
+                (app / d).mkdir(parents=True, exist_ok=True)
+
+            (app / "composer.json").write_text(
+                json.dumps(
+                    {
+                        "require": {"laravel/framework": "^11.0", "livewire/volt": "^1.0", "laravel/folio": "^1.0"},
+                        "autoload": {"psr-4": {"App\\": "app/", "Modules\\Shop\\": "Modules/Shop/"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (app / ".env").write_text("DB_CONNECTION=mysql\n", encoding="utf-8")
+            (app / "bootstrap" / "app.php").write_text(
+                "<?php\nreturn Application::configure(basePath: dirname(__DIR__))->withRouting(web: __DIR__.'/../routes/web.php', api: __DIR__.'/../routes/api.php')->withMiddleware(function ($middleware) { $middleware->append(ForceJson::class); });\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Enums" / "OrderStatus.php").write_text(
+                "<?php\nnamespace App\\Enums;\nenum OrderStatus: string { case Pending = 'pending'; case Paid = 'paid'; }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Rules" / "ValidSku.php").write_text(
+                "<?php\nnamespace App\\Rules;\nclass ValidSku implements ValidationRule { public function validate($a, $v, $fail): void {} }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Casts" / "MoneyCast.php").write_text(
+                "<?php\nnamespace App\\Casts;\nclass MoneyCast implements CastsAttributes {}\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Exceptions" / "Handler.php").write_text(
+                "<?php\nnamespace App\\Exceptions;\nclass Handler extends ExceptionHandler { public function register(): void { $this->renderable(fn(DomainException $e) => response()->json([], 422)); } }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Models" / "BaseModel.php").write_text(
+                "<?php\nnamespace App\\Models;\nabstract class BaseModel extends Model { protected $dateFormat = 'Y-m-d H:i:s.u'; public static function booted(): void { static::addGlobalScope('tenant', fn($q) => $q); } }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Models" / "Order.php").write_text(
+                """<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Attributes\\ObservedBy;
+use Illuminate\\Database\\Eloquent\\Attributes\\ScopedBy;
+use Illuminate\\Database\\Eloquent\\Attributes\\Scope;
+use App\\Observers\\OrderObserver;
+use App\\Enums\\OrderStatus;
+#[ObservedBy([OrderObserver::class])]
+#[ScopedBy([ActiveScope::class])]
+class Order extends BaseModel {
+    const DELETED_AT = 'removed_at';
+    protected $appends = ['display_total'];
+    protected $touches = ['customer'];
+    protected $dispatchesEvents = ['saved' => OrderSaved::class];
+    protected $casts = ['meta' => 'array,encrypted', 'status' => OrderStatus::class, 'amount' => \\App\\Casts\\MoneyCast::class];
+    public function customer() { return $this->belongsTo(Customer::class, 'customer_id', 'id'); }
+    public function tags() { return $this->belongsToMany(Tag::class, 'order_tags')->withPivot(['weight']); }
+    protected function displayTotal(): Attribute {
+        return Attribute::make(
+            get: fn () => '$' . $this->total,
+        );
+    }
+    #[Scope]
+    protected function recent($query) { return $query->where('id', '>', 0); }
+}
+""",
+                encoding="utf-8",
+            )
+            (app / "app" / "Http" / "Controllers" / "Admin" / "OrderController.php").write_text(
+                """<?php
+namespace App\\Http\\Controllers\\Admin;
+use App\\Models\\Order;
+class OrderController {
+    public function __construct(private readonly BillingService $billing) {}
+    public function store(StoreOrderRequest $request) {
+        $sql = <<<'SQL'
+SELECT 1 # not a comment
+SQL;
+        return DB::transaction(function () {
+            Order::lockForUpdate()->first();
+            ProcessOrder::dispatch();
+            return $this->billing->charge();
+        });
+    }
+    public function quick(Request $request) {
+        Validator::make($request->all(), ['sku' => ['required', new ValidSku()]], ['sku.required' => 'SKU is missing'])->validate();
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            (app / "app" / "Http" / "Controllers" / "Api" / "V1" / "OrderController.php").write_text(
+                """<?php
+namespace App\\Http\\Controllers\\Api\\V1;
+class OrderController {
+    public function show(#[CurrentUser] User $user) { return ['ok' => true]; }
+}
+""",
+                encoding="utf-8",
+            )
+            (app / "app" / "Domains" / "Billing" / "Controllers" / "InvoiceController.php").write_text(
+                """<?php
+namespace App\\Domains\\Billing\\Controllers;
+class InvoiceController {
+    public static function middleware(): array { return [new Middleware('auth:sanctum', only: ['__invoke'])]; }
+    public function __invoke() { Cache::lock('inv', 10)->get(); return ['inv' => true]; }
+}
+""",
+                encoding="utf-8",
+            )
+            (app / "app" / "Actions" / "CreateRefundAction.php").write_text(
+                "<?php\nnamespace App\\Actions;\nclass CreateRefundAction { public function __invoke() { event(new RefundIssued()); } }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Http" / "Requests" / "StoreOrderRequest.php").write_text(
+                """<?php
+namespace App\\Http\\Requests;
+class StoreOrderRequest extends FormRequest {
+    public function authorize(): bool { return $this->user()->can('create'); }
+    protected function prepareForValidation(): void { $this->merge(['sku' => trim($this->sku)]); }
+    public function withValidator($validator): void { $validator->after(fn($v) => null); }
+    public function rules(): array {
+        if ($this->isMethod('PUT')) {
+            return ['notes' => 'nullable|string'];
+        }
+        return [
+            'status' => ['required', Rule::enum(OrderStatus::class)],
+            'email' => ['required', Rule::unique('users', 'email')->whereNull('deleted_at')->ignoreModel($this->user)],
+            'extra' => Rule::when($this->has('vip'), ['required', 'string'], ['nullable']),
+            'secret' => [Password::min(12)->letters()->numbers()->symbols()->uncompromised()],
+            'avatar' => [File::types(['png', 'jpg'])->max(2048)],
+            'reason' => [Rule::requiredIf(fn() => $this->total > 100)],
+        ];
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            (app / "app" / "Http" / "Resources" / "OrderResource.php").write_text(
+                """<?php
+namespace App\\Http\\Resources;
+class OrderResource extends JsonResource {
+    public static $wrap = null;
+    public function toArray($request): array {
+        return array_merge(parent::toArray($request), [
+            'status' => $this->status,
+            'meta' => ['nested_key' => $this->id],
+        ]);
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            (app / "app" / "Listeners" / "HandleOrderSaved.php").write_text(
+                "<?php\nnamespace App\\Listeners;\nuse Symfony\\Component\\EventDispatcher\\Attribute\\AsEventListener;\n#[AsEventListener(event: OrderSaved::class)]\nclass HandleOrderSaved implements ShouldQueue { public $queue = 'orders'; public function handle(OrderSaved|OrderPaid $e): void {} }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Policies" / "OrderPolicy.php").write_text(
+                "<?php\nnamespace App\\Policies;\nclass OrderPolicy { public function before(User $user, string $ability): ?bool { return $user->isAdmin() ? true : null; } public function view(User $u, Order $o): bool { return true; } }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Http" / "Middleware" / "HandleInertiaRequests.php").write_text(
+                "<?php\nnamespace App\\Http\\Middleware;\nclass HandleInertiaRequests { public function share($r): array { return ['auth' => fn() => $r->user(), 'flash' => ['ok' => true]]; } }\n",
+                encoding="utf-8",
+            )
+            (app / "config" / "hashing.php").write_text(
+                "<?php\n// driver can be bcrypt, argon, argon2id\nreturn ['driver' => env('HASH_DRIVER', 'bcrypt')];\n",
+                encoding="utf-8",
+            )
+            (app / "config" / "cors.php").write_text(
+                "<?php\nreturn ['supports_credentials' => (bool) env('CORS_CREDENTIALS', true), 'allowed_origins' => array('https://app.example.com')];\n",
+                encoding="utf-8",
+            )
+            (app / "routes" / "web.php").write_text(
+                "<?php\nRoute::pattern('id', '[0-9]+');\nRoute::get('/items/{id}', [\\App\\Http\\Controllers\\Admin\\OrderController::class, 'quick']);\nRoute::get('/posts/{post?}', \\App\\Domains\\Billing\\Controllers\\InvoiceController::class);\nrequire __DIR__ . '/extra.php';\n",
+                encoding="utf-8",
+            )
+            (app / "routes" / "extra.php").write_text(
+                "<?php\nRoute::view('/about', 'about');\n",
+                encoding="utf-8",
+            )
+            (app / "routes" / "api.php").write_text(
+                "<?php\nRoute::apiResource('orders', \\App\\Http\\Controllers\\Api\\V1\\OrderController::class)->shallow()->withTrashed()->parameters(['orders' => 'order_uuid']);\n",
+                encoding="utf-8",
+            )
+            (app / "lang" / "en" / "validation.php").write_text("<?php\nreturn ['required' => 'Custom req'];\n", encoding="utf-8")
+            (app / "resources" / "views" / "pages" / "index.blade.php").write_text("@volt('counter')\n<div>hi</div>\n", encoding="utf-8")
+            (app / "Modules" / "Shop" / "Http" / "Controllers" / "ShopController.php").write_text(
+                "<?php\nnamespace Modules\\Shop\\Http\\Controllers;\nclass ShopController { public function index() { return []; } }\n",
+                encoding="utf-8",
+            )
+            (app / "database" / "factories" / "OrderFactory.php").write_text("<?php\nclass OrderFactory {}\n", encoding="utf-8")
+            (app / "database" / "seeders" / "OrderSeeder.php").write_text("<?php\nclass OrderSeeder {}\n", encoding="utf-8")
+            (app / "database" / "migrations" / "2026_01_01_000001_create_orders.php").write_text(
+                """<?php
+Schema::create('orders', function (Blueprint $table) {
+    $table->id();
+    $table->tinyIncrements('tiny_seq');
+    $table->string('email')->comment('nullable unique ignored');
+    $table->decimal('tax', places: 4, total: 12);
+    $table->enum('status', array_column(OrderStatus::cases(), 'value'));
+    $table->foreignId('customer_id')->constrained('customers', 'cust_id')->cascadeOnDelete();
+    $table->dateTimeTz('ordered_at');
+    $table->timestamps(6);
+    $table->unique(DB::raw('lower(email)'), 'orders_lower_email_uk');
+});
+DB::statement("ALTER TABLE orders ADD CONSTRAINT chk_tax CHECK (tax >= 0)");
+""",
+                encoding="utf-8",
+            )
+
+            res = audit_mod.audit_laravel_app(app, run_artisan=False)
+            inv = res["inventory"]
+            db = res["database"]
+
+            # Cross-module keys in inventory.json
+            self.assertIn("resources/views/pages/index.blade.php", inv["views"])
+            self.assertEqual(inv["views"], inv["blade_views"])
+            self.assertIn("app/Rules/ValidSku.php", inv["rules"])
+            self.assertIn("app/Exceptions/Handler.php", inv["exceptions"])
+            self.assertIn("database/seeders/OrderSeeder.php", inv["seeders"])
+            self.assertIn("database/factories/OrderFactory.php", inv["factories"])
+            self.assertTrue(any("Modules/Shop" in p for p in inv["modular_files"]))
+
+            # Controller FQCN disambiguation, modular controllers, inline validation rules, and call graphs
+            ctrls = inv["controller_actions"]
+            self.assertIn("App\\Http\\Controllers\\Admin\\OrderController", ctrls)
+            self.assertIn("App\\Http\\Controllers\\Api\\V1\\OrderController", ctrls)
+            self.assertIn("InvoiceController", ctrls)
+            self.assertIn("CreateRefundAction", ctrls)
+            admin_ctrl = ctrls["App\\Http\\Controllers\\Admin\\OrderController"]
+            self.assertTrue(admin_ctrl["methods"]["store"]["db_transaction"])
+            self.assertIn("lockForUpdate", admin_ctrl["methods"]["store"]["locks"])
+            self.assertIn("ProcessOrder", admin_ctrl["methods"]["store"]["dispatched_jobs"])
+            self.assertIn("BillingService->charge", admin_ctrl["methods"]["store"]["service_calls"])
+            # Validator::make rules extracted instead of error messages array
+            self.assertEqual(admin_ctrl["methods"]["quick"]["inline_rules"]["sku"], "required|custom_rule:ValidSku")
+
+            # FormRequest & validation extraction
+            req_rules = inv["request_rules"]["app/Http/Requests/StoreOrderRequest.php"]
+            req_meta = inv["request_metadata"]["app/Http/Requests/StoreOrderRequest.php"]
+            self.assertIn("OrderStatus", req_rules["status"])
+            self.assertIn("pending", req_meta["enum_values"]["status"])
+            self.assertIn("unique:users,email", req_rules["email"])
+            self.assertIn("deleted_at,NULL", req_rules["email"])
+            self.assertTrue(req_meta["has_prepare_for_validation"])
+            self.assertTrue(req_meta["has_with_validator"])
+            self.assertIn("PUT", req_meta["method_conditional_rules"])
+
+            # Deep Eloquent & PHP 8 attributes
+            order_model = inv["model_details"]["app/Models/Order.php"]
+            self.assertIn("OrderObserver", order_model["observed_by"])
+            self.assertIn("ActiveScope", order_model["scoped_by"])
+            self.assertIn("tenant", order_model["global_scopes"])
+            self.assertIn("recent", order_model["scopes"])
+            self.assertEqual(order_model["deleted_at_column"], "removed_at")
+            self.assertEqual(order_model["date_format"], "Y-m-d H:i:s.u")
+            self.assertIn("customer", order_model["touches"])
+            self.assertIn("saved", order_model["dispatches_events"])
+            self.assertEqual(order_model["casts"]["meta"], "array,encrypted")
+            self.assertTrue(any("display" in str(a).lower() for a in order_model["accessors_mutators"]))
+            self.assertTrue(any(r["name"] == "tags" and r["pivot_table"] == "order_tags" for r in order_model["relationship_details"]))
+
+            # Routes, API resources, listeners, policies, frontend, hashing false positive fix
+            self.assertTrue(any(r["uri"] == "/about" for r in inv["routes"]))
+            item_route = next(r for r in inv["routes"] if r["uri"] == "/items/{id}")
+            self.assertEqual(item_route["where"]["id"], "[0-9]+")
+            self.assertTrue(any("order_uuid" in r["uri"] for r in inv["routes"] if "orders" in r["uri"]))
+            order_res = next(r for r in inv["resource_details"] if r["file"] == "app/Http/Resources/OrderResource.php")
+            self.assertIsNone(order_res["wrap"])
+            self.assertTrue(order_res["wrap_disabled"])
+            self.assertTrue(order_res["extends_parent_to_array"])
+            self.assertIn("meta.nested_key", order_res["nested_wire_keys"])
+            self.assertTrue(inv["roles_permissions"]["policy_hooks"]["app/Policies/OrderPolicy.php"]["has_before"])
+            self.assertTrue(any(l["file"] == "app/Listeners/HandleOrderSaved.php" and "OrderSaved" in l["events"] for l in inv["listener_details"]))
+            self.assertNotIn("argon2i", inv["data_compatibility"]["auth_tokens"]["hash_algorithm_hints"])
+            self.assertTrue(inv["config_policies"]["cors_supports_credentials"])
+            self.assertTrue(inv["frontend_stack"]["uses_volt"])
+            self.assertTrue(inv["frontend_stack"]["uses_folio"])
+            self.assertIn("auth", inv["frontend_stack"]["inertia_shared_props"])
+            self.assertIn("lang/en/validation.php", inv["localization"]["validation_files"])
+
+            # Hardened Blueprint + FK/CHECK dual keys
+            tbl = db["effective_schema"]["orders"]
+            self.assertEqual(tbl["columns"]["tax"]["type"], "NUMERIC(12,4)")
+            self.assertTrue(tbl["columns"]["email"]["notnull"])
+            self.assertEqual(tbl["columns"]["tiny_seq"]["type"], "TINYINT UNSIGNED")
+            self.assertEqual(tbl["columns"]["ordered_at"]["type"], "TIMESTAMPTZ")
+            self.assertEqual(tbl["columns"]["status"]["type"], "ENUM('pending','paid')")
+            self.assertEqual(tbl["foreign_keys"][0]["references"], ["cust_id"])
+            self.assertEqual(tbl["foreign_keys"][0]["referenced_columns"], ["cust_id"])
+            self.assertTrue(any("chk_tax" in str(c.get("name", "")) for c in tbl["checks"]))
+            self.assertIn("tax >= 0", tbl["check_constraints"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -85,17 +85,21 @@ def choose_recommendation_order(
 
     eval_ecos = [primary_ecosystem] if (primary_ecosystem and primary_ecosystem in all_by_eco) else list(all_by_eco.keys())
     verified_all: list[dict[str, Any]] = []
+    partial_all: list[dict[str, Any]] = []
     top_names: list[str] = []
     for eco in eval_ecos:
         eco_verified = sorted(
-            [c for c in all_by_eco[eco] if c.get("verification_status") in ("verified", "partially_verified")],
+            [c for c in all_by_eco[eco] if c.get("verification_status") == "verified"],
             key=_score_candidate,
             reverse=True,
         )
+        eco_partial = [c for c in all_by_eco[eco] if c.get("verification_status") == "partially_verified"]
         verified_all.extend(eco_verified)
+        partial_all.extend(eco_partial)
         if eco_verified:
             top_names.append(str(eco_verified[0]["package"]))
     any_verified = bool(verified_all)
+    any_partial = bool(partial_all)
 
     # Compute candidate confidence + unresolved questions
     unresolved: list[str] = list(capabilities.get("developer_decisions") or [])
@@ -110,7 +114,15 @@ def choose_recommendation_order(
         if tier == "existing_target_framework_capability":
             fit = "suitable" if pref == tier else "insufficient_alone"
         elif tier == "maintained_ecosystem_library":
-            fit = "verified_available" if any_verified else ("unverified_online_discovery_needed" if capabilities.get("capability_search_queries") else "not_applicable")
+            fit = (
+                "verified_available"
+                if any_verified
+                else (
+                    "partially_verified_needs_completion"
+                    if any_partial
+                    else ("unverified_online_discovery_needed" if capabilities.get("capability_search_queries") else "not_applicable")
+                )
+            )
         elif tier == "native_stdlib_implementation":
             fit = "recommended" if pref == tier else "viable_alternative"
         elif tier == "external_service_or_sidecar":
@@ -137,7 +149,7 @@ def choose_recommendation_order(
             "tier": "maintained_ecosystem_library",
             "summary": f"Adopt verified target library ({', '.join(top_names)}) while preserving existing database/HTTP contracts.",
         }
-        confidence = "medium" if any(c.get("verification_status") == "verified" for c in verified_all) else "low"
+        confidence = "medium"
     elif pref in {"native_stdlib_implementation", "existing_target_framework_capability"}:
         classification = "custom_implementation_recommended"
         rec_approach = {
