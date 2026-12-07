@@ -1280,7 +1280,7 @@ Third-pass senior architect audit findings blocking reliable dual-target (`PHP -
 Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken producer/consumer JSON keys across audit/planner/DB/reporting modules, broken CLI invocations in skills/Hermes, shell guard bypasses, and native Windows portability blockers:
 
 ### 115. M105 - P0: Cross-Module Producer/Consumer Key Alignment & Skill CLI Fixes (`audit_laravel.py`, `planner.py`, `compare_database.py`, `parity_report.py`, `state_manager.py`, `generator.py`, `skills/*/SKILL.md`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Completed
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
@@ -1297,7 +1297,7 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
 - **Acceptance Criteria**: Align all `inventory.json` and `effective_schema` keys across producer/consumer modules, preserve composite FKs/CHECKs/SQL dump objects across `audit_laravel.py` and `compare_database.py`, add `--kind` or align `skills/verify/SKILL.md`, and pass required `--workspace`/`--audit-inventory`/`--target` flags in all skills.
 
 ### 116. M106 - P0: Hermes Tool Parity, Crash-Safe State Checkpointing, Workspace Discovery & Windows Support (`hermes/`, `state_manager.py`, `project-discovery/discover.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Completed
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `hermes/__init__.py`
@@ -1311,7 +1311,7 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
 - **Acceptance Criteria**: Fix `hermes/__init__.py` crash + expose complete toolset and `plugin.yaml` manifest, preserve `framework_evidence` across `begin_feature_checkpoint`, implement full `journal.jsonl` + temp cleanup crash recovery, move hashing outside lock with Windows `msvcrt` fallback, fix `execute_state_probe` `cwd`/Pest/Windows execution, and support full monorepo/sibling discovery.
 
 ### 117. M107 - P0: Fail-Closed Shell Guard, Cross-Runtime Hook Coverage & Script Portability (`hooks/`, `safety-guard.py`, `scripts/*.sh`, `gemini-extension.json`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Completed
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `hooks/scripts/safety-guard.py`
@@ -1331,7 +1331,7 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
 ## Phase 21 - Deep Static Audit Completeness, PHP 8 Semantics & PackageAdvisor Accuracy (`M108-M110`)
 
 ### 118. M108 - P0: PHP 8 Attribute Preservation, Provider Route Inheritance & Action-Bound Validation (`audit_laravel.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Completed
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
@@ -1342,7 +1342,7 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
 - **Acceptance Criteria**: Distinguish `#` comments from `#[...]` PHP 8 attributes + track heredocs/nowdocs, namespace-qualify controllers & bind rules/FormRequests per controller method (`Store` vs `Update`), fix `Validator::make` argument index detection, propagate cross-file provider/closure route attributes, and merge (never overwrite) static metadata with live Artisan route output.
 
 ### 119. M109 - P0: Legacy Validation/Eloquent Graphs, Blueprint Precision & Full Config/Async Audit (`audit_laravel.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Completed
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/source-analysis/audit_laravel.py`
@@ -1354,7 +1354,7 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
 - **Acceptance Criteria**: Accurately parse legacy `array(...)`, custom rules, Eloquent relationship/inheritance/cast/observer graphs, comment-safe Blueprint operations (timezones, named args, `DB::statement`, `renameColumn`, expression indexes), accurate hashing/encryption/middleware/lock/transaction/async/frontend discovery.
 
 ### 120. M110 - P1: PackageAdvisor Verification Integrity, SPDX Correctness, OSV Subpackage Resolution & Ecosystem Accuracy (`package-advisor/*`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Completed
 - **Priority**: P1 (High)
 - **Target Files**:
   - `engine/package-advisor/verification/compatibility.py`
@@ -1376,7 +1376,7 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
 ## Phase 22 - Real-World Business-Logic Planning, Custom Legacy Triage & Quality Gate Completeness (`M111-M112`)
 
 ### 121. M111 - P1: Dependency-Sorted DAG Planning, Custom Logic Porting, Quirk Triage & Wave CLI Orchestration (`planner.py`, `skills/`, `agents/`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Completed
 - **Priority**: P1 (High)
 - **Target Files**:
   - `engine/migration-planner/planner.py`
@@ -1391,7 +1391,7 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
 - **Acceptance Criteria**: Topologically sort `plan.json` and `migration-plan.md` cleanly with schema/service/subsystem dependencies, attach custom business logic/services/SQL/UI components & quirk policies per feature, unify `"target_artifacts"` and Go/Rust/custom layouts, enrich guidance injection, and wire dependency-wave orchestration into CLI/skills/agents.
 
 ### 122. M112 - P1: Native Quality Gate Completeness, Target Registry Precision & PHP-Independence Hardening (`adapter.py`, `target_registry.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Completed
 - **Priority**: P1 (High)
 - **Target Files**:
   - `engine/target-adapters/adapter.py`
@@ -1407,7 +1407,7 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
 ## Phase 23 - Security Hardening & Complete Go/Rust Codegen Parity (`M113-M115`)
 
 ### 123. M113 - P0: Target Authz/Tenant/RBAC/CSRF/CORS/Limiter Security Fixes & Hardened Scanner (`scaffold_target.py`, `security_scan.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Completed
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/target-adapters/scaffold_target.py`
@@ -1421,7 +1421,7 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
 - **Acceptance Criteria**: Resolve tenant scope from authenticated claims & fail closed when absent, separate token abilities from Spatie roles + wire `model_has_permissions`/`Gate::before`/policies, wire CSRF protection + safe CORS (no credentialed reflection) + socket-IP/authenticated rate limiting + context user ID auth checks, and fix Rust lifetime parsing + expand `security_scan.py` blocking rules.
 
 ### 124. M114 - P0: Non-`id`/Composite/UUID PKs, Nested Ownership, Error Ordering & Validation Parity (`scaffold_target.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Completed
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/target-adapters/scaffold_target.py`
@@ -1432,7 +1432,7 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
 - **Acceptance Criteria**: Alias non-`id` PKs in Go and emit full Rust `#[model(...)]` metadata + composite/default-safe DTOs + UUID/ULID `users`/morphMap support, implement parent-scoped nested resource handlers, align 404-before-422 and mutable `route_key` updates cleanly, preserve distinct Store vs Update validation + Rust conditionals/bounds + `u64` filters, and unwrap plain JSON arrays.
 
 ### 125. M115 - P1: Stateful Sessions, Blade/Inertia/Livewire SSR, Model Casts & Wired Async/Mail/Storage/Webhooks (`scaffold_target.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Completed
 - **Priority**: P1 (High)
 - **Target Files**:
   - `engine/target-adapters/scaffold_target.py`
@@ -1447,7 +1447,7 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
 ## Phase 24 - Database ETL Integrity, Production Cutover, Replay Completeness & Strict Reporting (`M116-M118`)
 
 ### 126. M116 - P0: DDL Parser/Translator Fixes, Safe Chunked ETL & Production Gateway/Docker Cutover (`compare_database.py`, `generator.py`, `scripts/`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Completed
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/database-comparator/compare_database.py`
@@ -1462,7 +1462,7 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
 - **Acceptance Criteria**: Fix every `parse_sql_ddl_schema`, PG translator, catalog, sequence sync, ETL batch/stdin/`COPY`/type-coercion/FK-order/`setval` bug, cursor-safe streaming, valid `nginx -t` WebSocket/canary/rollback-reload gateway, working Go/Rust Dockerfiles & coexistence stack, and genuine runtime/worker/scheduler/SIGTERM probes.
 
 ### 127. M117 - P0: Unified Replay Engine, Full HTTP/Cookie/Cache/SSE/DOM Parity, Live M104 Runners & Side Effects (`contracts.py`, `capture.py`, `runner.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Completed
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/contract-store/contracts.py`
@@ -1477,7 +1477,7 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
 - **Acceptance Criteria**: Route `compare_three_way_runtimes` and `shadow_replay` cleanly through unified isolated `evaluate_response` + DB reset/snapshot hooks + full cookie/cache/`304`/`ETag`/download/DOM/Mailpit/DB-queue side-effect checks, fix `HttpSessionClient` SSE/timeout/headers/HAR/redaction/synthesis bugs, and wire runnable WS Pusher/Reverb, VCR proxy, Livewire, Playwright, and SQL query/p95 gates into CLI and `runner.py`.
 
 ### 128. M118 - P0: Truthful Compatibility Ledger, Switch Readiness & Strict Dual-Target Reporting (`parity_report.py`)
-- **Status**: `[ ]` Planned
+- **Status**: `[x]` Completed
 - **Priority**: P0 (Critical)
 - **Target Files**:
   - `engine/reporting/parity_report.py`
