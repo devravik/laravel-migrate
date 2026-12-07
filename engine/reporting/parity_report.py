@@ -798,7 +798,13 @@ def _compute_dual_target_summary(
         t_path = Path(t_meta["path"]) if isinstance(t_meta, dict) and t_meta.get("path") else None
         configured = bool(t_path and t_path.is_dir())
         plan_ok = (mig / "plans" / kind / "plan.json").is_file()
-        app_rec = approvals.get(kind) if isinstance(approvals.get(kind), dict) else (legacy_approval if legacy_approval.get("target") == kind else {})
+        raw_app = approvals.get(kind) if isinstance(approvals, dict) else None
+        if isinstance(raw_app, dict):
+            app_rec = raw_app
+        elif isinstance(legacy_approval, dict) and legacy_approval.get("target") == kind:
+            app_rec = legacy_approval
+        else:
+            app_rec = {}
         approved = bool(app_rec.get("approved") or app_rec.get("status") == "approved")
 
         rm_doc = _load_optional(mig / "generated" / kind / "route-mapping.json")
