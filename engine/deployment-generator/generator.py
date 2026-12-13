@@ -2336,7 +2336,14 @@ def verify_deployment_runtime(
 
 def _workspace_artifact_context(workspace: Path | None, target_dir: Path | None = None) -> tuple[str, str, str, str]:
     """Return (target_kind, audit_fp, source_fp, plan_fp) bound to workspace state and plans."""
-    ws_target = "go"
+    inferred_from_dir: str | None = None
+    if target_dir is not None:
+        td = target_dir.resolve()
+        if (td / "Cargo.toml").is_file():
+            inferred_from_dir = "rust"
+        elif (td / "go.mod").is_file():
+            inferred_from_dir = "go"
+    ws_target = inferred_from_dir or "go"
     audit_fp = ""
     source_fp = ""
     plan_fp = ""
@@ -2344,7 +2351,7 @@ def _workspace_artifact_context(workspace: Path | None, target_dir: Path | None 
         ws = workspace.resolve()
         mig = ws / ".laravel-migrate"
         st_p = mig / "state.json"
-        if st_p.is_file():
+        if inferred_from_dir is None and st_p.is_file():
             ws_target = str((_read_json_dict(st_p) or {}).get("active_target") or "go")
         inv_p = mig / "audit" / "inventory.json"
         if inv_p.is_file():
@@ -2355,8 +2362,6 @@ def _workspace_artifact_context(workspace: Path | None, target_dir: Path | None 
         pl_p = mig / "plans" / ws_target / "plan.json"
         if pl_p.is_file():
             plan_fp = hashlib.sha256(pl_p.read_bytes()).hexdigest()
-    elif target_dir is not None and (target_dir.resolve() / "Cargo.toml").is_file():
-        ws_target = "rust"
     return ws_target, audit_fp, source_fp, plan_fp
 
 

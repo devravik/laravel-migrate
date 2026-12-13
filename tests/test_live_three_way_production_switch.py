@@ -659,8 +659,9 @@ class TestLiveThreeWayProductionSwitch(unittest.TestCase):
                 (mig / "verification" / "rust" / "native-gates.json").write_text(json.dumps(gates_rs, indent=2), encoding="utf-8")
                 (mig / "verification" / "native-gates.json").write_text(json.dumps(gates_go, indent=2), encoding="utf-8")
 
-                # Generate deployment & gateway switcher artifacts
+                # Generate deployment & gateway switcher artifacts for both Go and Rust targets
                 deploy_mod.generate_deployment_artifacts(go_app, "go", "switch-erp", audit_inventory_json=mig / "audit" / "inventory.json")
+                deploy_mod.generate_deployment_artifacts(rust_app, "rust", "switch-erp", audit_inventory_json=mig / "audit" / "inventory.json")
                 dep_ver = deploy_mod.verify_deployment(go_app, audit_inventory_json=mig / "audit" / "inventory.json")
                 self.assertTrue(dep_ver["ready"], dep_ver)
                 self.assertTrue(dep_ver["gateway_switcher"]["configured"], dep_ver)
@@ -772,6 +773,11 @@ class TestLiveThreeWayProductionSwitch(unittest.TestCase):
                 self.assertIn(db_art["status"], ("passed", "verified"), db_art)
                 db_art_path = mig / "verification" / "database-parity.json"
                 db_art_path.write_text(json.dumps(db_art, indent=2), encoding="utf-8")
+                for tk in ("go", "rust"):
+                    (mig / "verification" / tk / "database-parity.json").write_text(
+                        json.dumps({**db_art, "target": tk}, indent=2),
+                        encoding="utf-8",
+                    )
 
                 # Capture real authenticated workflow contracts from PHP and replay against Go target
                 live_contracts_dir = mig / "contracts" / "live"
@@ -870,6 +876,23 @@ class TestLiveThreeWayProductionSwitch(unittest.TestCase):
                 self.assertTrue(coex["coexistence_verified"], coex)
                 rb_art_path = mig / "verification" / "coexist-rollback.json"
                 rb_art_path.write_text(json.dumps(coex, indent=2), encoding="utf-8")
+                (mig / "verification" / "go" / "rollback-rehearsal.json").write_text(json.dumps(coex, indent=2), encoding="utf-8")
+                coex_rs = deploy_mod.verify_coexistence_and_rollback(
+                    php_url,
+                    rust_url,
+                    write_route="/api/orders",
+                    read_route="/api/orders",
+                    marker_field="reference",
+                    php_payload_factory=lambda tag: {"reference": f"COEX-PHP-RS-{tag}", "quantity": 1},
+                    target_payload_factory=lambda tag: {"reference": f"COEX-RS-{tag}", "quantity": 2},
+                    concurrent_pairs=1,
+                    redis_url=os.environ.get("TEST_REDIS_URL"),
+                    extra_headers={"Authorization": f"Bearer {bearer_tok}"},
+                    target_dir=rust_app,
+                    workspace=ws,
+                )
+                self.assertTrue(coex_rs["coexistence_verified"], coex_rs)
+                (mig / "verification" / "rust" / "rollback-rehearsal.json").write_text(json.dumps(coex_rs, indent=2), encoding="utf-8")
                 st_res = state_mod.record_state_verification(
                     ws,
                     boundary_id="state.database_records",
@@ -925,19 +948,23 @@ class TestLiveThreeWayProductionSwitch(unittest.TestCase):
 
                 lat_gate = runner_mod.verify_latency_and_query_budget_gates([12.0], [10.0], max_p95_ratio=2.0)
                 (mig / "verification" / "latency-query-gates.json").write_text(json.dumps(lat_gate, indent=2), encoding="utf-8")
-                (mig / "verification" / "cutover-rehearsal.json").write_text(
-                    json.dumps(
-                        deploy_mod.verify_cutover_rehearsal(
-                            go_app,
-                            workspace=ws,
-                            sequence_check_passed=True,
-                            backup_verified=True,
-                            coexistence_verified=bool(coex["coexistence_verified"]),
-                        ),
-                        indent=2,
-                    ),
-                    encoding="utf-8",
+                cut_go = deploy_mod.verify_cutover_rehearsal(
+                    go_app,
+                    workspace=ws,
+                    sequence_check_passed=True,
+                    backup_verified=True,
+                    coexistence_verified=bool(coex["coexistence_verified"]),
                 )
+                cut_rs = deploy_mod.verify_cutover_rehearsal(
+                    rust_app,
+                    workspace=ws,
+                    sequence_check_passed=True,
+                    backup_verified=True,
+                    coexistence_verified=bool(coex_rs["coexistence_verified"]),
+                )
+                (mig / "verification" / "go" / "cutover-rehearsal.json").write_text(json.dumps(cut_go, indent=2), encoding="utf-8")
+                (mig / "verification" / "rust" / "cutover-rehearsal.json").write_text(json.dumps(cut_rs, indent=2), encoding="utf-8")
+                (mig / "verification" / "cutover-rehearsal.json").write_text(json.dumps(cut_go, indent=2), encoding="utf-8")
 
                 rep = report_mod.build_parity_report(ws)
                 sr_checks = rep["switch_readiness"]["checks"]
