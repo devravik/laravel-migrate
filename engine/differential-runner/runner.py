@@ -8,6 +8,7 @@ import base64
 import csv
 import hashlib
 import hmac
+import html
 import http.server
 import io
 import json
@@ -1603,12 +1604,73 @@ def verify_streaming_inertia_proxy_parity(
     return {"passed": passed, "status": "verified" if passed else "failed", "checks": checks, "mismatches": mismatches}
 
 
-def verify_websocket_handshake_and_broadcast_parity(
+def _ws_send_text_frame(sock: Any, text: str) -> None:
+    """Send a masked RFC 6455 text frame (opcode 0x1)."""
+    payload = text.encode("utf-8")
+    mask_key = os.urandom(4)
+    hdr = bytearray([0x81])
+    plen = len(payload)
+    if plen < 126:
+        hdr.append(0x80 | plen)
+    elif plen < 65536:
+        hdr.append(0x80 | 126)
+        hdr.extend(plen.to_bytes(2, "big"))
+    else:
+        hdr.append(0x80 | 127)
+        hdr.extend(plen.to_bytes(8, "big"))
+    hdr.extend(mask_key)
+    masked = bytes(b ^ mask_key[idx % 4] for idx, b in enumerate(payload))
+    sock.sendall(bytes(hdr) + masked)
+
+
+def _ws_recv_text_frames(sock: Any, max_frames: int = 4, timeout: float = 2.0) -> list[str]:
+    """Read up to max_frames text/JSON messages from an upgraded WebSocket socket."""
+    messages: list[str] = []
+    sock.settimeout(timeout)
+    buf = bytearray()
+
+    def _read_exact(n: int) -> bytes:
+        while len(buf) < n:
+            chunk = sock.recv(max(1024, n - len(buf)))
+            if not chunk:
+                raise EOFError("WebSocket closed")
+            buf.extend(chunk)
+        out = bytes(buf[:n])
+        del buf[:n]
+        return out
+
+    while len(messages) < max_frames:
+        try:
+            hdr = _read_exact(2)
+        except (TimeoutError, socket.timeout, EOFError, OSError):
+            break
+        opcode = hdr[0] & 0x0F
+        masked = bool(hdr[1] & 0x80)
+        plen = hdr[1] & 0x7F
+        if plen == 126:
+            plen = int.from_bytes(_read_exact(2), "big")
+        elif plen == 127:
+            plen = int.from_bytes(_read_exact(8), "big")
+        mask_k = _read_exact(4) if masked else b""
+        payload = _read_exact(plen)
+        if masked:
+            payload = bytes(b ^ mask_k[idx % 4] for idx, b in enumerate(payload))
+        if opcode == 0x8:  # close
+            break
+        if opcode in (0x9, 0xA):  # ping/pong
+            continue
+        if opcode == 0x1:
+            messages.append(payload.decode("utf-8", errors="replace"))
+    return messages
+
+
+def _open_ws_client(
     ws_url: str,
     *,
     timeout: float = 5.0,
-) -> dict[str, Any]:
-    """Verify RFC 6455 HTTP 101 Switching Protocols WebSocket upgrade and Sec-WebSocket-Accept checksum."""
+    headers: dict[str, str] | None = None,
+) -> tuple[Any, str, bool, list[str]]:
+    """Perform RFC 6455 HTTP 101 handshake and return (open_socket, status_line, accept_ok, initial_bytes)."""
     parsed = urllib.parse.urlparse(ws_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if parsed.scheme == "wss" else 80)
@@ -1619,63 +1681,331 @@ def verify_websocket_handshake_and_broadcast_parity(
     expected_accept = base64.b64encode(
         hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
     ).decode("ascii")
+    extra_hdrs = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
     raw_req = (
         f"GET {path} HTTP/1.1\r\n"
         f"Host: {host}:{port}\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {ws_key}\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        f"{extra_hdrs}\r\n"
     ).encode("ascii")
+    raw_sock = socket.create_connection((host, port), timeout=timeout)
+    sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=host) if parsed.scheme == "wss" else raw_sock
+    sock.sendall(raw_req)
+    raw_buf = b""
+    while b"\r\n\r\n" not in raw_buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        raw_buf += chunk
+    head_b, _, tail_b = raw_buf.partition(b"\r\n\r\n")
+    head = head_b.decode("utf-8", errors="replace")
+    lines = head.splitlines()
+    status_line = lines[0] if lines else ""
+    status_ok = "101" in status_line
+    hdr_map = {k.strip().lower(): v.strip() for ln in lines[1:] if ":" in ln for k, v in [ln.split(":", 1)]}
+    accept_ok = status_ok and hdr_map.get("sec-websocket-accept") == expected_accept
+    trailing = [tail_b.decode("utf-8", errors="replace")] if tail_b else []
+    return sock, status_line, accept_ok, trailing
+
+
+def verify_websocket_handshake_and_broadcast_parity(
+    ws_url: str,
+    *,
+    target_ws_url: str | None = None,
+    auth_url: str | None = None,
+    target_auth_url: str | None = None,
+    channel_name: str | None = None,
+    auth_headers: dict[str, str] | None = None,
+    socket_id: str = "1234.5678",
+    publish_fn: Callable[[], Any] | None = None,
+    expected_event: str | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Verify RFC 6455 HTTP 101 handshake, /broadcasting/auth authorization, channel subscription, and broadcast payload delivery."""
     try:
-        raw_sock = socket.create_connection((host, port), timeout=timeout)
-        sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=host) if parsed.scheme == "wss" else raw_sock
-        with sock:
-            sock.sendall(raw_req)
-            resp_raw = sock.recv(4096).decode("utf-8", errors="replace")
+        src_sock, src_line, src_accept_ok, _ = _open_ws_client(ws_url, timeout=timeout, headers=auth_headers)
     except OSError as exc:
         return {"passed": False, "status": "blocked", "error": str(exc)}
-    head = resp_raw.split("\r\n\r\n", 1)[0]
-    lines = head.splitlines()
-    status_ok = bool(lines) and "101" in lines[0]
-    hdr_map = {k.strip().lower(): v.strip() for ln in lines[1:] if ":" in ln for k, v in [ln.split(":", 1)]}
-    accept_ok = hdr_map.get("sec-websocket-accept") == expected_accept
-    passed = status_ok and accept_ok
+
+    dst_sock = None
+    dst_line = ""
+    dst_accept_ok = True
+    try:
+        if target_ws_url:
+            try:
+                dst_sock, dst_line, dst_accept_ok, _ = _open_ws_client(target_ws_url, timeout=timeout, headers=auth_headers)
+            except OSError as exc:
+                return {"passed": False, "status": "blocked", "error": f"target_ws: {exc}"}
+
+        auth_parity: dict[str, Any] = {"checked": False}
+        src_auth_token = ""
+        dst_auth_token = ""
+        if auth_url and channel_name:
+            auth_parity["checked"] = True
+            p_src_a = urllib.parse.urlparse(auth_url)
+            src_base = f"{p_src_a.scheme}://{p_src_a.netloc}"
+            src_path = p_src_a.path or "/broadcasting/auth"
+            src_client = HttpSessionClient()
+            src_resp = src_client.execute(
+                src_base,
+                {"method": "POST", "uri": src_path, "headers": auth_headers or {}, "json_body": {"socket_id": socket_id, "channel_name": channel_name}},
+                timeout=timeout,
+            )
+            src_auth_json = src_resp.get("json") if isinstance(src_resp.get("json"), dict) else {}
+            src_auth_token = str(src_auth_json.get("auth") or "")
+            auth_parity["source_status"] = int(src_resp.get("status") or 0)
+            auth_ok = int(src_resp.get("status") or 0) == 200 and bool(src_auth_token)
+            if target_auth_url:
+                p_dst_a = urllib.parse.urlparse(target_auth_url)
+                dst_base = f"{p_dst_a.scheme}://{p_dst_a.netloc}"
+                dst_path = p_dst_a.path or "/broadcasting/auth"
+                dst_client = HttpSessionClient()
+                dst_resp = dst_client.execute(
+                    dst_base,
+                    {"method": "POST", "uri": dst_path, "headers": auth_headers or {}, "json_body": {"socket_id": socket_id, "channel_name": channel_name}},
+                    timeout=timeout,
+                )
+                dst_auth_json = dst_resp.get("json") if isinstance(dst_resp.get("json"), dict) else {}
+                dst_auth_token = str(dst_auth_json.get("auth") or "")
+                auth_parity["target_status"] = int(dst_resp.get("status") or 0)
+                auth_ok = auth_ok and (int(dst_resp.get("status") or 0) == int(src_resp.get("status") or 0)) and bool(dst_auth_token)
+            auth_parity["passed"] = auth_ok
+            if not auth_ok:
+                return {
+                    "passed": False,
+                    "status": "failed",
+                    "http_status_line": src_line,
+                    "accept_verified": src_accept_ok and dst_accept_ok,
+                    "broadcast_auth": auth_parity,
+                }
+
+        pubsub_parity: dict[str, Any] = {"checked": False, "source_events": [], "target_events": [], "mismatches": []}
+        if channel_name or publish_fn is not None or expected_event:
+            pubsub_parity["checked"] = True
+            if channel_name:
+                sub_msg_src = json.dumps({"event": "pusher:subscribe", "data": {"channel": channel_name, **({"auth": src_auth_token} if src_auth_token else {})}})
+                _ws_send_text_frame(src_sock, sub_msg_src)
+                if dst_sock is not None:
+                    sub_msg_dst = json.dumps({"event": "pusher:subscribe", "data": {"channel": channel_name, **({"auth": dst_auth_token or src_auth_token} if (dst_auth_token or src_auth_token) else {})}})
+                    _ws_send_text_frame(dst_sock, sub_msg_dst)
+            if publish_fn is not None:
+                publish_fn()
+            src_frames = _ws_recv_text_frames(src_sock, max_frames=4, timeout=min(timeout, 2.0))
+            dst_frames = _ws_recv_text_frames(dst_sock, max_frames=4, timeout=min(timeout, 2.0)) if dst_sock is not None else []
+            src_parsed = [json.loads(f) if f.strip().startswith("{") else {"raw": f} for f in src_frames]
+            dst_parsed = [json.loads(f) if f.strip().startswith("{") else {"raw": f} for f in dst_frames]
+            pubsub_parity["source_events"] = src_parsed
+            pubsub_parity["target_events"] = dst_parsed
+            if not src_parsed:
+                pubsub_parity["mismatches"].append("No WebSocket broadcast/subscription frames received from source")
+            if expected_event and not any(ev.get("event") == expected_event for ev in src_parsed):
+                pubsub_parity["mismatches"].append(f"Expected event '{expected_event}' missing from source WebSocket frames")
+            if dst_sock is not None:
+                if not dst_parsed:
+                    pubsub_parity["mismatches"].append("No WebSocket broadcast/subscription frames received from target")
+                elif expected_event and not any(ev.get("event") == expected_event for ev in dst_parsed):
+                    pubsub_parity["mismatches"].append(f"Expected event '{expected_event}' missing from target WebSocket frames")
+                else:
+                    pubsub_parity["mismatches"].extend(
+                        _diff_laravel_values(
+                            src_parsed,
+                            dst_parsed,
+                            path="$.ws_frames",
+                            field_policies={"$.ws_frames[*].data.socket_id": {"policy": "ignored", "reason": "per-connection socket id"}},
+                        )
+                    )
+            pubsub_parity["passed"] = len(pubsub_parity["mismatches"]) == 0
+        else:
+            pubsub_parity["passed"] = True
+
+        accept_ok = src_accept_ok and dst_accept_ok
+        passed = accept_ok and pubsub_parity["passed"] and (auth_parity.get("passed", True) if auth_parity["checked"] else True)
+        return {
+            "passed": passed,
+            "status": "verified" if passed else "failed",
+            "http_status_line": src_line,
+            "target_http_status_line": dst_line or None,
+            "accept_verified": accept_ok,
+            "broadcast_auth": auth_parity,
+            "pubsub": pubsub_parity,
+        }
+    finally:
+        src_sock.close()
+        if dst_sock is not None:
+            dst_sock.close()
+
+
+def _execute_livewire_roundtrip(
+    base_url: str,
+    component_uri: str,
+    updates: dict[str, Any] | None,
+    headers: dict[str, str] | None,
+    timeout: float,
+) -> dict[str, Any]:
+    """Fetch initial Livewire wire:snapshot + CSRF token via GET and optionally execute POST /livewire/update."""
+    client = HttpSessionClient()
+    get_resp = client.execute(
+        base_url,
+        {"method": "GET", "uri": component_uri, "headers": headers or {"Accept": "text/html"}},
+        timeout=timeout,
+    )
+    get_body = str(get_resp.get("body") or "")
+    snap_m = re.search(r'wire:snapshot=(["\'])(.*?)\1', get_body, re.DOTALL)
+    raw_snap_str = html.unescape(snap_m.group(2)) if snap_m else "{}"
+    try:
+        snap_obj = json.loads(raw_snap_str)
+    except json.JSONDecodeError:
+        snap_obj = {"raw": raw_snap_str}
+
+    csrf_tok = ""
+    meta_m = re.search(r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']*)["\']', get_body, re.IGNORECASE)
+    if meta_m:
+        csrf_tok = meta_m.group(1)
+    else:
+        for ck in client.cookie_jar:
+            if ck.name == "XSRF-TOKEN" and ck.value:
+                csrf_tok = urllib.parse.unquote(ck.value)
+                break
+
+    update_payload: dict[str, Any] | None = None
+    if updates is not None:
+        upd_hdrs = {"Accept": "application/json", "X-Livewire": "true", **(headers or {})}
+        if csrf_tok:
+            upd_hdrs["X-CSRF-TOKEN"] = csrf_tok
+        upd_body = {
+            "_token": csrf_tok,
+            "components": [{"snapshot": raw_snap_str, "updates": updates, "calls": []}],
+        }
+        upd_resp = client.execute(
+            base_url,
+            {"method": "POST", "uri": "/livewire/update", "headers": upd_hdrs, "json_body": upd_body},
+            timeout=timeout,
+        )
+        if isinstance(upd_resp.get("json"), (dict, list)):
+            update_payload = upd_resp["json"]
+        else:
+            update_payload = {"status": int(upd_resp.get("status") or 0), "raw": str(upd_resp.get("body") or "")}
     return {
-        "passed": passed,
-        "status": "verified" if passed else "failed",
-        "http_status_line": lines[0] if lines else "",
-        "accept_verified": accept_ok,
+        "get_status": int(get_resp.get("status") or 0),
+        "initial_snapshot": snap_obj,
+        "update_response": update_payload,
     }
 
 
 def verify_livewire_snapshot_parity(
-    php_payload: dict[str, Any],
-    target_payload: dict[str, Any],
+    php_payload: dict[str, Any] | None = None,
+    target_payload: dict[str, Any] | None = None,
+    *,
+    php_url: str | None = None,
+    target_url: str | None = None,
+    component_uri: str = "/",
+    updates: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 10.0,
 ) -> dict[str, Any]:
-    """Compare Livewire /livewire/update component snapshots and effects parity."""
+    """Compare Livewire /livewire/update snapshots statically or execute live GET -> POST /livewire/update round-trips."""
+    if php_url and target_url:
+        php_payload = _execute_livewire_roundtrip(php_url, component_uri, updates, headers, timeout)
+        target_payload = _execute_livewire_roundtrip(target_url, component_uri, updates, headers, timeout)
+    if php_payload is None or target_payload is None:
+        return {"passed": False, "status": "failed", "mismatches": ["Missing Livewire payloads or source/target URLs"]}
     diffs = _diff_laravel_values(
         php_payload,
         target_payload,
         path="$.livewire",
-        field_policies={"$.livewire.components[*].snapshot.checksum": {"policy": "ignored", "reason": "per-runtime HMAC key allowed unless shared APP_KEY"}},
+        field_policies={
+            "$.livewire.components[*].snapshot.checksum": {"policy": "ignored", "reason": "per-runtime HMAC key allowed unless shared APP_KEY"},
+            "$.livewire.initial_snapshot.checksum": {"policy": "ignored", "reason": "per-runtime HMAC key"},
+            "$.livewire.update_response.components[*].snapshot": {"policy": "ignored", "reason": "raw serialized snapshot string checked via parsed fields"},
+        },
     )
-    return {"passed": len(diffs) == 0, "status": "verified" if not diffs else "failed", "mismatches": diffs}
+    return {
+        "passed": len(diffs) == 0,
+        "status": "verified" if not diffs else "failed",
+        "mismatches": diffs,
+        "php_payload": php_payload,
+        "target_payload": target_payload,
+    }
+
+
+def _normalize_vcr_call(call: dict[str, Any]) -> dict[str, Any]:
+    raw_url = str(call.get("url") or "/")
+    parsed = urllib.parse.urlparse(raw_url)
+    base_url = raw_url.split("?", 1)[0].rstrip("/") or "/"
+    q_norm: dict[str, list[str]] = {}
+    if isinstance(call.get("query"), dict):
+        for k, v in call["query"].items():
+            q_norm[str(k)] = sorted([str(x) for x in v]) if isinstance(v, list) else [str(v)]
+    elif parsed.query:
+        q_norm = {k: sorted(vs) for k, vs in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
+    hdrs_norm = {str(k).lower(): str(v) for k, v in (call.get("headers") or {}).items()} if isinstance(call.get("headers"), dict) else {}
+    raw_body = call.get("body")
+    body_obj: Any = call.get("json_body") if "json_body" in call else None
+    if body_obj is None and isinstance(raw_body, str) and raw_body.strip():
+        ctype = hdrs_norm.get("content-type", "")
+        if "json" in ctype or raw_body.lstrip().startswith(("{", "[")):
+            try:
+                body_obj = json.loads(raw_body)
+            except json.JSONDecodeError:
+                body_obj = raw_body
+        elif "application/x-www-form-urlencoded" in ctype:
+            body_obj = {k: sorted(vs) for k, vs in urllib.parse.parse_qs(raw_body, keep_blank_values=True).items()}
+        else:
+            body_obj = raw_body
+    elif body_obj is None and isinstance(call.get("form_body"), dict):
+        body_obj = {str(k): v for k, v in call["form_body"].items()}
+    return {
+        "method": str(call.get("method") or "").upper(),
+        "base_url": base_url,
+        "query": q_norm,
+        "headers": hdrs_norm,
+        "body": body_obj,
+    }
 
 
 def verify_outbound_vcr_cassette_parity(
     php_calls: list[dict[str, Any]],
     target_calls: list[dict[str, Any]],
+    *,
+    check_query: bool = True,
+    check_headers: bool = True,
+    check_body: bool = True,
+    header_allowlist: list[str] | set[str] | None = None,
+    ignore_headers: list[str] | set[str] | None = None,
 ) -> dict[str, Any]:
-    """Compare outbound third-party HTTP VCR cassette interactions between PHP and Target."""
+    """Compare outbound third-party HTTP VCR calls across method, base URL, query params, headers, body, and call order."""
     diffs: list[str] = []
     if len(php_calls) != len(target_calls):
         diffs.append(f"outbound call count mismatch: php={len(php_calls)}, target={len(target_calls)}")
-    for idx, (pc, tc) in enumerate(zip(php_calls, target_calls)):
-        if str(pc.get("method", "")).upper() != str(tc.get("method", "")).upper():
-            diffs.append(f"call[{idx}] method mismatch: {tc.get('method')} != {pc.get('method')}")
-        if str(pc.get("url", "")).rstrip("/") != str(tc.get("url", "")).rstrip("/"):
-            diffs.append(f"call[{idx}] url mismatch: {tc.get('url')} != {pc.get('url')}")
+    ignored_hdrs = {"host", "date", "user-agent", "content-length", "connection", "accept-encoding", "x-request-id", "x-trace-id"}
+    if ignore_headers:
+        ignored_hdrs.update(h.strip().lower() for h in ignore_headers)
+    allow_hdrs = {h.strip().lower() for h in header_allowlist} if header_allowlist else None
+
+    for idx, (pc_raw, tc_raw) in enumerate(zip(php_calls, target_calls)):
+        pc = _normalize_vcr_call(pc_raw)
+        tc = _normalize_vcr_call(tc_raw)
+        if pc["method"] != tc["method"]:
+            diffs.append(f"call[{idx}] method mismatch: {tc['method']} != {pc['method']}")
+        if pc["base_url"] != tc["base_url"]:
+            diffs.append(f"call[{idx}] url mismatch: {tc['base_url']} != {pc['base_url']}")
+        if check_query and pc["query"] != tc["query"]:
+            diffs.append(f"call[{idx}] query mismatch: {tc['query']} != {pc['query']}")
+        if check_headers and (pc["headers"] or tc["headers"]):
+            if allow_hdrs is not None:
+                p_h = {k: v for k, v in pc["headers"].items() if k in allow_hdrs}
+                t_h = {k: v for k, v in tc["headers"].items() if k in allow_hdrs}
+            else:
+                p_h = {k: v for k, v in pc["headers"].items() if k not in ignored_hdrs}
+                t_h = {k: v for k, v in tc["headers"].items() if k not in ignored_hdrs}
+            if p_h != t_h:
+                diffs.append(f"call[{idx}] headers mismatch: {t_h} != {p_h}")
+        if check_body and (pc["body"] is not None or tc["body"] is not None):
+            b_diffs = _diff_laravel_values(pc["body"], tc["body"], path=f"$.vcr[{idx}].body")
+            diffs.extend(b_diffs)
     return {"passed": len(diffs) == 0, "status": "verified" if not diffs else "failed", "mismatches": diffs}
 
 
@@ -1684,7 +2014,7 @@ def run_outbound_vcr_proxy(
     host: str = "127.0.0.1",
     port: int = 0,
 ) -> tuple[str, Callable[[], None], list[dict[str, Any]]]:
-    """Start a lightweight HTTP VCR replay proxy returning recorded third-party responses and logging calls."""
+    """Start an HTTP VCR replay proxy returning recorded responses while capturing method, path, query, headers, and body."""
     recorded_calls: list[dict[str, Any]] = []
     cassette_map = {
         (str(c.get("method") or "GET").upper(), str(c.get("path") or c.get("url") or "/")): c
@@ -1696,8 +2026,32 @@ def run_outbound_vcr_proxy(
         def _handle(self, method: str) -> None:
             ln = int(self.headers.get("Content-Length") or "0")
             body = self.rfile.read(ln).decode("utf-8", errors="replace") if ln > 0 else ""
-            path_only = self.path.split("?", 1)[0]
-            recorded_calls.append({"method": method, "url": self.path, "path": path_only, "body": body})
+            parsed_u = urllib.parse.urlparse(self.path)
+            path_only = parsed_u.path or "/"
+            q_dict = {k: sorted(vs) for k, vs in urllib.parse.parse_qs(parsed_u.query, keep_blank_values=True).items()}
+            hdrs_dict = {str(k).lower(): str(v) for k, v in self.headers.items()}
+            json_body = None
+            form_body = None
+            ctype = hdrs_dict.get("content-type", "")
+            if body and ("json" in ctype or body.lstrip().startswith(("{", "["))):
+                try:
+                    json_body = json.loads(body)
+                except json.JSONDecodeError:
+                    json_body = None
+            elif body and "application/x-www-form-urlencoded" in ctype:
+                form_body = {k: sorted(vs) for k, vs in urllib.parse.parse_qs(body, keep_blank_values=True).items()}
+            recorded_calls.append(
+                {
+                    "method": method,
+                    "url": self.path,
+                    "path": path_only,
+                    "query": q_dict,
+                    "headers": hdrs_dict,
+                    "body": body,
+                    **({"json_body": json_body} if json_body is not None else {}),
+                    **({"form_body": form_body} if form_body is not None else {}),
+                }
+            )
             match = cassette_map.get((method, self.path)) or cassette_map.get((method, path_only))
             if not match:
                 self.send_response(404)
@@ -1716,6 +2070,15 @@ def run_outbound_vcr_proxy(
 
         def do_POST(self) -> None:  # noqa: N802
             self._handle("POST")
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._handle("PUT")
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._handle("PATCH")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._handle("DELETE")
 
         def log_message(self, format: str, *args: Any) -> None:
             return

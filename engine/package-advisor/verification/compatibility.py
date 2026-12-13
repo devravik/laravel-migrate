@@ -169,7 +169,8 @@ def evaluate_mandatory_criteria(
     ):
         overall = "rejected"
     elif (
-        all(
+        not is_prerelease
+        and all(
             rubric[k] == "verified"
             for k in ("maintenance", "compatibility", "security", "license", "documentation", "adoption", "integration")
         )

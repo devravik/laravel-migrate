@@ -216,11 +216,34 @@ def fetch_go_module_metadata(
             docs_url = alt_docs
 
     repo_url = None
+    pkg_license = None
     canonical = resolved_mod or module
     if canonical.startswith(("github.com/", "gitlab.com/", "bitbucket.org/")):
         parts = canonical.split("/")
         if len(parts) >= 3:
             repo_url = f"https://{parts[0]}/{parts[1]}/{parts[2]}"
+    if d_html:
+        if not repo_url:
+            gs_m = re.search(
+                r'<meta\s+name=["\']go-source["\']\s+content=["\'][^"\']*\s+(https?://(?:github\.com|gitlab\.com|bitbucket\.org)/[^\s"\']+)["\']',
+                d_html,
+                re.IGNORECASE,
+            )
+            if gs_m:
+                repo_url = gs_m.group(1).rstrip("/")
+            else:
+                rh_m = re.search(r'href="(https?://(?:github\.com|gitlab\.com|bitbucket\.org)/[^/"?#\s]+/[^/"?#\s]+)"', d_html, re.IGNORECASE)
+                if rh_m:
+                    repo_url = rh_m.group(1).rstrip("/")
+        lic_m = re.search(
+            r'data-test-id="UnitHeader-licenses?"[^>]*>[\s\S]{0,400}?<a[^>]*>([^<]+)</a>|Licenses?:\s*<a[^>]*>([^<]+)</a>',
+            d_html,
+            re.IGNORECASE,
+        )
+        if lic_m:
+            raw_lic = (lic_m.group(1) or lic_m.group(2) or "").strip()
+            if raw_lic and raw_lic.lower() not in ("none", "unknown", "none detected"):
+                pkg_license = raw_lic
 
     out_meta: dict[str, Any] = {
         "package": canonical,
@@ -234,6 +257,7 @@ def fetch_go_module_metadata(
         "docs_url": docs_url,
         "docs_verified": docs_verified,
         "repository_url": repo_url,
+        **({"license": pkg_license} if pkg_license else {}),
         "registry_url": f"{used_proxy}/{escaped}/@latest",
         "lookup_status": "verified_online",
     }

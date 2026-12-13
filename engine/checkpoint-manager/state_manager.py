@@ -261,7 +261,7 @@ def compute_target_fingerprint(
             if not file_path.is_file():
                 continue
             rel = file_path.relative_to(root).as_posix()
-            if any(part in (".git", "vendor", "target", "node_modules", ".laravel-migrate") for part in Path(rel).parts):
+            if any(part in (".git", "vendor", "target", "node_modules", ".laravel-migrate", ".laravel-migrate-generated") for part in Path(rel).parts):
                 continue
             if rel not in files:
                 files[rel] = hashlib.sha256(file_path.read_bytes()).hexdigest()

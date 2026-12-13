@@ -529,7 +529,14 @@ class TestPracticalLegacyParity(unittest.TestCase):
             (mig / "plans" / "rust" / "plan.json").write_text(json.dumps({"features": []}), encoding="utf-8")
             (mig / "generated" / "go").mkdir(parents=True, exist_ok=True)
             (mig / "generated" / "rust").mkdir(parents=True, exist_ok=True)
-            rm = {"routes": [{"method": "GET", "uri": "/api/v1/invoices", "status": "implemented"}]}
+            inv_doc_dual = json.loads((mig / "audit" / "inventory.json").read_text(encoding="utf-8"))
+            rm = {
+                "routes": [
+                    {"method": str(ar.get("method") or "GET").upper(), "uri": "/" + str(ar.get("uri") or "/").strip("/"), "status": "implemented"}
+                    for ar in (inv_doc_dual.get("routes") or [])
+                    if isinstance(ar, dict)
+                ]
+            }
             (mig / "generated" / "go" / "route-mapping.json").write_text(json.dumps(rm), encoding="utf-8")
             (mig / "generated" / "rust" / "route-mapping.json").write_text(json.dumps(rm), encoding="utf-8")
 
@@ -538,18 +545,36 @@ class TestPracticalLegacyParity(unittest.TestCase):
             self.assertTrue(rep_partial["dual_target_summary"]["both_targets_configured"])
             self.assertEqual(rep_partial["dual_target_summary"]["dual_target_status"], "partially_verified")
 
-            # Approve both plans and record scoped native-gates & security-scan per target
+            # Approve both plans and record scoped native-gates, security-scan, db parity, rehearsals, and partial-feature check
             state_mod.approve_plan(ws, "go")
             state_mod.approve_plan(ws, "rust")
+            state_mod.update_feature(ws, "feat_a", "verified", target="go")
+            state_mod.update_feature(ws, "feat_b", "unverified", target="go")
+            state_mod.update_feature(ws, "feat_a", "verified", target="rust")
             for tk in ("go", "rust"):
                 t_ver = mig / "verification" / tk
                 t_ver.mkdir(parents=True, exist_ok=True)
                 (t_ver / "native-gates.json").write_text(json.dumps({"overall_status": "passed"}), encoding="utf-8")
                 (t_ver / "security-scan.json").write_text(json.dumps({"status": "verified", "passed": True}), encoding="utf-8")
+                (t_ver / "database-parity.json").write_text(json.dumps({"parity": True, "compatible": True, "status": "verified"}), encoding="utf-8")
+                (t_ver / "rollback-rehearsal.json").write_text(json.dumps({"status": "verified", "rollback_tested": True}), encoding="utf-8")
+                (t_ver / "cutover-rehearsal.json").write_text(json.dumps({"status": "verified", "cutover_ready": True}), encoding="utf-8")
+                (t_ver / "latency-query-gates.json").write_text(json.dumps({"passed": True, "status": "verified"}), encoding="utf-8")
+                sc_bounds = {
+                    str(b.get("boundary_id")): {"verification_status": "verified"}
+                    for b in (inv_doc_dual.get("state_compatibility") or [])
+                    if isinstance(b, dict) and b.get("boundary_id")
+                }
+                (t_ver / "state-compatibility.json").write_text(json.dumps({"boundaries": sc_bounds}), encoding="utf-8")
 
+            # 1 of 2 features unverified in Go must keep dual_target_status partially_verified
+            rep_half = report_mod.build_parity_report(ws)
+            self.assertNotEqual(rep_half["dual_target_summary"]["dual_target_status"], "verified")
+
+            state_mod.update_feature(ws, "feat_b", "verified", target="go")
             rep = report_mod.build_parity_report(ws)
             self.assertTrue(rep["dual_target_summary"]["both_targets_configured"])
-            self.assertEqual(rep["dual_target_summary"]["dual_target_status"], "verified")
+            self.assertEqual(rep["dual_target_summary"]["dual_target_status"], "verified", rep["dual_target_summary"])
             self.assertIn("Dual-Target Summary (Go & Rust)", (mig / "reports" / "parity-report.md").read_text(encoding="utf-8"))
 
     def test_m82_to_m85_redirects_cors_filters_restore_auth_csrf_and_iso8601_parity(self) -> None:
@@ -883,7 +908,7 @@ return new class extends Migration {
             self.assertIn("/sanctum/csrf-cookie", go_web)
             self.assertIn("/storage/{path...}", go_web)
             self.assertIn("func toResourceMap(", go_inv)
-            self.assertIn("web.JSON(toResourceList(items))", go_inv)
+            self.assertIn("web.JSON(toResourceList(r, items))", go_inv)
             self.assertTrue((go_dir / "handlers" / "storage_compat" / "storage_compat.go").is_file())
 
             # M88 + M89 Rust checks

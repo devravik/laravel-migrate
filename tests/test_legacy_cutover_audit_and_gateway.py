@@ -838,6 +838,18 @@ class TestOfflineLegacyCutoverParity(unittest.TestCase):
                 json.dumps({"status": "verified", "gateway_switcher": {"configured": True}}),
                 encoding="utf-8",
             )
+            (mig / "verification" / "rollback-rehearsal.json").write_text(
+                json.dumps({"status": "verified", "rollback_tested": True, "missing_callbacks": []}),
+                encoding="utf-8",
+            )
+            (mig / "verification" / "cutover-rehearsal.json").write_text(
+                json.dumps({"status": "verified", "cutover_ready": True}),
+                encoding="utf-8",
+            )
+            (mig / "verification" / "latency-query-gates.json").write_text(
+                json.dumps({"passed": True, "status": "verified"}),
+                encoding="utf-8",
+            )
             (mig / "verification" / "three-way-parity.json").write_text(
                 json.dumps(
                     {
@@ -857,7 +869,53 @@ class TestOfflineLegacyCutoverParity(unittest.TestCase):
             self.assertTrue(sr["ready_to_switch"])
             self.assertEqual(sr["checks"]["model_hidden_redaction"], "verified")
             self.assertEqual(sr["checks"]["gateway_switcher"], "verified")
+            self.assertEqual(sr["checks"]["target_drift"], "verified")
+            self.assertEqual(sr["checks"]["rollback_rehearsal"], "verified")
+            self.assertEqual(sr["checks"]["cutover_rehearsal"], "verified")
+            self.assertEqual(sr["checks"]["latency_query_gates"], "verified")
             self.assertEqual(rep["compatibility_ledger_summary"]["switch_readiness"], "verified")
+
+            # Missing latency gate or failed rollback or drifted target or missing inventory MUST block ready_to_switch
+            (mig / "verification" / "latency-query-gates.json").unlink()
+            rep_no_lat = report_mod.build_parity_report(ws)
+            self.assertFalse(rep_no_lat["switch_readiness"]["ready_to_switch"])
+            self.assertEqual(rep_no_lat["switch_readiness"]["checks"]["latency_query_gates"], "unverified")
+            (mig / "verification" / "latency-query-gates.json").write_text(json.dumps({"passed": True, "status": "verified"}), encoding="utf-8")
+
+            # Unapproved intentionally_removed_with_approval route must block readiness
+            (go_dir / ".laravel-migrate-generated" / "route-mapping.json").write_text(
+                json.dumps({"routes": [{"method": "GET", "uri": "/api/orders", "status": "intentionally_removed_with_approval"}]}),
+                encoding="utf-8",
+            )
+            rep_unapp_rem = report_mod.build_parity_report(ws)
+            self.assertFalse(rep_unapp_rem["switch_readiness"]["ready_to_switch"])
+            (go_dir / ".laravel-migrate-generated" / "route-mapping.json").write_text(
+                json.dumps({"routes": [{"method": "GET", "uri": "/api/orders", "status": "implemented"}]}),
+                encoding="utf-8",
+            )
+
+            # Uncheckpointed target drift must fail target_drift and block ready_to_switch
+            (go_dir / "models" / "drifted.go").write_text("package models\n", encoding="utf-8")
+            rep_drift = report_mod.build_parity_report(ws)
+            self.assertEqual(rep_drift["switch_readiness"]["checks"]["target_drift"], "failed")
+            self.assertFalse(rep_drift["switch_readiness"]["ready_to_switch"])
+            (go_dir / "models" / "drifted.go").unlink()
+
+            # Missing audit/inventory.json MUST fail-close state_compatibility instead of passing verified
+            inv_bak = (mig / "audit" / "inventory.json").read_text(encoding="utf-8")
+            (mig / "audit" / "inventory.json").unlink()
+            rep_no_inv = report_mod.build_parity_report(ws)
+            self.assertEqual(rep_no_inv["switch_readiness"]["checks"]["state_compatibility"], "unverified")
+            self.assertFalse(rep_no_inv["switch_readiness"]["ready_to_switch"])
+            (mig / "audit" / "inventory.json").write_text(inv_bak, encoding="utf-8")
+
+            # Dual target configured (go + rust) with unverified rust target MUST block ready_to_switch
+            rs_dir = ws / "app-rust"
+            (rs_dir / "src").mkdir(parents=True, exist_ok=True)
+            state_mod.init_workspace(ws, source_path=php_dir, go_target=go_dir, rust_target=rs_dir, active_target="go")
+            rep_dual_block = report_mod.build_parity_report(ws)
+            self.assertTrue(rep_dual_block["dual_target_summary"]["both_targets_configured"])
+            self.assertFalse(rep_dual_block["switch_readiness"]["ready_to_switch"])
 
             # Failing three-way parity must flip switch_readiness to failed
             (mig / "verification" / "three-way-parity.json").write_text(

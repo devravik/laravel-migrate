@@ -921,6 +921,23 @@ class TestLiveThreeWayProductionSwitch(unittest.TestCase):
                     for req_r in required_routes:
                         self.assertIn(req_r, by_route, f"{tk} missing {req_r} in {by_route}")
                         self.assertEqual(by_route[req_r], "implemented", by_route)
+                    state_mod.record_target_fingerprint(ws, tk)
+
+                lat_gate = runner_mod.verify_latency_and_query_budget_gates([12.0], [10.0], max_p95_ratio=2.0)
+                (mig / "verification" / "latency-query-gates.json").write_text(json.dumps(lat_gate, indent=2), encoding="utf-8")
+                (mig / "verification" / "cutover-rehearsal.json").write_text(
+                    json.dumps(
+                        deploy_mod.verify_cutover_rehearsal(
+                            go_app,
+                            workspace=ws,
+                            sequence_check_passed=True,
+                            backup_verified=True,
+                            coexistence_verified=bool(coex["coexistence_verified"]),
+                        ),
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
 
                 rep = report_mod.build_parity_report(ws)
                 sr_checks = rep["switch_readiness"]["checks"]

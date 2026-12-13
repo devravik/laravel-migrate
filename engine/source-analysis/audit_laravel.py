@@ -246,7 +246,7 @@ def _split_pipe_outside_regex(inner: str) -> list[str]:
     n = len(inner)
     while i < n:
         ch = inner[i]
-        if not in_regex and "".join(cur).strip().lower() == "regex:" and ch in ("/", "#", "~", "%"):
+        if not in_regex and "".join(cur).strip().lower() in ("regex:", "not_regex:") and ch in ("/", "#", "~", "%"):
             in_regex = True
             regex_delim = ch
             cur.append(ch)
@@ -531,7 +531,14 @@ def _parse_php_rule_array_block(block: str, enums_map: dict[str, dict[str, Any]]
 
 def _extract_mw_tokens(expr: str) -> list[str]:
     vals: list[str] = []
-    for tok in re.findall(r"['\"]([^'\"]+)['\"]|([A-Za-z0-9_\\]+)::class", expr):
+    # Preserve concatenated middleware class parameters such as RoleMiddleware::class . ':admin|editor'
+    concat_pat = re.compile(r"([A-Za-z0-9_\\]+)::class\s*\.\s*['\"]([^'\"]+)['\"]")
+    cleaned_expr = expr
+    for m in concat_pat.finditer(expr):
+        cls_short = m.group(1).split("\\")[-1]
+        vals.append(f"{cls_short}{m.group(2)}")
+    cleaned_expr = concat_pat.sub(" ", cleaned_expr)
+    for tok in re.findall(r"['\"]([^'\"]+)['\"]|([A-Za-z0-9_\\]+)::class", cleaned_expr):
         if tok[0]:
             vals.append(tok[0])
         elif tok[1]:
@@ -769,13 +776,25 @@ def inspect_controller_actions(
             m_frs_short = [fr.split("\\")[-1] for fr in m_frs]
             m_inline = _extract_inline_validation_rules_from_block(m_body, enums_map=enums_map)
             response_wrapper = None
+            non_err_wrappers: list[str] = []
+            fallback_wrappers: list[str] = []
             for json_call in re.finditer(r"->json\s*\(\s*(\[)", m_body):
                 array_open = json_call.start(1)
                 array_end = _find_matching_bracket(m_body, array_open, "[", "]")
                 first_entry = re.match(r"\s*(['\"])([A-Za-z_][A-Za-z0-9_]*)\1\s*=>", m_body[array_open + 1 : array_end - 1])
-                if first_entry:
-                    response_wrapper = first_entry.group(2)
-                    break
+                if not first_entry:
+                    continue
+                key_name = first_entry.group(2)
+                tail_after_arr = m_body[array_end : array_end + 32]
+                st_m = re.match(r"\s*,\s*(\d{3})\b", tail_after_arr)
+                status_num = int(st_m.group(1)) if st_m else 200
+                fallback_wrappers.append(key_name)
+                if status_num < 400 and key_name.lower() not in ("message", "error", "errors"):
+                    non_err_wrappers.append(key_name)
+            if non_err_wrappers:
+                response_wrapper = non_err_wrappers[-1]
+            elif fallback_wrappers:
+                response_wrapper = fallback_wrappers[0]
             if m_inline:
                 per_method_inline[m_name] = m_inline
                 for rk, rv in m_inline.items():
@@ -973,7 +992,7 @@ def _strip_closure_bodies(stmt_ctx: str) -> str:
             in_q = ch
             out.append(ch)
             i += 1
-        elif ch == "{" and i > 0 and re.search(r"function\s*\([^)]*\)(?:\s*use\s*\([^)]*\))?\s*$", stmt_ctx[max(0, i - 160) : i]):
+        elif ch == "{" and i > 0 and re.search(r"(?:static\s+)?function\s*\([^)]*\)(?:\s*use\s*\([^)]*\))?(?:\s*:\s*[\\?A-Za-z0-9_|&]+)?\s*$", stmt_ctx[max(0, i - 180) : i]):
             end_b = _find_matching_bracket(stmt_ctx, i, "{", "}")
             out.append("{}")
             i = end_b
@@ -988,7 +1007,7 @@ def _extract_group_blocks(text: str) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
     # 1. Fluent Route::prefix(...)->middleware(...)->controller(...)->name(...)->domain(...)->group(function () [use (...)] { ... })
     group_re = re.compile(
-        r"Route::([^;{}]*?)->group\s*\(\s*function\s*\([^)]*\)(?:\s*use\s*\([^)]*\))?\s*\{",
+        r"Route::([^;{}]*?)->group\s*\(\s*(?:static\s+)?function\s*\([^)]*\)(?:\s*use\s*\([^)]*\))?(?:\s*:\s*[\\?A-Za-z0-9_|&]+)?\s*\{",
         re.DOTALL,
     )
     for m in group_re.finditer(text):
@@ -1032,7 +1051,7 @@ def _extract_group_blocks(text: str) -> list[dict[str, Any]]:
         is_paren = text[arr_open] == "("
         arr_end = _find_matching_bracket(text, arr_open, "(" if is_paren else "[", ")" if is_paren else "]")
         arr_body = text[arr_open + 1 : arr_end - 1]
-        fn_m = re.match(r"\s*,\s*function\s*\([^)]*\)(?:\s*use\s*\([^)]*\))?\s*\{", text[arr_end:], re.DOTALL)
+        fn_m = re.match(r"\s*,\s*(?:static\s+)?function\s*\([^)]*\)(?:\s*use\s*\([^)]*\))?(?:\s*:\s*[\\?A-Za-z0-9_|&]+)?\s*\{", text[arr_end:], re.DOTALL)
         if not fn_m:
             continue
         open_brace = arr_end + fn_m.end() - 1
@@ -1383,12 +1402,33 @@ def _merge_controller_middleware_for_route(
     return merged
 
 
+_IRREGULAR_SINGULARS: dict[str, str] = {
+    "people": "person",
+    "children": "child",
+    "media": "media",
+    "men": "man",
+    "women": "woman",
+    "mice": "mouse",
+    "geese": "goose",
+    "teeth": "tooth",
+    "feet": "foot",
+    "statuses": "status",
+    "addresses": "address",
+    "aliases": "alias",
+    "quizzes": "quiz",
+}
+_IRREGULAR_PLURALS: dict[str, str] = {v: k for k, v in _IRREGULAR_SINGULARS.items()}
+
+
 def _singularize_segment(seg: str) -> str:
-    if seg.endswith("ies") and len(seg) > 3:
+    low = seg.lower()
+    if low in _IRREGULAR_SINGULARS:
+        return _IRREGULAR_SINGULARS[low]
+    if low.endswith("ies") and len(seg) > 3:
         return seg[:-3] + "y"
-    if seg.endswith("ses") and len(seg) > 3:
+    if re.search(r"(?:ss|sh|ch|x|z)es$", low) and len(seg) > 4:
         return seg[:-2]
-    if seg.endswith("s") and len(seg) > 1:
+    if low.endswith("s") and not low.endswith("ss") and len(seg) > 1:
         return seg[:-1]
     return seg
 
@@ -1485,11 +1525,11 @@ def inspect_routes_static(
         for rm in route_redirect_re.finditer(text):
             r_kind, r_from, r_to, r_code = rm.groups()
             sc = 301 if r_kind.lower() == "permanentredirect" else int(r_code or 302)
-            call_items.append((rm.start(), rm.end(), "get", r_from, None, {"route_kind": "redirect", "redirect_to": r_to, "status_code": sc}))
+            call_items.append((rm.start(), rm.end(), "any", r_from, None, {"route_kind": "redirect", "redirect_to": r_to, "status_code": sc, "methods": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]}))
         for frm in route_fluent_redirect_re.finditer(text):
             r_kind, r_from, r_to, r_code = frm.groups()
             sc = 301 if r_kind.lower() == "permanentredirect" else int(r_code or 302)
-            call_items.append((frm.start(1) - 2, frm.end(), "get", r_from, None, {"route_kind": "redirect", "redirect_to": r_to, "status_code": sc}))
+            call_items.append((frm.start(1) - 2, frm.end(), "any", r_from, None, {"route_kind": "redirect", "redirect_to": r_to, "status_code": sc, "methods": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]}))
         for fm in route_fallback_re.finditer(text):
             call_items.append((fm.start(), fm.end(), "any", "/{fallback}", None, {"route_kind": "fallback"}))
         for rms in route_resources_re.finditer(text):
@@ -1507,9 +1547,16 @@ def inspect_routes_static(
             for wr in wrapper_list:
                 active_prefixes: list[str] = []
                 wr_prefix = str(wr.get("prefix") or "").strip("/")
+                group_prefixes = [g["prefix"].strip("/") for g in groups if g["start"] <= pos <= g["end"] and g["prefix"].strip("/")]
+                raw_uri_clean = raw_uri.strip("/")
                 if base_prefix:
                     bp_clean = base_prefix.strip("/")
-                    if not wr_prefix or not (wr_prefix == bp_clean or wr_prefix.startswith(bp_clean + "/")):
+                    already_prefixed = (
+                        bool(wr_prefix and (wr_prefix == bp_clean or wr_prefix.startswith(bp_clean + "/")))
+                        or (bool(group_prefixes) and (group_prefixes[0] == bp_clean or group_prefixes[0].startswith(bp_clean + "/")))
+                        or (not wr_prefix and not group_prefixes and (raw_uri_clean == bp_clean or raw_uri_clean.startswith(bp_clean + "/")))
+                    )
+                    if not already_prefixed:
                         active_prefixes.append(base_prefix)
                 if wr_prefix:
                     active_prefixes.append(wr_prefix)
@@ -1603,11 +1650,38 @@ def inspect_routes_static(
                 stmt_tail_outer = _strip_closure_bodies(stmt_tail)
                 controller_hint: str | None = None
                 controller_raw_cls: str | None = None
+                # Support Laravel 5-7 array action syntax: ['as' => ..., 'middleware' => ..., 'uses' => ...]
+                arr_act_m = re.match(r"^\s*,\s*(?:\[|\barray\s*\()", stmt_tail_outer, re.IGNORECASE)
+                if arr_act_m:
+                    arr_open_p = arr_act_m.end() - 1
+                    is_ap = stmt_tail_outer[arr_open_p] == "("
+                    arr_end_p = _find_matching_bracket(stmt_tail_outer, arr_open_p, "(" if is_ap else "[", ")" if is_ap else "]")
+                    arr_act_inner = stmt_tail_outer[arr_open_p + 1 : arr_end_p - 1]
+                    if re.search(r"['\"](?:uses|as|middleware)['\"]\s*=>", arr_act_inner):
+                        act_as_m = re.search(r"['\"]as['\"]\s*=>\s*['\"]([^'\"]+)['\"]", arr_act_inner)
+                        if act_as_m and not route_name:
+                            route_name = "".join(name_prefixes) + act_as_m.group(1)
+                        act_mw_m = re.search(r"['\"]middleware['\"]\s*=>\s*(\[[^\]]+\]|array\s*\([^)]+\)|['\"][^'\"]+['\"])", arr_act_inner, re.DOTALL | re.IGNORECASE)
+                        if act_mw_m:
+                            active_mw = _apply_mw_ops(active_mw, [("add", _extract_mw_tokens(act_mw_m.group(1)))])
+                        uses_str_m = re.search(r"['\"]uses['\"]\s*=>\s*['\"]([A-Za-z0-9_\\]+@[a-zA-Z0-9_]+)['\"]", arr_act_inner)
+                        uses_arr_m = re.search(r"['\"]uses['\"]\s*=>\s*\[\s*([A-Za-z0-9_\\]+)::class\s*,\s*['\"]([a-zA-Z0-9_]+)['\"]\s*\]", arr_act_inner)
+                        if uses_str_m:
+                            c_cls, _, c_act = uses_str_m.group(1).lstrip("\\").partition("@")
+                            controller_raw_cls = c_cls
+                            controller_hint = f"{c_cls.split(chr(92))[-1]}@{c_act}"
+                        elif uses_arr_m:
+                            controller_raw_cls = uses_arr_m.group(1).lstrip("\\")
+                            controller_hint = f"{controller_raw_cls.split(chr(92))[-1]}@{uses_arr_m.group(2)}"
+
                 cm_arr = re.search(r"\[\s*([A-Za-z0-9_\\]+)::class\s*,\s*['\"]([a-zA-Z0-9_]+)['\"]\s*\]", stmt_tail_outer)
                 cm_str = re.search(r"['\"]([A-Za-z0-9_\\]+@[a-zA-Z0-9_]+)['\"]", stmt_tail_outer)
-                cm_res = re.search(r",\s*([A-Za-z0-9_\\]+)::class\s*\)", stmt_tail_outer)
+                cm_res = re.search(r",\s*([A-Za-z0-9_\\]+)::class(?:\s*,|\s*\))", stmt_tail_outer)
+                cm_res_str = re.search(r"^\s*,\s*['\"]([A-Za-z0-9_\\]+Controller)['\"](?:\s*,|\s*\))", stmt_tail_outer) if method_l in ("resource", "apiresource", "singleton", "apisingleton") else None
                 cm_group_act = re.search(r"^\s*,\s*['\"]([a-zA-Z0-9_]+)['\"]\s*\)", stmt_tail_outer) if stmt_ctrl else None
-                if cm_arr:
+                if controller_hint:
+                    pass
+                elif cm_arr:
                     controller_raw_cls = cm_arr.group(1).lstrip("\\")
                     controller_hint = f"{controller_raw_cls.split(chr(92))[-1]}@{cm_arr.group(2)}"
                 elif cm_str:
@@ -1617,6 +1691,9 @@ def inspect_routes_static(
                     controller_hint = f"{c_cls.split(chr(92))[-1]}@{c_act}"
                 elif cm_res:
                     controller_raw_cls = cm_res.group(1).lstrip("\\")
+                    controller_hint = controller_raw_cls.split("\\")[-1]
+                elif cm_res_str:
+                    controller_raw_cls = cm_res_str.group(1).lstrip("\\")
                     controller_hint = controller_raw_cls.split("\\")[-1]
                 elif cm_group_act and stmt_ctrl:
                     controller_raw_cls = stmt_ctrl_raw
@@ -1776,6 +1853,8 @@ def inspect_routes_static(
                         entry["inertia_component"] = inertia_hint
                     if extra_meta.get("route_kind"):
                         entry["route_kind"] = extra_meta["route_kind"]
+                    if extra_meta.get("methods"):
+                        entry["methods"] = list(extra_meta["methods"])
                     if extra_meta.get("redirect_to") is not None:
                         entry["redirect_to"] = extra_meta["redirect_to"]
                     if extra_meta.get("status_code") is not None:
@@ -2124,7 +2203,19 @@ def _extract_model_properties(clean_text: str, raw_text: str) -> dict[str, Any]:
     pk_m = re.search(r"\$primaryKey\s*=\s*['\"]([^'\"]+)['\"]", clean_text)
     key_type_m = re.search(r"\$keyType\s*=\s*['\"]([^'\"]+)['\"]", clean_text)
     incr_false = bool(re.search(r"\$incrementing\s*=\s*false", clean_text))
-    if "HasUuids" in clean_text:
+    pk_name_tmp = pk_m.group(1) if pk_m else "id"
+    uniq_ids_cols: list[str] = []
+    uids_m = re.search(r"function\s+uniqueIds\s*\([^)]*\)[^{]*\{", clean_text)
+    if uids_m:
+        u_end = _find_matching_bracket(clean_text, uids_m.end() - 1, "{", "}")
+        u_body = clean_text[uids_m.end() : u_end - 1]
+        u_ret = re.search(r"return\s*(?:\[|\barray\s*\()", u_body, re.IGNORECASE)
+        if u_ret:
+            is_up = u_body[u_ret.end() - 1] == "("
+            ur_end = _find_matching_bracket(u_body, u_ret.end() - 1, "(" if is_up else "[", ")" if is_up else "]")
+            uniq_ids_cols = re.findall(r"['\"]([^'\"]+)['\"]", u_body[u_ret.end() : ur_end - 1])
+    non_pk_uuids = bool("HasUuids" in clean_text and uniq_ids_cols and pk_name_tmp not in uniq_ids_cols and not incr_false and not (key_type_m and key_type_m.group(1) == "string"))
+    if "HasUuids" in clean_text and not non_pk_uuids:
         key_strategy = "uuid"
     elif "HasUlids" in clean_text:
         key_strategy = "ulid"
@@ -2296,13 +2387,28 @@ def _extract_model_properties(clean_text: str, raw_text: str) -> dict[str, Any]:
     }
 
 
+def _collect_modular_dirs(source_dir: Path, kind_dir: str, default_rel: str) -> list[str]:
+    """Collect PHP files from the standard Laravel folder plus app/Domains, app/Modules, Modules, and src."""
+    out = list(_list_php_files(source_dir, default_rel))
+    for base_rel in ("app/Domains", "app/Modules", "Modules", "src", "domain"):
+        base_d = source_dir / base_rel
+        if not base_d.is_dir():
+            continue
+        for p in sorted(base_d.rglob("*.php")):
+            if p.is_file() and f"/{kind_dir}/" in p.as_posix():
+                rel = p.relative_to(source_dir).as_posix()
+                if rel not in out:
+                    out.append(rel)
+    return sorted(set(out))
+
+
 def inspect_requests_and_policies(
     source_dir: Path,
     enums_map: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[str]], dict[str, Any], dict[str, Any]]:
     request_rules: dict[str, Any] = {}
     request_metadata: dict[str, Any] = {}
-    for rel in _list_php_files(source_dir, "app/Http/Requests"):
+    for rel in _collect_modular_dirs(source_dir, "Requests", "app/Http/Requests"):
         text = _read_text(source_dir / rel)
         clean_req = _strip_php_comments(text)
         parsed_rules: dict[str, str] = {}
@@ -2419,7 +2525,7 @@ def inspect_requests_and_policies(
             request_metadata[rel] = meta_rec
 
     policy_abilities: dict[str, list[str]] = {}
-    for rel in _list_php_files(source_dir, "app/Policies"):
+    for rel in _collect_modular_dirs(source_dir, "Policies", "app/Policies"):
         text = _read_text(source_dir / rel)
         methods = [
             m
@@ -2442,7 +2548,7 @@ def inspect_requests_and_policies(
                     provider_observers[m_short].append(obs_short)
 
     model_candidates: list[str] = []
-    for rel_m in _list_php_files(source_dir, "app/Models"):
+    for rel_m in _collect_modular_dirs(source_dir, "Models", "app/Models"):
         if "/Concerns/" in rel_m or "/Traits/" in rel_m or "/Enums/" in rel_m or "/Scopes/" in rel_m:
             continue
         txt_m = _read_text(source_dir / rel_m)
@@ -2462,11 +2568,23 @@ def inspect_requests_and_policies(
         ):
             model_candidates.append(rel_m)
 
-    # First pass: parse all candidate classes including abstract BaseModels for inheritance
+    # Parse shared Traits, Concerns, and Scopes so models using them inherit casts/fillable/soft_deletes/scopes
+    trait_props_by_name: dict[str, dict[str, Any]] = {}
+    for t_dir in ("app/Traits", "app/Concerns", "app/Scopes", "app/Models/Traits", "app/Models/Concerns", "app/Models/Scopes"):
+        for t_rel in _list_php_files(source_dir, t_dir):
+            t_txt = _read_text(source_dir / t_rel)
+            t_clean = _strip_php_comments(t_txt)
+            t_m = re.search(r"^\s*(?:trait|class)\s+([A-Za-z0-9_]+)", t_clean, re.MULTILINE)
+            t_name = t_m.group(1) if t_m else Path(t_rel).stem
+            trait_props_by_name[t_name] = _extract_model_properties(t_clean, t_txt)
+
+    # First pass: parse all candidate classes including abstract and non-abstract BaseModels for inheritance
     parsed_by_rel: dict[str, dict[str, Any]] = {}
     abstract_bases: dict[str, dict[str, Any]] = {}
+    all_model_bases: dict[str, dict[str, Any]] = {}
     extends_map: dict[str, str] = {}
     class_name_map: dict[str, str] = {}
+    used_traits_map: dict[str, list[str]] = {}
     for rel in sorted(set(model_candidates)):
         text = _read_text(source_dir / rel)
         clean_text = _strip_php_comments(text)
@@ -2475,9 +2593,19 @@ def inspect_requests_and_policies(
         cls_name = cls_m.group(2) if cls_m else Path(rel).stem
         parent_cls = cls_m.group(3).split("\\")[-1] if (cls_m and cls_m.group(3)) else ""
         props = _extract_model_properties(clean_text, text)
+        used_traits: list[str] = []
+        class_body_start = clean_text.find("{", cls_m.end()) if cls_m else -1
+        trait_search_region = clean_text[class_body_start:] if class_body_start != -1 else clean_text
+        for u_m in re.finditer(r"\buse\s+([A-Za-z0-9_\\,\s]+)\s*;", trait_search_region):
+            for ut in u_m.group(1).split(","):
+                ut_short = ut.strip().split("\\")[-1]
+                if ut_short and ut_short not in used_traits:
+                    used_traits.append(ut_short)
+        used_traits_map[rel] = used_traits
         class_name_map[rel] = cls_name
         if parent_cls:
             extends_map[rel] = parent_cls
+        all_model_bases[cls_name] = props
         if is_abstract:
             abstract_bases[cls_name] = props
         else:
@@ -2487,19 +2615,29 @@ def inspect_requests_and_policies(
     for rel, props in parsed_by_rel.items():
         cls_name = class_name_map[rel]
         parent_cls = extends_map.get(rel, "")
-        base_props = abstract_bases.get(parent_cls) or {}
-        merged_casts = {**base_props.get("casts", {}), **props["casts"]}
-        merged_fillable = sorted(set(base_props.get("fillable", [])) | set(props["fillable"])) if not props["fillable"] else props["fillable"]
+        base_props = abstract_bases.get(parent_cls) or all_model_bases.get(parent_cls) or {}
+        trait_props_list = [trait_props_by_name[tn] for tn in used_traits_map.get(rel, []) if tn in trait_props_by_name]
+        merged_casts = dict(base_props.get("casts", {}))
+        for tp in trait_props_list:
+            merged_casts.update(tp.get("casts") or {})
+        merged_casts.update(props["casts"])
+        trait_fillable = [f for tp in trait_props_list for f in (tp.get("fillable") or [])]
+        merged_fillable = sorted(set(base_props.get("fillable", [])) | set(trait_fillable) | set(props["fillable"])) if not props["fillable"] else props["fillable"]
         merged_guarded = props["guarded"] if props["guarded_explicit"] else base_props.get("guarded", [])
         merged_guarded_open = (
             props["guarded_explicitly_open"]
             if props["guarded_explicit"]
             else bool(base_props.get("guarded_explicitly_open", False))
         )
-        merged_soft_deletes = props["soft_deletes"] or bool(base_props.get("soft_deletes", False))
+        merged_soft_deletes = props["soft_deletes"] or bool(base_props.get("soft_deletes", False)) or any(bool(tp.get("soft_deletes")) for tp in trait_props_list)
         merged_ts = props["timestamps"] if props["timestamps_disabled"] else (base_props.get("timestamps", True) and props["timestamps"])
         merged_key_strat = props["key_strategy"] if props["key_strategy"] != "auto_increment_int" else base_props.get("key_strategy", "auto_increment_int")
-        merged_global_scopes = sorted(set(base_props.get("global_scopes", [])) | set(props["global_scopes"]))
+        merged_global_scopes = sorted(set(base_props.get("global_scopes", [])) | {gs for tp in trait_props_list for gs in (tp.get("global_scopes") or [])} | set(props["global_scopes"]))
+        merged_scopes = sorted(set(base_props.get("scopes", [])) | {sc for tp in trait_props_list for sc in (tp.get("scopes") or [])} | set(props["scopes"]))
+        merged_with = sorted(set(base_props.get("with", [])) | {w for tp in trait_props_list for w in (tp.get("with") or [])} | set(props["with"]))
+        merged_appends = sorted(set(base_props.get("appends", [])) | {a for tp in trait_props_list for a in (tp.get("appends") or [])} | set(props["appends"]))
+        merged_hidden = sorted(set(base_props.get("hidden", [])) | {h for tp in trait_props_list for h in (tp.get("hidden") or [])} | set(props["hidden"]))
+        merged_visible = sorted(set(base_props.get("visible", [])) | {v for tp in trait_props_list for v in (tp.get("visible") or [])} | set(props["visible"]))
         merged_observers = list(props["observed_by"])
         for po in provider_observers.get(cls_name, []):
             if po not in merged_observers:
@@ -2519,17 +2657,17 @@ def inspect_requests_and_policies(
             "guarded_explicitly_open": merged_guarded_open,
             "casts": merged_casts,
             "dates": props["dates"] or base_props.get("dates", []),
-            "hidden": props["hidden"] or base_props.get("hidden", []),
-            "visible": props["visible"] or base_props.get("visible", []),
-            "appends": props["appends"],
-            "with": props["with"],
+            "hidden": merged_hidden,
+            "visible": merged_visible,
+            "appends": merged_appends,
+            "with": merged_with,
             "key_strategy": merged_key_strat,
             "route_key_name": props["route_key_name"] or base_props.get("route_key_name"),
-            "per_page": props["per_page"],
-            "scopes": props["scopes"],
+            "per_page": props["per_page"] or base_props.get("per_page"),
+            "scopes": merged_scopes,
             "global_scopes": merged_global_scopes,
-            "accessors_mutators": props["accessors_mutators"],
-            "relationships": props["relationships"],
+            "accessors_mutators": sorted(set(props["accessors_mutators"]) | {am for tp in trait_props_list for am in (tp.get("accessors_mutators") or [])}),
+            "relationships": sorted(set(props["relationships"]) | {r for tp in trait_props_list for r in (tp.get("relationships") or [])}),
             "relationship_details": props["relationship_details"],
             "observed_by": merged_observers,
             "scoped_by": props["scoped_by"],
@@ -2537,8 +2675,10 @@ def inspect_requests_and_policies(
             "soft_deletes": merged_soft_deletes,
             "has_roles": props["has_roles"] or bool(base_props.get("has_roles", False)),
         }
-        if parent_cls and parent_cls in abstract_bases:
+        if parent_cls and parent_cls in all_model_bases:
             entry["extends_base_model"] = parent_cls
+        if used_traits_map.get(rel):
+            entry["traits"] = used_traits_map[rel]
         if props["appends_accessors"]:
             entry["appends_accessors"] = props["appends_accessors"]
         if props["date_format"] or base_props.get("date_format"):
@@ -2572,9 +2712,31 @@ def inspect_console_and_schedules(source_dir: Path) -> tuple[list[dict[str, Any]
             }
         )
 
+    for c_rel_path in ("routes/console.php", "app/Console/Kernel.php"):
+        c_fp = source_dir / c_rel_path
+        if not c_fp.is_file():
+            continue
+        c_txt = _strip_php_comments(_read_text(c_fp))
+        for ac_m in re.finditer(r"Artisan::command\s*\(\s*['\"]([^'\"]+)['\"]", c_txt):
+            sig_str = ac_m.group(1).strip()
+            end_pos = _find_route_statement_end(c_txt, ac_m.end())
+            tail = c_txt[ac_m.end() : end_pos]
+            p_m = re.search(r"->purpose\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", tail)
+            cmd_name = sig_str.split()[0] if sig_str else "closure"
+            if not any(cd.get("name") == cmd_name and cd.get("file") == c_rel_path for cd in command_details):
+                command_details.append(
+                    {
+                        "file": c_rel_path,
+                        "signature": sig_str,
+                        "name": cmd_name,
+                        "description": p_m.group(1) if p_m else None,
+                        "kind": "closure_command",
+                    }
+                )
+
     schedules: list[dict[str, Any]] = []
     freq_re = re.compile(
-        r"->(every[A-Za-z]+|hourly|hourlyAt|daily|dailyAt|at|twiceDaily|twiceMonthly|quarterly|yearly|weekly|weeklyOn|monthly|monthlyOn|lastDayOfMonth|weekdays|weekends|mondays|tuesdays|wednesdays|thursdays|fridays|saturdays|sundays|timezone|cron)\s*\(([^)]*)\)"
+        r"->(every[A-Za-z]+|hourly|hourlyAt|daily|dailyAt|at|twiceDailyAt|twiceDaily|twiceMonthly|quarterly|yearly|weekly|weeklyOn|monthly|monthlyOn|lastDayOfMonth|weekdays|weekends|mondays|tuesdays|wednesdays|thursdays|fridays|saturdays|sundays|timezone|cron)\s*\(([^)]*)\)"
     )
     sched_call_re = re.compile(
         r"(?:Schedule::|\$schedule->)(command|job|exec|call)\s*\(",
@@ -2952,13 +3114,24 @@ def inspect_data_compatibility(
     morph_map_aliases: dict[str, str] = {}
     for rel, text in php_trees:
         clean_t = _strip_php_comments(text)
+        use_imports: dict[str, str] = {}
+        for um in re.finditer(r"(?m)^\s*use\s+([A-Za-z0-9_\\]+)(?:\s+as\s+([A-Za-z0-9_]+))?\s*;", clean_t):
+            fqcn = um.group(1).lstrip("\\")
+            alias_name = um.group(2) or fqcn.split("\\")[-1]
+            use_imports[alias_name] = fqcn
         for kind_fn in ("enforceMorphMap", "morphMap"):
             for mm_m in re.finditer(rf"\b{kind_fn}\s*\(\s*(?:\[|\barray\s*\()", clean_t, re.IGNORECASE):
                 is_p = clean_t[mm_m.end() - 1] == "("
                 arr_end = _find_matching_bracket(clean_t, mm_m.end() - 1, "(" if is_p else "[", ")" if is_p else "]")
                 arr_block = clean_t[mm_m.end() : arr_end - 1]
                 for k, v in _extract_php_assoc_dict(arr_block).items():
-                    morph_map_aliases[k] = v
+                    raw_target = v.strip()
+                    if raw_target.endswith("::class"):
+                        cls_ref = raw_target[:-7].strip().lstrip("\\")
+                        resolved_target = use_imports.get(cls_ref, cls_ref)
+                    else:
+                        resolved_target = raw_target.lstrip("\\")
+                    morph_map_aliases[k] = resolved_target
                 if kind_fn == "enforceMorphMap" and rel not in enforce_morph_map_files:
                     enforce_morph_map_files.append(rel)
                 elif kind_fn == "morphMap" and rel not in morph_map_only_files:
@@ -3070,6 +3243,7 @@ def inspect_data_compatibility(
         )
 
     return {
+        "morph_map": morph_map_aliases,
         "polymorphic": {
             "relations": morph_relations,
             "morph_columns": morph_columns,
@@ -3238,6 +3412,8 @@ def inspect_config_frontend_and_queries(
         for t in _extract_mw_tokens(bootstrap_text[bg_glob.end() : be - 1]):
             if t not in global_middleware:
                 global_middleware.append(t)
+    l11_stateful_api = bool(re.search(r"\$middleware->statefulApi\s*\(", bootstrap_text))
+    l11_throttle_redis = bool(re.search(r"\$middleware->throttleWithRedis\s*\(", bootstrap_text))
 
     clean_cors = _strip_php_comments(cors_text)
     def _extract_cors_list(key_name: str) -> list[str]:
@@ -3268,6 +3444,8 @@ def inspect_config_frontend_and_queries(
     app_tz, _ = _evaluate_php_config_driver(app_cfg_text, ("timezone",), env_vals) if app_cfg_text else ("", "not_resolved")
     app_loc, _ = _evaluate_php_config_driver(app_cfg_text, ("locale",), env_vals) if app_cfg_text else ("", "not_resolved")
     app_fb_loc, _ = _evaluate_php_config_driver(app_cfg_text, ("fallback_locale",), env_vals) if app_cfg_text else ("", "not_resolved")
+    app_cipher, _ = _evaluate_php_config_driver(app_cfg_text, ("cipher",), env_vals) if app_cfg_text else ("", "not_resolved")
+    db_cfg_text = _cfg_text("database")
 
     json_without_wrapping = False
     policy_mappings: dict[str, str] = {}
@@ -3297,15 +3475,83 @@ def inspect_config_frontend_and_queries(
             policy_mappings[Path(m_rel).stem] = up_m.group(1).split("\\")[-1]
 
     sanctum_clean = _strip_php_comments(sanctum_text) if sanctum_text else ""
+    clean_auth_txt = _strip_php_comments(auth_text) if auth_text else ""
+
+    def _extract_named_cfg_blocks(cfg_txt: str, section: str) -> dict[str, dict[str, str]]:
+        out_sec: dict[str, dict[str, str]] = {}
+        sm = re.search(rf"['\"]{re.escape(section)}['\"]\s*=>\s*(?:\[|\barray\s*\()", cfg_txt, re.IGNORECASE)
+        if not sm:
+            return out_sec
+        is_p = cfg_txt[sm.end() - 1] == "("
+        s_end = _find_matching_bracket(cfg_txt, sm.end() - 1, "(" if is_p else "[", ")" if is_p else "]")
+        sec_inner = cfg_txt[sm.end() : s_end - 1]
+        for sub_k in _extract_array_keys(cfg_txt, section):
+            km = re.search(rf"['\"]{re.escape(sub_k)}['\"]\s*=>\s*(?:\[|\barray\s*\()", sec_inner, re.IGNORECASE)
+            if not km:
+                continue
+            kp = sec_inner[km.end() - 1] == "("
+            ke = _find_matching_bracket(sec_inner, km.end() - 1, "(" if kp else "[", ")" if kp else "]")
+            sub_body = sec_inner[km.end() : ke - 1]
+            sub_kv: dict[str, str] = {}
+            for sk, sv in _extract_php_assoc_dict(sub_body).items():
+                clean_sv = sv.strip()
+                if clean_sv.endswith("::class"):
+                    clean_sv = clean_sv[:-7].strip().lstrip("\\")
+                else:
+                    toks_sv = _tokenize_php_config(clean_sv)
+                    if toks_sv:
+                        eval_sv, _, eval_st = _eval_php_expr(toks_sv, 0, env_vals)
+                        if eval_st != "unsupported_expression" and eval_sv is not None and str(eval_sv).strip():
+                            clean_sv = str(eval_sv).strip()
+                sub_kv[sk] = clean_sv
+            out_sec[sub_k] = sub_kv
+        return out_sec
+
+    auth_defaults: dict[str, str] = {}
+    if clean_auth_txt:
+        def_m = re.search(r"['\"]defaults['\"]\s*=>\s*(?:\[|\barray\s*\()", clean_auth_txt, re.IGNORECASE)
+        if def_m:
+            is_dp = clean_auth_txt[def_m.end() - 1] == "("
+            d_end = _find_matching_bracket(clean_auth_txt, def_m.end() - 1, "(" if is_dp else "[", ")" if is_dp else "]")
+            for dk, dv in _extract_php_assoc_dict(clean_auth_txt[def_m.end() : d_end - 1]).items():
+                toks_dv = _tokenize_php_config(dv.strip())
+                eval_dv, _, eval_dst = _eval_php_expr(toks_dv, 0, env_vals) if toks_dv else (None, 0, "not_resolved")
+                auth_defaults[dk] = str(eval_dv).strip() if (eval_dst != "unsupported_expression" and eval_dv is not None) else dv.strip()
+    auth_guard_details = _extract_named_cfg_blocks(clean_auth_txt, "guards") if clean_auth_txt else {}
+    auth_provider_details = _extract_named_cfg_blocks(clean_auth_txt, "providers") if clean_auth_txt else {}
+    auth_password_details = _extract_named_cfg_blocks(clean_auth_txt, "passwords") if clean_auth_txt else {}
+
+    redis_prefix_val = ""
+    if db_cfg_text:
+        clean_db_txt = _strip_php_comments(db_cfg_text)
+        rm = re.search(r"['\"]redis['\"]\s*=>\s*(?:\[|\barray\s*\()", clean_db_txt, re.IGNORECASE)
+        if rm:
+            is_rp = clean_db_txt[rm.end() - 1] == "("
+            re_end = _find_matching_bracket(clean_db_txt, rm.end() - 1, "(" if is_rp else "[", ")" if is_rp else "]")
+            r_block = clean_db_txt[rm.end() : re_end - 1]
+            rp_val, _ = _evaluate_php_config_driver(f"return [{r_block}];", ("prefix",), env_vals)
+            redis_prefix_val = rp_val or env_vals.get("REDIS_PREFIX") or ""
+    elif env_vals.get("REDIS_PREFIX"):
+        redis_prefix_val = env_vals["REDIS_PREFIX"]
+
     config_policies: dict[str, Any] = {
         "auth_guards": _extract_array_keys(auth_text, "guards"),
         "auth_providers": _extract_array_keys(auth_text, "providers"),
         "auth_passwords": _extract_array_keys(auth_text, "passwords"),
+        "auth_config": {
+            "default_guard": auth_defaults.get("guard") or env_vals.get("AUTH_GUARD") or "web",
+            "default_passwords": auth_defaults.get("passwords") or env_vals.get("AUTH_PASSWORD_BROKER") or "users",
+            "guards": auth_guard_details,
+            "providers": auth_provider_details,
+            "passwords": auth_password_details,
+        },
         "queue_connections": _extract_array_keys(queue_text, "connections"),
         "cors_configured": bool(cors_policy["configured"]),
         "cors_supports_credentials": cors_supports_creds,
         "cors_policy": cors_policy,
-        "sanctum_stateful_configured": bool(re.search(r"['\"]stateful['\"]\s*=>", sanctum_clean)),
+        "sanctum_stateful_configured": bool(re.search(r"['\"]stateful['\"]\s*=>", sanctum_clean)) or l11_stateful_api,
+        "laravel11_stateful_api": l11_stateful_api,
+        "throttle_with_redis": l11_throttle_redis,
         "session_configured": bool(session_text),
         "external_services": services_configured,
         "http_kernel_present": bool(kernel_text),
@@ -3315,6 +3561,8 @@ def inspect_config_frontend_and_queries(
         "app_timezone": app_tz or env_vals.get("APP_TIMEZONE") or "UTC",
         "app_locale": app_loc or env_vals.get("APP_LOCALE") or "en",
         "app_fallback_locale": app_fb_loc or env_vals.get("APP_FALLBACK_LOCALE") or "en",
+        "app_cipher": app_cipher or "AES-256-CBC",
+        "redis_prefix": redis_prefix_val,
         "json_without_wrapping": json_without_wrapping,
         "policy_mappings": policy_mappings,
         "default_string_length": default_string_len,
@@ -3325,17 +3573,27 @@ def inspect_config_frontend_and_queries(
         s_enc, _ = _evaluate_php_config_driver(session_text, ("encrypt",), env_vals)
         s_http, _ = _evaluate_php_config_driver(session_text, ("http_only",), env_vals)
         s_same, _ = _evaluate_php_config_driver(session_text, ("same_site",), env_vals)
+        s_cookie, _ = _evaluate_php_config_driver(session_text, ("cookie",), env_vals)
+        s_dom, _ = _evaluate_php_config_driver(session_text, ("domain",), env_vals)
+        s_path, _ = _evaluate_php_config_driver(session_text, ("path",), env_vals)
+        s_ser, _ = _evaluate_php_config_driver(session_text, ("serialization",), env_vals)
         config_policies["session_config"] = {
             "driver": s_drv or "file",
             "lifetime": s_lt or "120",
             "encrypt": str(s_enc).lower() == "true",
             "http_only": str(s_http).lower() != "false",
             "same_site": s_same or "lax",
+            "cookie": s_cookie or env_vals.get("SESSION_COOKIE") or "laravel_session",
+            "domain": s_dom or env_vals.get("SESSION_DOMAIN") or None,
+            "path": s_path or "/",
+            "serialization": s_ser or "php",
         }
     if cache_text:
         c_def, _ = _evaluate_php_config_driver(cache_text, ("default",), env_vals)
+        c_pref, _ = _evaluate_php_config_driver(cache_text, ("prefix",), env_vals)
         config_policies["cache_config"] = {
             "default": c_def or "file",
+            "prefix": c_pref or env_vals.get("CACHE_PREFIX") or "",
             "stores": _extract_array_keys(cache_text, "stores"),
         }
     if mail_text:
@@ -3582,6 +3840,35 @@ def inspect_config_frontend_and_queries(
     }
 
 
+def _extract_database_connection_settings(
+    clean_db_cfg: str,
+    conn_name: str,
+    env_meta: dict[str, str],
+) -> dict[str, str]:
+    """Extract driver, table prefix, and PostgreSQL schema/search_path for a named config/database.php connection."""
+    out: dict[str, str] = {}
+    if not clean_db_cfg or not conn_name:
+        return out
+    c_m = re.search(rf"['\"]{re.escape(conn_name)}['\"]\s*=>\s*(?:\[|\barray\s*\()", clean_db_cfg)
+    if not c_m:
+        return out
+    is_p = clean_db_cfg[c_m.end() - 1] == "("
+    c_end = _find_matching_bracket(clean_db_cfg, c_m.end() - 1, "(" if is_p else "[", ")" if is_p else "]")
+    block = clean_db_cfg[c_m.end() : c_end - 1]
+    for cfg_k in ("driver", "prefix", "search_path", "schema"):
+        km = re.search(rf"['\"]{cfg_k}['\"]\s*=>\s*([^,\n\]]+)", block)
+        if not km:
+            continue
+        raw_expr = km.group(1).strip()
+        toks = _tokenize_php_config(raw_expr)
+        val, _, st = _eval_php_expr(toks, 0, env_meta) if toks else (None, 0, "not_resolved")
+        if st != "unsupported_expression" and val is not None:
+            s_val = str(val).strip()
+            if s_val:
+                out[cfg_k] = s_val
+    return out
+
+
 def inspect_tenancy_and_connections(
     source_dir: Path,
     packages: dict[str, Any],
@@ -3593,6 +3880,13 @@ def inspect_tenancy_and_connections(
     db_cfg_text = _read_text(db_cfg_path) if db_cfg_path.is_file() else ""
     clean_db_cfg = _strip_php_comments(db_cfg_text)
     configured_connections = _extract_array_keys(db_cfg_text, "connections")
+    env_meta = database.get("env_metadata") or {}
+    default_conn = str(database.get("default_connection") or env_meta.get("DB_CONNECTION") or "").strip()
+    if not default_conn and db_cfg_text:
+        default_conn = _extract_php_config_driver(db_cfg_text, ("default",), env_meta)
+    default_conn_settings = _extract_database_connection_settings(clean_db_cfg, default_conn, env_meta)
+    raw_driver = (default_conn_settings.get("driver") or database.get("driver") or default_conn).strip().lower()
+    norm_driver = {"postgres": "postgresql", "pgsql": "postgresql", "mariadb": "mysql"}.get(raw_driver, raw_driver)
     read_write_split = bool(
         re.search(r"['\"]read['\"]\s*=>\s*\[", clean_db_cfg)
         and re.search(r"['\"]write['\"]\s*=>\s*\[", clean_db_cfg)
@@ -3627,6 +3921,10 @@ def inspect_tenancy_and_connections(
     tenancy_detected = bool(tenancy_packages or tenancy_files or tenant_scoped_tables)
 
     return {
+        "default_connection": default_conn or None,
+        "default_driver": norm_driver or None,
+        "table_prefix": default_conn_settings.get("prefix") or database.get("table_prefix") or "",
+        "schema": default_conn_settings.get("search_path") or default_conn_settings.get("schema") or database.get("schema") or "",
         "database_connections": {
             "configured_connections": configured_connections,
             "read_write_split_detected": read_write_split,
@@ -3757,9 +4055,12 @@ def _split_php_statements(block: str) -> list[str]:
 
 
 def _pluralize_table(snake: str) -> str:
-    if snake.endswith("y") and len(snake) > 1 and snake[-2] not in "aeiou":
+    low = snake.lower()
+    if low in _IRREGULAR_PLURALS:
+        return _IRREGULAR_PLURALS[low]
+    if low.endswith("y") and len(snake) > 1 and low[-2] not in "aeiou":
         return snake[:-1] + "ies"
-    if snake.endswith(("s", "x", "z", "ch", "sh")):
+    if low.endswith(("s", "x", "z", "ch", "sh")):
         return snake + "es"
     return snake + "s"
 
@@ -3972,7 +4273,7 @@ def _parse_blueprint_operations(
             ops.append({"op": "drop_fk", "targets": [col_n]})
             ops.append({"op": "drop_column", "name": col_n})
             continue
-        if m := re.search(r"\$table->dropColumn\s*\(", stmt):
+        if m := re.search(r"\$table->dropColumns?\s*\(", stmt):
             d_end = _find_matching_bracket(stmt, m.end() - 1, "(", ")")
             cols = re.findall(r"['\"]([^'\"]+)['\"]", stmt[m.end() : d_end - 1])
             for col in cols:
@@ -4030,30 +4331,37 @@ def _parse_blueprint_operations(
                 ops.append(idx_op)
                 continue
         if m := re.search(
-            r"\$table->foreign\s*\(\s*(\[[^\]]+\]|array\s*\([^)]+\)|['\"][^'\"]+['\"])(?:\s*,\s*['\"]([^'\"]+)['\"])?\s*\)\s*->references\s*\(\s*(\[[^\]]+\]|array\s*\([^)]+\)|['\"][^'\"]+['\"])\s*\)\s*->on\s*\(\s*['\"]([^'\"]+)['\"]\s*\)",
+            r"\$table->foreign\s*\(\s*(\[[^\]]+\]|array\s*\([^)]+\)|['\"][^'\"]+['\"])(?:\s*,\s*['\"]([^'\"]+)['\"])?\s*\)",
             stmt,
             re.IGNORECASE,
         ):
-            from_cols = re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
-            fk_name = m.group(2)
-            to_cols = re.findall(r"['\"]([^'\"]+)['\"]", m.group(3))
-            on_del, on_upd = _parse_fk_actions(stmt)
-            fk_rec: dict[str, Any] = {
-                "op": "add_fk",
-                "columns": from_cols,
-                "references": to_cols,
-                "referenced_columns": to_cols,
-                "from": from_cols[0] if len(from_cols) == 1 else "",
-                "to": to_cols[0] if len(to_cols) == 1 else "",
-                "table": m.group(4),
-                "on_delete": on_del,
-                "on_update": on_upd,
-                "deferrable": "->deferrable(" in stmt,
-            }
-            if fk_name:
-                fk_rec["name"] = fk_name
-            ops.append(fk_rec)
-            continue
+            ref_m = re.search(r"->references\s*\(\s*(\[[^\]]+\]|array\s*\([^)]+\)|['\"][^'\"]+['\"])\s*\)", stmt, re.IGNORECASE)
+            on_m = re.search(r"->on\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", stmt, re.IGNORECASE)
+            if ref_m and on_m:
+                from_cols = re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
+                fk_name = m.group(2)
+                if not fk_name:
+                    nm_m = re.search(r"->name\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", stmt, re.IGNORECASE)
+                    if nm_m:
+                        fk_name = nm_m.group(1)
+                to_cols = re.findall(r"['\"]([^'\"]+)['\"]", ref_m.group(1))
+                on_del, on_upd = _parse_fk_actions(stmt)
+                fk_rec: dict[str, Any] = {
+                    "op": "add_fk",
+                    "columns": from_cols,
+                    "references": to_cols,
+                    "referenced_columns": to_cols,
+                    "from": from_cols[0] if len(from_cols) == 1 else "",
+                    "to": to_cols[0] if len(to_cols) == 1 else "",
+                    "table": on_m.group(1),
+                    "on_delete": on_del,
+                    "on_update": on_upd,
+                    "deferrable": "->deferrable(" in stmt,
+                }
+                if fk_name:
+                    fk_rec["name"] = fk_name
+                ops.append(fk_rec)
+                continue
 
         col_head_m = re.search(
             r"\$table->(foreignId|foreignUuid|foreignUlid|uuid|ulid|string|char|text|tinyText|mediumText|longText|integer|bigInteger|mediumInteger|unsignedBigInteger|unsignedInteger|unsignedMediumInteger|unsignedSmallInteger|unsignedTinyInteger|smallInteger|tinyInteger|decimal|unsignedDecimal|float|double|boolean|json|jsonb|dateTimeTz|dateTime|date|timestampTz|timestamp|timeTz|time|year|ipAddress|macAddress|binary|enum|set|geometry|point|geography|vector)\s*\(",
@@ -4376,6 +4684,23 @@ def _apply_raw_sql_ddl(sql_str: str, effective_schema: dict[str, Any]) -> None:
         tbl, old_c, new_c = ren_m.groups()
         if tbl in effective_schema and isinstance(effective_schema[tbl], dict):
             _cascade_rename_column(effective_schema[tbl], old_c, new_c)
+    for chk_m in re.finditer(
+        r"ALTER\s+TABLE\s+[`\"]?([A-Za-z0-9_]+)[`\"]?\s+ADD\s+CONSTRAINT\s+[`\"]?([A-Za-z0-9_]+)[`\"]?\s+CHECK\s*\(",
+        sql_str,
+        re.IGNORECASE,
+    ):
+        c_tbl, c_name = chk_m.groups()
+        c_end = _find_matching_bracket(sql_str, chk_m.end() - 1, "(", ")")
+        c_cond = sql_str[chk_m.end() : c_end - 1]
+        norm_cond = re.sub(r"\s+", " ", c_cond.strip())
+        tbl_state = effective_schema.setdefault(
+            c_tbl, {"columns": {}, "primary_key": [], "foreign_keys": [], "indexes": [], "checks": [], "check_constraints": []}
+        )
+        chk_rec = {"name": c_name.strip(), "condition": norm_cond}
+        if chk_rec not in tbl_state["checks"]:
+            tbl_state["checks"].append(chk_rec)
+        if norm_cond and norm_cond not in tbl_state["check_constraints"]:
+            tbl_state["check_constraints"].append(norm_cond)
 
 
 def _cascade_rename_column(tbl_state: dict[str, Any], old_col: str, new_col: str) -> None:
@@ -4429,9 +4754,10 @@ def parse_migration_timeline(
             }
 
     schema_stmt_re = re.compile(
-        r"(?:Schema|\$schema)::(?:connection\s*\(\s*['\"][^'\"]+['\"]\s*\)\s*->\s*)?(create|table|dropIfExists|drop|rename)\s*\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*(?:['\"]([^'\"]+)['\"]|function\s*\([^)]*\)[^{]*\{))?",
+        r"(?:Schema|\$schema)::(?:connection\s*\(\s*['\"]([^'\"]+)['\"]\s*\)\s*->\s*)?(create|table|dropIfExists|drop|rename)\s*\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*(?:['\"]([^'\"]+)['\"]|(?:static\s+)?function\s*\([^)]*\)[^{]*\{))?",
         re.IGNORECASE,
     )
+    db_stmt_re = re.compile(r"DB::(?:statement|unprepared)\s*\(", re.IGNORECASE)
     alter_check_re = re.compile(
         r'ALTER\s+TABLE\s+[`"]?([A-Za-z0-9_]+)[`"]?\s+ADD\s+CONSTRAINT\s+[`"]?([A-Za-z0-9_]+)[`"]?\s+CHECK\s*\(',
         re.IGNORECASE,
@@ -4448,26 +4774,62 @@ def parse_migration_timeline(
 
         # Collect closure variable assignments like `$cb = function ($table) { ... };`
         closure_vars: dict[str, str] = {}
-        for cv_m in re.finditer(r"(\$[A-Za-z0-9_]+)\s*=\s*function\s*\([^)]*\)[^{]*\{", up_body):
+        for cv_m in re.finditer(r"(\$[A-Za-z0-9_]+)\s*=\s*(?:static\s+)?function\s*\([^)]*\)[^{]*\{", up_body):
             cb_end = _find_matching_bracket(up_body, cv_m.end() - 1, "{", "}")
             closure_vars[cv_m.group(1)] = up_body[cv_m.end() : cb_end - 1]
 
         pos = 0
         while True:
-            m = schema_stmt_re.search(up_body, pos)
-            if not m:
+            m_schema = schema_stmt_re.search(up_body, pos)
+            m_db = db_stmt_re.search(up_body, pos)
+            m_chk = alter_check_re.search(up_body, pos)
+            candidates = [(c.start(), kind, c) for kind, c in (("schema", m_schema), ("db", m_db), ("chk", m_chk)) if c is not None]
+            if not candidates:
                 break
-            action, tbl, rename_to = m.group(1).lower(), m.group(2), m.group(3)
+            _, earliest_kind, m = min(candidates, key=lambda x: x[0])
+
+            if earliest_kind == "db":
+                d_end = _find_matching_bracket(up_body, m.end() - 1, "(", ")")
+                raw_sql = _extract_raw_sql_string(up_body[m.end() : d_end - 1])
+                if raw_sql:
+                    _apply_raw_sql_ddl(raw_sql, effective_schema)
+                    mig_ops.append({"action": "raw_sql", "sql": re.sub(r"\s+", " ", raw_sql.strip())[:240]})
+                pos = d_end
+                continue
+
+            if earliest_kind == "chk":
+                c_tbl, c_name = m.groups()
+                c_end = _find_matching_bracket(up_body, m.end() - 1, "(", ")")
+                c_cond = up_body[m.end() : c_end - 1]
+                norm_cond = re.sub(r"\s+", " ", c_cond.strip())
+                tbl_state = effective_schema.setdefault(
+                    c_tbl, {"columns": {}, "primary_key": [], "foreign_keys": [], "indexes": [], "checks": [], "check_constraints": []}
+                )
+                chk_rec = {"name": c_name.strip(), "condition": norm_cond}
+                if chk_rec not in tbl_state["checks"]:
+                    tbl_state["checks"].append(chk_rec)
+                if norm_cond and norm_cond not in tbl_state["check_constraints"]:
+                    tbl_state["check_constraints"].append(norm_cond)
+                pos = c_end
+                continue
+
+            conn_name, action, tbl, rename_to = m.group(1), m.group(2).lower(), m.group(3), m.group(4)
             pos = m.end()
 
             if action in ("dropifexists", "drop"):
                 effective_schema.pop(tbl, None)
-                mig_ops.append({"action": "drop_table", "table": tbl})
+                op_drop: dict[str, Any] = {"action": "drop_table", "table": tbl}
+                if conn_name:
+                    op_drop["connection"] = conn_name
+                mig_ops.append(op_drop)
                 continue
             if action == "rename" and rename_to:
                 if tbl in effective_schema:
                     effective_schema[rename_to] = effective_schema.pop(tbl)
-                mig_ops.append({"action": "rename_table", "from": tbl, "to": rename_to})
+                op_ren: dict[str, Any] = {"action": "rename_table", "from": tbl, "to": rename_to}
+                if conn_name:
+                    op_ren["connection"] = conn_name
+                mig_ops.append(op_ren)
                 continue
 
             if up_body[m.end() - 1 : m.end()] == "{":
@@ -4487,11 +4849,16 @@ def parse_migration_timeline(
                 allow_unsigned=allow_unsigned,
                 enums_map=enums_map,
             )
-            mig_ops.append({"action": action, "table": tbl, "operations": bp_ops})
+            mig_op_entry: dict[str, Any] = {"action": action, "table": tbl, "operations": bp_ops}
+            if conn_name:
+                mig_op_entry["connection"] = conn_name
+            mig_ops.append(mig_op_entry)
 
             tbl_state = effective_schema.setdefault(
                 tbl, {"columns": {}, "primary_key": [], "foreign_keys": [], "indexes": [], "checks": [], "check_constraints": []}
             )
+            if conn_name and not tbl_state.get("connection"):
+                tbl_state["connection"] = conn_name
             for op in bp_ops:
                 kind = op["op"]
                 if kind == "table_collation":
@@ -4625,27 +4992,6 @@ def parse_migration_timeline(
                         if idx_entry not in tbl_state["indexes"]:
                             tbl_state["indexes"].append(idx_entry)
 
-        # Parse DB::statement / DB::unprepared raw DDL and ALTER TABLE ... ADD CONSTRAINT ... CHECK (...)
-        for db_m in re.finditer(r"DB::(?:statement|unprepared)\s*\(", up_body):
-            d_end = _find_matching_bracket(up_body, db_m.end() - 1, "(", ")")
-            raw_sql = _extract_raw_sql_string(up_body[db_m.end() : d_end - 1])
-            if raw_sql:
-                _apply_raw_sql_ddl(raw_sql, effective_schema)
-
-        for cm in alter_check_re.finditer(up_body):
-            c_tbl, c_name = cm.groups()
-            c_end = _find_matching_bracket(up_body, cm.end() - 1, "(", ")")
-            c_cond = up_body[cm.end() : c_end - 1]
-            norm_cond = re.sub(r"\s+", " ", c_cond.strip())
-            tbl_state = effective_schema.setdefault(
-                c_tbl, {"columns": {}, "primary_key": [], "foreign_keys": [], "indexes": [], "checks": [], "check_constraints": []}
-            )
-            chk_rec = {"name": c_name.strip(), "condition": norm_cond}
-            if chk_rec not in tbl_state["checks"]:
-                tbl_state["checks"].append(chk_rec)
-            if norm_cond and norm_cond not in tbl_state["check_constraints"]:
-                tbl_state["check_constraints"].append(norm_cond)
-
         timeline.append(
             {
                 "file": rel,
@@ -4656,6 +5002,74 @@ def parse_migration_timeline(
         )
 
     return timeline, effective_schema
+
+
+def _parse_schema_dump_migrations(sql_text: str, dump_rel: str) -> list[dict[str, Any]]:
+    """Extract squashed INSERT/COPY migration rows from database/schema/*.sql dumps."""
+    entries: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _add_entry(mig_name: str, batch_raw: Any) -> None:
+        stem = Path(str(mig_name).strip()).stem
+        if not stem or stem in seen_ids:
+            return
+        seen_ids.add(stem)
+        try:
+            batch_val: int | None = int(str(batch_raw).strip()) if batch_raw is not None else None
+        except ValueError:
+            batch_val = None
+        ts_m = re.match(r"^(\d{4}_\d{2}_\d{2}_\d+)_(.+)$", stem)
+        entries.append(
+            {
+                "file": dump_rel,
+                "migration_id": stem,
+                "batch": batch_val,
+                "timestamp_prefix": ts_m.group(1) if ts_m else None,
+                "actions": [],
+                "squashed": True,
+            }
+        )
+
+    ins_re = re.compile(
+        r"INSERT\s+INTO\s+(?:[`\"]?[A-Za-z0-9_]+[`\"]?\s*\.\s*)?[`\"]?migrations[`\"]?\s*(?:\(([^)]*)\)\s*)?VALUES\s*(.+?);",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for m in ins_re.finditer(sql_text):
+        col_hdr = m.group(1)
+        cols = [c.strip().strip("`\"") .lower() for c in col_hdr.split(",")] if col_hdr else []
+        mig_idx = cols.index("migration") if "migration" in cols else (1 if not cols or len(cols) >= 2 else 0)
+        batch_idx = cols.index("batch") if "batch" in cols else (2 if not cols or len(cols) >= 3 else -1)
+        vals_str = m.group(2)
+        pos = 0
+        while pos < len(vals_str):
+            open_i = vals_str.find("(", pos)
+            if open_i == -1:
+                break
+            close_i = _find_matching_bracket(vals_str, open_i, "(", ")")
+            tup_inner = vals_str[open_i + 1 : close_i - 1]
+            parts = _split_top_level_args(tup_inner)
+            if 0 <= mig_idx < len(parts):
+                raw_m = parts[mig_idx].strip().strip("'\"")
+                raw_b = parts[batch_idx].strip().strip("'\"") if 0 <= batch_idx < len(parts) else None
+                _add_entry(raw_m, raw_b)
+            pos = close_i
+
+    copy_re = re.compile(
+        r"COPY\s+(?:[A-Za-z0-9_\"]+\.)?\"?migrations\"?\s*\(([^)]*)\)\s+FROM\s+stdin;\s*\n(.*?)\n\\\.",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for cm in copy_re.finditer(sql_text):
+        cols = [c.strip().strip("\"`").lower() for c in cm.group(1).split(",")]
+        mig_idx = cols.index("migration") if "migration" in cols else 1
+        batch_idx = cols.index("batch") if "batch" in cols else 2
+        for line in cm.group(2).splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if 0 <= mig_idx < len(parts):
+                _add_entry(parts[mig_idx], parts[batch_idx] if 0 <= batch_idx < len(parts) else None)
+
+    return entries
 
 
 def inspect_database(source_dir: Path, enums_map: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -4683,11 +5097,11 @@ def inspect_database(source_dir: Path, enums_map: dict[str, dict[str, Any]] | No
                 db_meta[key] = val
 
     migrations = _list_php_files(source_dir, "database/migrations")
-    created_tables: list[str] = []
+    raw_created_tables: list[str] = []
     altered_tables: list[str] = []
     for mig in migrations:
         up_txt = _strip_php_comments(_extract_up_body(_read_text(source_dir / mig)))
-        created_tables.extend(SCHEMA_CREATE_RE.findall(up_txt))
+        raw_created_tables.extend(SCHEMA_CREATE_RE.findall(up_txt))
         altered_tables.extend(SCHEMA_TABLE_RE.findall(up_txt))
 
     default_str_len = None
@@ -4696,6 +5110,16 @@ def inspect_database(source_dir: Path, enums_map: dict[str, dict[str, Any]] | No
         if sl_m:
             default_str_len = int(sl_m.group(1))
 
+    db_cfg_path = source_dir / "config" / "database.php"
+    db_cfg_txt = _read_text(db_cfg_path) if db_cfg_path.is_file() else ""
+    clean_db_cfg = _strip_php_comments(db_cfg_txt)
+    default_conn = str(db_meta.get("DB_CONNECTION") or "").strip()
+    if not default_conn and db_cfg_txt:
+        default_conn = _extract_php_config_driver(db_cfg_txt, ("default",), db_meta)
+    conn_settings = _extract_database_connection_settings(clean_db_cfg, default_conn, db_meta)
+    db_driver = (conn_settings.get("driver") or default_conn or "").strip().lower()
+    norm_driver = {"postgres": "postgresql", "pgsql": "postgresql", "mariadb": "mysql"}.get(db_driver, db_driver)
+
     schema_dir = source_dir / "database" / "schema"
     schema_dumps = (
         sorted(p.relative_to(source_dir).as_posix() for p in schema_dir.glob("*.sql") if p.is_file())
@@ -4703,8 +5127,9 @@ def inspect_database(source_dir: Path, enums_map: dict[str, dict[str, Any]] | No
         else []
     )
     dump_seed_schema: dict[str, Any] = {}
+    squashed_migrations: list[dict[str, Any]] = []
     if schema_dumps and parse_sql_ddl_schema is not None:
-        conn_hint = str(db_meta.get("DB_CONNECTION") or "").lower()
+        conn_hint = str(db_driver or db_meta.get("DB_CONNECTION") or "").lower()
         for dump_rel in schema_dumps:
             dump_txt = _read_text(source_dir / dump_rel)
             no_cmt_sql = re.sub(r"--[^\n]*", "", dump_txt)
@@ -4730,10 +5155,11 @@ def inspect_database(source_dir: Path, enums_map: dict[str, dict[str, Any]] | No
                         dump_seed_schema.setdefault("__sequences__", {}).update(tbl_v)
                     elif not tbl_k.startswith("__"):
                         dump_seed_schema[tbl_k] = tbl_v
-                created_tables.extend(k for k in parsed_dump.keys() if not k.startswith("__"))
+                raw_created_tables.extend(k for k in parsed_dump.keys() if not k.startswith("__"))
+            squashed_migrations.extend(_parse_schema_dump_migrations(dump_txt, dump_rel))
 
-    db_conn = str(db_meta.get("DB_CONNECTION") or "").strip().lower()
-    migration_history, effective_schema = parse_migration_timeline(
+    db_conn = str(db_driver or db_meta.get("DB_CONNECTION") or "").strip().lower()
+    php_migration_history, effective_schema = parse_migration_timeline(
         source_dir,
         migrations,
         initial_schema=dump_seed_schema,
@@ -4742,6 +5168,19 @@ def inspect_database(source_dir: Path, enums_map: dict[str, dict[str, Any]] | No
         db_conn=db_conn,
         enums_map=enums_map,
     )
+    php_ids = {m.get("migration_id") for m in php_migration_history if isinstance(m, dict)}
+    migration_history = [m for m in squashed_migrations if m.get("migration_id") not in php_ids] + php_migration_history
+    dropped_or_renamed: set[str] = set()
+    for hist_item in php_migration_history:
+        for act in hist_item.get("actions") or []:
+            if act.get("action") == "drop_table" and act.get("table"):
+                dropped_or_renamed.add(str(act["table"]))
+            elif act.get("action") == "rename_table" and act.get("from"):
+                dropped_or_renamed.add(str(act["from"]))
+    active_tables = {
+        *(t for t in raw_created_tables if t not in dropped_or_renamed),
+        *(k for k in effective_schema.keys() if not k.startswith("__")),
+    }
 
     models = sorted(set(_list_php_files(source_dir, "app/Models")) | {
         p.relative_to(source_dir).as_posix()
@@ -4758,13 +5197,19 @@ def inspect_database(source_dir: Path, enums_map: dict[str, dict[str, Any]] | No
     return {
         "env_metadata": db_meta,
         "env_keys_present": sorted(set(env_keys)),
+        "default_connection": default_conn or None,
+        "driver": norm_driver or None,
+        "table_prefix": conn_settings.get("prefix") or "",
+        "schema": conn_settings.get("search_path") or conn_settings.get("schema") or "",
         "migration_count": len(migrations),
         "migrations": migrations,
         "migration_history": migration_history,
         "schema_dumps": schema_dumps,
+        "schema_dump_migrations": squashed_migrations,
         "schema_dump_tables": sorted(k for k in dump_seed_schema.keys() if not k.startswith("__")),
         "effective_schema": effective_schema,
-        "created_tables": sorted(set(created_tables)),
+        "created_tables": sorted(active_tables),
+        "all_created_tables": sorted(set(raw_created_tables)),
         "altered_tables": sorted(set(altered_tables)),
         "explicit_model_tables": model_tables,
         "seeders": _list_php_files(source_dir, "database/seeders"),
@@ -5601,7 +6046,7 @@ def audit_laravel_app(
         "controllers": controller_info.get("controller_files") or _list_php_files(src, "app/Http/Controllers"),
         "controller_actions": controller_info.get("controllers") or {},
         "controller_method_rules": controller_info.get("method_request_rules") or {},
-        "requests": _list_php_files(src, "app/Http/Requests"),
+        "requests": _collect_modular_dirs(src, "Requests", "app/Http/Requests"),
         "request_rules": request_rules,
         "request_metadata": request_metadata,
         "rules": [r["file"] for r in custom_rules_list],
@@ -5614,7 +6059,7 @@ def audit_laravel_app(
         "models": sorted(model_details.keys()),
         "model_details": model_details,
         "casts": _list_php_files(src, "app/Casts"),
-        "policies": _list_php_files(src, "app/Policies"),
+        "policies": _collect_modular_dirs(src, "Policies", "app/Policies"),
         "policy_abilities": policy_abilities,
         "roles_permissions": roles_permissions,
         "webhooks": webhooks,
@@ -5630,6 +6075,7 @@ def audit_laravel_app(
         "observer_bindings": async_and_infra["observer_bindings"],
         "event_listener_bindings": async_and_infra["event_listener_bindings"],
         "mail": _list_php_files(src, "app/Mail"),
+        "mailables": mail_details,
         "mail_details": mail_details,
         "notifications": _list_php_files(src, "app/Notifications"),
         "notification_details": notification_details,

@@ -663,6 +663,15 @@ class TestPlannerAdaptersAndDeploymentPipeline(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            (mig / "verification" / "rollback-rehearsal.json").write_text(
+                json.dumps({"status": "verified", "rollback_tested": True, "missing_callbacks": []}),
+                encoding="utf-8",
+            )
+            (mig / "verification" / "latency-query-gates.json").write_text(
+                json.dumps({"passed": True, "status": "verified"}),
+                encoding="utf-8",
+            )
+            state_mod.record_target_fingerprint(ws, "go")
             dep_p = mig / "verification" / "deployment-check.json"
             dep_cur = json.loads(dep_p.read_text(encoding="utf-8")) if dep_p.is_file() else {"status": "verified"}
             dep_cur["gateway_switcher"] = {"configured": True}

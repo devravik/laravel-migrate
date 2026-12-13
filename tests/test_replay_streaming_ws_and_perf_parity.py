@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import importlib.util
 import json
 import shutil
@@ -513,6 +514,250 @@ class TestReplayStreamingWsAndPerfParity(unittest.TestCase):
             self.assertIsNone(report_mod._resolve_ver_json(ws / ".laravel-migrate", "security-scan.json", "rust"))
             ledger_empty = report_mod.build_compatibility_ledger(ws)
             self.assertEqual(ledger_empty["summary"]["ledger_gate_status"], "unverified")
+
+    def test_exact_spec_synthesis_live_broadcast_livewire_and_strict_vcr_parity(self) -> None:
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            audit_dir = ws / "audit"
+            audit_dir.mkdir(parents=True)
+            inv = {
+                "routes": [
+                    {"method": "POST", "uri": "api/auth/login", "controller": "AuthController@login", "middleware": []},
+                    {"method": "POST", "uri": "api/auth/logout", "controller": "AuthController@logout", "middleware": ["auth:admin"]},
+                    {"method": "GET", "uri": "api/superusers", "controller": "SuperuserController@index", "middleware": ["auth:admin", "verified", "role:root"]},
+                    {"method": "POST", "uri": "api/superusers", "controller": "SuperuserController@store", "middleware": ["auth:admin", "role:root"]},
+                    {"method": "GET", "uri": "api/superusers/{superuser}", "controller": "SuperuserController@show", "middleware": ["auth:admin"]},
+                    {"method": "POST", "uri": "billing/save", "controller": "BillingController@save", "middleware": ["web", "auth"]},
+                ],
+                "model_details": {
+                    "app/Models/User.php": {"class": "User", "table": "users", "hidden": ["password", "user_secret"]},
+                    "app/Models/Superuser.php": {
+                        "class": "Superuser",
+                        "table": "superusers",
+                        "primary_key": "uuid",
+                        "route_key_name": "slug",
+                        "hidden": ["internal_pin"],
+                    },
+                },
+                "request_rules": {
+                    "app/Http/Requests/StoreSuperuserRequest.php": {"handle": "required|string", "slug": "required|string"},
+                    "app/Http/Requests/StoreUserRequest.php": {"user_extra": "required|string"},
+                },
+                "policies": [{"class": "SuperuserPolicy", "model": "Superuser"}],
+                "filesystems": {"disks": {"public": {"driver": "local"}}},
+                "webhooks": {"inbound_routes": [{"uri": "webhooks/stripe", "provider": "stripe"}]},
+                "config_policies": {
+                    "auth_config": {
+                        "default_guard": "admin",
+                        "guards": {"admin": {"driver": "sanctum", "provider": "admins"}},
+                        "providers": {"admins": {"table": "admins", "model": "App\\Models\\Admin"}},
+                    }
+                },
+                "data_compatibility": {"auth_tokens": {"sanctum_detected": True}},
+            }
+            db_info = {
+                "effective_schema": {
+                    "tables": {
+                        "admins": {
+                            "columns": {
+                                "id": {"type": "INTEGER", "pk": 1, "notnull": True},
+                                "username": {"type": "VARCHAR", "notnull": True},
+                                "password": {"type": "VARCHAR", "notnull": True},
+                            },
+                            "primary_key": ["id"],
+                        },
+                        "users": {
+                            "columns": {"id": {"type": "INTEGER", "pk": 1, "notnull": True}},
+                            "primary_key": ["id"],
+                        },
+                        "superusers": {
+                            "columns": {
+                                "uuid": {"type": "VARCHAR", "pk": 1, "notnull": True},
+                                "slug": {"type": "VARCHAR", "notnull": True},
+                                "handle": {"type": "VARCHAR", "notnull": True},
+                            },
+                            "primary_key": ["uuid"],
+                        },
+                    }
+                }
+            }
+            (audit_dir / "inventory.json").write_text(json.dumps(inv, indent=2), encoding="utf-8")
+            (audit_dir / "database.json").write_text(json.dumps(db_info, indent=2), encoding="utf-8")
+
+            spec = capture_mod.generate_three_way_spec_from_audit(audit_dir)
+            req_by_name = {r["name"]: r for r in spec["requests"]}
+            self.assertEqual(spec["auth_profile"]["login_col"], "username")
+            self.assertEqual(spec["auth_profile"]["login_uri"], "/api/auth/login")
+            self.assertIn("session_csrf_cookie_parity", req_by_name)
+            self.assertIn("storage_expired_signature_403", req_by_name)
+            self.assertIn("webhook_1_bad_sig_rejected", req_by_name)
+            self.assertIn("unverified_superusers_get_403", req_by_name)
+            self.assertIn("forbidden_policy_rbac_superusers_get_403", req_by_name)
+
+            # Loose substring bug check: superusers GET must forbid internal_pin, NOT user_secret from users!
+            su_auth = req_by_name["auth_superusers_200"]
+            self.assertEqual(su_auth["forbid_fields"], ["internal_pin"])
+            self.assertNotIn("user_secret", su_auth["forbid_fields"])
+
+            # Handoff check: uses custom username login, /api/auth/login, and custom route key 'slug'
+            login_step = next(s for s in spec["handoff_steps"] if s["name"] == "login_on_php")
+            self.assertEqual(login_step["uri"], "/api/auth/login")
+            self.assertIn("username", login_step["json_body"])
+            create_su = next(s for s in spec["handoff_steps"] if s["name"] == "create_superusers_on_php")
+            self.assertEqual(create_su["capture_id_from_json"], "slug")
+            self.assertNotIn("user_extra", create_su["json_body"])
+
+        # Live WebSocket RFC 6455 subscribe + broadcast delivery + /broadcasting/auth across PHP and Target
+        def _recv_ws_client_frame(conn) -> str:
+            hdr = conn.recv(2)
+            if len(hdr) < 2:
+                return "{}"
+            plen = hdr[1] & 0x7F
+            mask_k = conn.recv(4)
+            data = b""
+            while len(data) < plen:
+                data += conn.recv(plen - len(data))
+            return bytes(b ^ mask_k[i % 4] for i, b in enumerate(data)).decode("utf-8")
+
+        def _send_ws_server_frame(conn, text: str) -> None:
+            raw = text.encode("utf-8")
+            conn.sendall(bytes([0x81, len(raw)]) + raw)
+
+        def _start_ws_pair():
+            socks = []
+            ports = []
+            for _ in range(2):
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.bind(("127.0.0.1", 0))
+                s.listen(1)
+                socks.append(s)
+                ports.append(s.getsockname()[1])
+
+            def _serve(srv):
+                conn, _ = srv.accept()
+                with conn:
+                    req = conn.recv(4096).decode("utf-8", errors="replace")
+                    key = next((ln.split(":", 1)[1].strip() for ln in req.splitlines() if ln.lower().startswith("sec-websocket-key:")), "")
+                    acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
+                    conn.sendall((f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n").encode("ascii"))
+                    sub_raw = _recv_ws_client_frame(conn)
+                    sub_obj = json.loads(sub_raw)
+                    ch = sub_obj["data"]["channel"]
+                    _send_ws_server_frame(conn, json.dumps({"event": "pusher_internal:subscription_succeeded", "channel": ch}))
+                    _send_ws_server_frame(conn, json.dumps({"event": "OrderCreated", "channel": ch, "data": {"order_id": 77}}))
+
+            threads = [threading.Thread(target=_serve, args=(s,), daemon=True) for s in socks]
+            for t in threads:
+                t.start()
+            return socks, ports, threads
+
+        class _LivewireAndAuthHandler(BaseHTTPRequestHandler):
+            mode = "php"
+            def log_message(self, format: str, *args) -> None:
+                return
+            def do_GET(self) -> None:
+                if self.path == "/counter":
+                    snap = html.escape(json.dumps({"data": {"count": 1}, "checksum": f"{self.mode}-sum-1"}))
+                    body = f'<html><meta name="csrf-token" content="tok-{self.mode}"><div wire:snapshot="{snap}"></div></html>'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(body.encode("utf-8"))
+                    return
+                self.send_response(404)
+                self.end_headers()
+            def do_POST(self) -> None:
+                ln = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(ln).decode("utf-8") if ln else "{}"
+                if self.path == "/broadcasting/auth":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"auth": "appkey:validsig"}).encode("utf-8"))
+                    return
+                if self.path == "/livewire/update":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    req_j = json.loads(raw)
+                    step_val = (req_j.get("components") or [{}])[0].get("updates", {}).get("count", 2)
+                    self.wfile.write(json.dumps({"components": [{"effects": {"dispatches": [{"name": "updated"}]}, "data": {"count": step_val}}]}).encode("utf-8"))
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        class _TargetLWHandler(_LivewireAndAuthHandler):
+            mode = "rust"
+
+        lw_php = ThreadingHTTPServer(("127.0.0.1", 0), _LivewireAndAuthHandler)
+        lw_tgt = ThreadingHTTPServer(("127.0.0.1", 0), _TargetLWHandler)
+        t_php = threading.Thread(target=lw_php.serve_forever, daemon=True)
+        t_tgt = threading.Thread(target=lw_tgt.serve_forever, daemon=True)
+        t_php.start()
+        t_tgt.start()
+        ws_socks, ws_ports, ws_threads = _start_ws_pair()
+        try:
+            ws_live = runner_mod.verify_websocket_handshake_and_broadcast_parity(
+                f"ws://127.0.0.1:{ws_ports[0]}/app/k",
+                target_ws_url=f"ws://127.0.0.1:{ws_ports[1]}/app/k",
+                auth_url=f"http://127.0.0.1:{lw_php.server_address[1]}/broadcasting/auth",
+                target_auth_url=f"http://127.0.0.1:{lw_tgt.server_address[1]}/broadcasting/auth",
+                channel_name="private-orders.77",
+                expected_event="OrderCreated",
+            )
+            self.assertTrue(ws_live["passed"], ws_live)
+            self.assertTrue(ws_live["broadcast_auth"]["passed"])
+            self.assertTrue(ws_live["pubsub"]["passed"])
+
+            lw_live = runner_mod.verify_livewire_snapshot_parity(
+                php_url=f"http://127.0.0.1:{lw_php.server_address[1]}",
+                target_url=f"http://127.0.0.1:{lw_tgt.server_address[1]}",
+                component_uri="/counter",
+                updates={"count": 5},
+            )
+            self.assertTrue(lw_live["passed"], lw_live)
+            self.assertEqual(lw_live["target_payload"]["update_response"]["components"][0]["data"]["count"], 5)
+        finally:
+            for s in ws_socks:
+                s.close()
+            for t in ws_threads:
+                t.join(timeout=2)
+            lw_php.shutdown()
+            lw_tgt.shutdown()
+            lw_php.server_close()
+            lw_tgt.server_close()
+            t_php.join(timeout=2)
+            t_tgt.join(timeout=2)
+
+        # Outbound VCR cassette proxy + strict query/headers/body/order parity
+        vcr_url, stop_vcr, recorded = runner_mod.run_outbound_vcr_proxy(
+            [{"method": "POST", "path": "/v1/charges", "status": 200, "body": '{"id":"ch_1"}'}]
+        )
+        vcr_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            for tag_hdr in ("idem-1", "idem-1"):
+                req = urllib.request.Request(
+                    f"{vcr_url}/v1/charges?currency=usd&capture=true",
+                    data=json.dumps({"amount": 2500, "source": "tok_visa"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Idempotency-Key": tag_hdr},
+                    method="POST",
+                )
+                with vcr_opener.open(req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+            vcr_ok = runner_mod.verify_outbound_vcr_cassette_parity([recorded[0]], [recorded[1]])
+            self.assertTrue(vcr_ok["passed"], vcr_ok)
+
+            # Query / header / body mismatches MUST fail even when method + path match!
+            bad_query = dict(recorded[1], url="/v1/charges?currency=eur&capture=true", query={"currency": ["eur"], "capture": ["true"]})
+            self.assertFalse(runner_mod.verify_outbound_vcr_cassette_parity([recorded[0]], [bad_query])["passed"])
+            bad_hdr = dict(recorded[1], headers={**recorded[1]["headers"], "x-idempotency-key": "idem-999"})
+            self.assertFalse(runner_mod.verify_outbound_vcr_cassette_parity([recorded[0]], [bad_hdr])["passed"])
+            bad_body = dict(recorded[1], json_body={"amount": 9999, "source": "tok_visa"}, body='{"amount":9999}')
+            self.assertFalse(runner_mod.verify_outbound_vcr_cassette_parity([recorded[0]], [bad_body])["passed"])
+        finally:
+            stop_vcr()
 
 
 if __name__ == "__main__":

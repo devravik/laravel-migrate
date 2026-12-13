@@ -55,20 +55,26 @@ Validate that the migrated target application compiles cleanly, passes native ch
    - For large tables, run bounded-memory keyset streaming comparison (`compare-database.py compare-stream`).
 
 4. **State Compatibility Boundaries, Coexistence & Deployment Readiness**
-   - Register trusted probe manifest and run state compatibility probes (`state.database_records`, `state.sessions_and_auth`, `state.queues_and_events`, etc.):
+   - Register trusted probe manifest and run forward and rollback state compatibility probes (`state.database_records`, `state.sessions_and_auth`, `state.queues_and_events`, etc.):
      ```bash
      python3 <plugin-root>/engine/checkpoint-manager/state_manager.py register-probe-manifest --workspace . --file <test-manifest.json>
-     python3 <plugin-root>/engine/checkpoint-manager/state_manager.py run-state-probe --workspace . --target <go|rust> --boundary-id state.sessions_and_auth -- <go test -json ./...|cargo test|php artisan test>
+     python3 <plugin-root>/engine/checkpoint-manager/state_manager.py run-state-probe --workspace . --target <go|rust> --boundary-id <boundary_id> -- <go test -json ./...|cargo test|php artisan test>
+     python3 <plugin-root>/engine/checkpoint-manager/state_manager.py run-state-probe --workspace . --target <go|rust> --boundary-id <boundary_id> --rollback -- <rollback_probe_cmd>
      ```
-   - Record verified state boundary & verify deployment artifacts + gateway switcher:
+   - Record observed probe findings (`verify-state`) matching actual probe output (`<observed_status>`: `unverified`, `partially_verified`, `verified`, or `failed`); keep boundary approval unset here (`approved: false` until Step 5 human review):
      ```bash
-     python3 <plugin-root>/engine/checkpoint-manager/state_manager.py verify-state --workspace . --target <go|rust> --boundary-id state.sessions_and_auth --strategy preserve --implementation-status implemented --verification-status verified --rollback-verified --approved --evidence-artifact .laravel-migrate/verification/<go|rust>/<probe>.json
+     python3 <plugin-root>/engine/checkpoint-manager/state_manager.py verify-state \
+       --workspace . --target <go|rust> --boundary-id <boundary_id> \
+       --strategy <preserve|transform|drain|bridge|invalidate_with_approval> \
+       --implementation-status <pending|implemented|failed> \
+       --verification-status <observed_status> \
+       --evidence-artifact .laravel-migrate/verification/<go|rust>/<probe>.json
      python3 <plugin-root>/engine/deployment-generator/generator.py verify --target <target_path> --audit-inventory .laravel-migrate/audit/inventory.json --output .laravel-migrate/verification/<go|rust>/deployment-check.json
      ```
-     Inspect `<target_path>/deployment/cutover-checklist.md` and `rollback.md` before any cutover window.
+     Include rollback proof (`--rollback-artifact .laravel-migrate/verification/<go|rust>/<rollback-probe>.json` and rollback verification flag) only if the dedicated `--rollback` probe exited `0`. Inspect `<target_path>/deployment/cutover-checklist.md` and `rollback.md` before any cutover window.
 
-5. **Aggregate Final Parity Report, Compatibility Ledger & Switch Readiness**
+5. **Aggregate Final Parity Report, Compatibility Ledger & Explicit Developer Approval**
    ```bash
    python3 <plugin-root>/engine/reporting/parity_report.py --workspace . --target <go|rust> --update-state
    ```
-   Review `.laravel-migrate/reports/parity-report.md` (`compatibility-ledger.json`, `switch_readiness`, and `dual_target_summary`) and require explicit developer approval before any production cutover or deployment.
+   Review `.laravel-migrate/reports/parity-report.md` (`compatibility-ledger.json`, `switch_readiness`, `dual_target_summary`, and all probe/rollback artifacts) with the developer. Stop here and wait for explicit developer sign-off (recording reviewer identity once confirmed) before approving state boundaries or executing any production cutover or deployment.

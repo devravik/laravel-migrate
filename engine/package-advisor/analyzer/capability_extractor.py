@@ -134,7 +134,7 @@ _DOMAIN_RULES: list[dict[str, Any]] = [
         "supports_sidecar": False,
     },
     {
-        "match_tokens": ("flysystem", "s3", "temporaryurl", "aws"),
+        "match_tokens": ("flysystem", "s3", "temporaryurl", "aws-sdk", "awss3v3", "bucket"),
         "capabilities": ["s3_object_storage", "presigned_urls", "multipart_object_upload"],
         "detected_labels": {
             "filesystems.php": "S3 / Flysystem disk configuration",
@@ -197,7 +197,7 @@ _DOMAIN_RULES: list[dict[str, Any]] = [
         "supports_sidecar": False,
     },
     {
-        "match_tokens": ("medialibrary", "interactswithmedia", "hasmedia", "image", "intervention"),
+        "match_tokens": ("medialibrary", "interactswithmedia", "hasmedia", "intervention", "registermediaconversions"),
         "capabilities": ["polymorphic_media_storage", "image_thumbnail_conversions", "signed_or_disk_delivery"],
         "detected_labels": {
             "InteractsWithMedia": "Model media attachment trait",
@@ -310,6 +310,38 @@ _DOMAIN_RULES: list[dict[str, Any]] = [
             "Confirm whether error reporting SDK is required before initial cutover",
         ],
         "preferred_tier": "maintained_ecosystem_library",
+        "supports_sidecar": False,
+    },
+    {
+        "match_tokens": ("doctrine/dbal", "dbal", "doctrine"),
+        "capabilities": ["schema_column_modification", "sql_ddl_introspection"],
+        "detected_labels": {
+            "Schema": "Legacy Laravel column ->change() / renameColumn() schema migrations",
+        },
+        "search_queries": {},
+        "compatibility_checks": [
+            "Ensure all `->change()` and `renameColumn()` migrations are reflected cleanly in target SQL DDL migrations",
+        ],
+        "developer_decisions": [
+            "Confirm historical `doctrine/dbal` column alteration migrations are already folded into target baseline DDL",
+        ],
+        "preferred_tier": "native_stdlib_implementation",
+        "supports_sidecar": False,
+    },
+    {
+        "match_tokens": ("fruitcake/laravel-cors", "stack-cors", "handlecors"),
+        "capabilities": ["http_cors_headers", "preflight_options_handling", "credentialed_origin_allowlist"],
+        "detected_labels": {
+            "cors.php": "Legacy fruitcake/laravel-cors middleware configuration",
+        },
+        "search_queries": {},
+        "compatibility_checks": [
+            "Preserve exact `allowed_origins`, `allowed_methods`, `allowed_headers`, `exposed_headers`, and `supports_credentials` parity without wildcard `*` credentials",
+        ],
+        "developer_decisions": [
+            "Confirm production `allowed_origins` list migrated from `config/cors.php`",
+        ],
+        "preferred_tier": "existing_target_framework_capability",
         "supports_sidecar": False,
     },
     {

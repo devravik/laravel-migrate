@@ -92,6 +92,9 @@ class TestCrossAgentManifests(unittest.TestCase):
         verify_text = (REPO_ROOT / "skills" / "verify" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("--audit-inventory .laravel-migrate/audit/inventory.json --workspace .", verify_text)
         self.assertNotIn("generator.py verify --target <target_path> --kind", verify_text)
+        self.assertNotIn("--verification-status verified", verify_text)
+        self.assertNotIn(" --approved", verify_text)
+        self.assertIn("--verification-status <observed_status>", verify_text)
         for subcmd in ("verify-state", "check-target-drift", "lock-status"):
             self.assertIn(subcmd, verify_text)
 

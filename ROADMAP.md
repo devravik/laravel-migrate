@@ -1554,3 +1554,124 @@ Fourth-pass senior engineering audit on `main` (`807f83c`) uncovering broken pro
   - Verify live queue worker job execution, Redis/DB session & cache sharing, storage upload/download continuity, and outbound VCR/external webhook continuity across runtimes.
   - Issue active in-flight HTTP requests during backend switching and `SIGTERM` graceful shutdown and assert zero dropped/5xx responses.
   - Add a repeatable representative workload and multi-minute/multi-iteration soak test checking latency p95, error rate, and memory stability.
+
+---
+
+## Phase 26: Source Auditing, Schema Continuity & Planning Fidelity (`M123 - M124`)
+
+### 133. M123 - P0: Inventory Schema Alignment, Migration Ordering & Schema Dump Continuity
+- **Status**: `[x]` Completed
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+  - `engine/target-adapters/scaffold_target.py`
+  - `engine/migration-planner/planner.py`
+  - `engine/reporting/parity_report.py`
+  - `engine/database-comparator/compare_database.py`
+- **Practical Gaps Identified**:
+  - Cross-module inventory key mismatches silently drop audited app behavior during codegen and planning: `audit_laravel.py` emits `data_compatibility["polymorphic"]["morph_map_aliases"]` (raw `User::class` tokens) while `scaffold_target.py` (`_resolve_user_morph_type`) reads `morph_map` expecting `\\User`; `audit_laravel.py` emits `mail` and `mail_details` while `scaffold_target.py` (`_emit_go_async_artifacts`, `_emit_rust_async_artifacts`) reads `inventory.get("mailables")`; `tenancy_and_databases` omits `default_connection` / `database.driver`, causing Rust raw index SQL generation (`scaffold_target.py`) to default to `"postgresql"` even on MySQL/MariaDB; `planner.py` (`_detect_locks_and_transactions`) reads `"locks_and_transactions"` instead of `"concurrency_and_locks"`.
+  - Migration extraction in `audit_laravel.py` misses `static function (Blueprint $table)` closures (producing 0 columns), retains dropped or renamed tables inside `created_tables`, mishandles reversed `->on(...)->references(...)` and `Schema::dropColumns(...)`, runs all `Schema::*` blocks before `DB::statement` checks instead of chronological order, drops `Schema::connection(...)` isolation and `config/database.php` table `prefix` / PostgreSQL `search_path` schema metadata, and ignores `INSERT INTO migrations` rows inside squashed `database/schema/*.sql` dumps.
+- **Acceptance Criteria**:
+  - Align producer/consumer keys (`morph_map` / `morph_map_aliases`, `mail` / `mailables`, `database.driver` / `default_connection`, and `concurrency_and_locks`) across `audit_laravel.py`, `scaffold_target.py`, `planner.py`, and `parity_report.py`.
+  - Support `static function (Blueprint $table)` closures, remove dropped/renamed tables from active `created_tables`, preserve chronological `Schema::*` + `DB::statement` execution order and `Schema::connection(...)` boundaries, and carry configured table `prefix` / schema names.
+  - Extract `INSERT INTO migrations` history from squashed `database/schema/*.sql` dumps so `compare_applied_migrations` works cleanly on squashed legacy Laravel repositories.
+
+### 134. M124 - P1: Legacy PHP Routing, Eloquent Models, Planner Clustering & Discovery Accuracy
+- **Status**: `[x]` Completed
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `engine/source-analysis/audit_laravel.py`
+  - `engine/migration-planner/planner.py`
+  - `engine/framework-intelligence/discover.py`
+  - `engine/package-advisor/advisor.py`
+  - `engine/reporting/parity_report.py`
+- **Practical Gaps Identified**:
+  - Route, model, validation, and config extractors in `audit_laravel.py` omit common real-world Laravel patterns: typed route closures (`function (): void`), Laravel 5-7 string `Route::resource('orders', 'OrderController')` and array `'as'` / `'middleware'` options, irregular resource param singularization (`statuses` -> `statuse`, `addresses` -> `addresse`) and table pluralization (`Person`, `Child`, `Media`), `Route::redirect` registered as `"get"` instead of `"any"`, double prefixing on custom route files (`routes/api_v2.php`), `app/Traits` / `app/Concerns` / `app/Scopes` / non-abstract `BaseModel` inheritance, non-PK `HasUuids` forced onto integer PKs, `inspect_controller_actions` stopping on the first guard `->json([` return, `_split_pipe_outside_regex` breaking `not_regex:/^(a|b)$/` alternation, modular FormRequests/Policies, `Artisan::command(...)` / `twiceDailyAt`, and cutover config (`config/auth.php` guards and password reset tables, session cookie name/domain/`serialization`, `redis.options.prefix`, `cache.prefix`, `app.cipher`, and Laravel 11 `$middleware->statefulApi()` / `throttleWithRedis()`).
+  - Downstream planners/discoverers fail on edge cases: `planner.py` collides duplicate-stem controller names against FQCN-keyed `controller_actions` and mishandles nested/versioned resource clustering (`/api/v1/orders`, `/orders/{order}/items`); standalone `app/Jobs/*.php` misses the `queues` subsystem check in `parity_report.py`; `framework-intelligence/discover.py` stringifies Cargo `edition.workspace = true` / `rust-version.workspace = true` dict values (`"{'workspace': True}"`), breaking Rust compatibility checks; `package-advisor` marks packages `"verified"` despite stability=`warning`, feature=`needs_verification`, or cost=`unverified`, triggers overbroad tokens (`"aws"` -> S3, `"image"` -> medialibrary), and omits `doctrine/dbal`, `fruitcake/laravel-cors`, and vanity Go license checks.
+- **Acceptance Criteria**:
+  - Expand `audit_laravel.py` to cover legacy Laravel 5-12 routing, irregular inflections, Eloquent traits/scopes/non-abstract base models, multi-return response wrapper inspection, regex pipe alternation, modular FormRequests/Policies, closure commands, and full auth/session/Redis/encryption cutover configuration.
+  - Key controller lookups in `planner.py` by full FQCN, cluster versioned and nested routes accurately, infer `queues` from `app/Jobs/*.php`, resolve Cargo workspace inheritance in `discover.py`, and tighten `package-advisor` verification gating and token precision.
+
+---
+
+## Phase 27: Framework-Native Go & Rust Behavioral Parity (`M125 - M127`)
+
+### 135. M125 - P0: Cross-Runtime Sessions, CSRF Token Continuity, Custom Guards & Policy/RBAC Enforcement
+- **Status**: `[x]` Completed
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/target-adapters/scaffold_target.py`
+  - `engine/target-adapters/security_scan.py`
+- **Practical Gaps Identified**:
+  - Go and Rust `/sanctum/csrf-cookie` handlers generate random CSRF tokens without persisting them into `StartSession` (`session["_token"]`), breaking cross-runtime `ValidateCSRFToken` verification when switching `PHP <-> Go <-> Rust`. Rust `src/routes/web.rs` omits session and CSRF middleware wrappers, and `src/app.rs` only mounts `PreventRequestForgery` when `csrf_except` is non-empty.
+  - Go and Rust `Login` and `User` handlers hardcode the `users` table (`id, name, email, password`), dropping custom auth guards/providers (`admins`, username login), `email_verified_at` verification (`verified` middleware), and custom user attributes. Go `RequireRoleOrPermission` middleware only reads `Authorization: Bearer ...` headers and rejects cookie-session authenticated web users with `401`. Generated `policies/` structs in both targets implement simplified owner-ID checks that CRUD handlers (`Store`, `Update`, `Destroy`, `Show`) never invoke.
+- **Acceptance Criteria**:
+  - Persist CSRF `_token` in the shared session store on `/sanctum/csrf-cookie`, unconditionally wire session + CSRF middleware for `web` routes in Rust and Go, and honor PHP session serialization and Redis prefix config for drop-in session continuity.
+  - Parameterize auth tables, lookup columns, and multi-guard middleware from `config/auth.php`, enforce `verified` email checks, allow cookie-session identity resolution in Go RBAC middleware, and wire audited Policies/Gates into generated handlers and security checks.
+
+### 136. M126 - P0: Signed Storage URLs, Multi-Provider Webhooks, Events & Observers Wiring
+- **Status**: `[x]` Completed
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/target-adapters/scaffold_target.py`
+- **Practical Gaps Identified**:
+  - Storage endpoints in both targets are unsafe and incompatible with Laravel: Rust `presign_public` omits the `signature=` HMAC query parameter completely; neither Go `DownloadPublic` nor Rust `download_public` validates `expires` or `signature` (expired and tampered URLs return `200 OK`); `/storage/download/...` lacks signed-URL middleware; both `PresignPublic` and `presign_public` strip nested paths (`filepath.Base` / `file_name()`); Go `PresignPublic` hashes `"file:expires"` instead of Laravel `URL::temporarySignedRoute` full-URL canonical signing; Go `resolveSafePath` rejects legitimate filenames containing `..` (e.g., `report..v2.pdf`); S3-compatible disk visibility and temporary URL drivers are not generated.
+  - Go and Rust webhook handlers only verify plain `sha256=<hex>` headers (failing Stripe `t=...,v1=...`, Shopify Base64 HMAC, Svix, and Slack `v0:` schemes), skip timestamp replay protection and atomic DB idempotency (`webhook_events`), and dispatch no events or background jobs. Generated `events/`, `observers/`, `mail/`, and `channels/AuthorizeChannel` artifacts remain unwired dead code during CRUD writes and `/broadcasting/auth` requests.
+- **Acceptance Criteria**:
+  - Emit Laravel-compatible `URL::temporarySignedRoute` HMAC signing and strict `expires` + constant-time `signature` verification across Go and Rust storage endpoints, preserve nested subdirectory paths and dotted filenames safely, and support S3/local disk visibility parity.
+  - Implement provider-aware webhook signature verification, replay-window checks, DB-backed event idempotency, and job dispatch; actively trigger generated Events, Observers, Mailables, and `/broadcasting/auth` channel authorizers from handlers and WebSocket auth routes.
+
+### 137. M127 - P1: Eloquent Relations, Encrypted Casts, Validation Completeness & Web SSR/Inertia Parity
+- **Status**: `[x]` Completed
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `engine/target-adapters/scaffold_target.py`
+- **Practical Gaps Identified**:
+  - Generated Go and Rust models emit passive `DefaultWith()` / `AppendsFields()` metadata methods and mark `encrypted_cast` columns, yet `Index`, `Show`, `Store`, and `Update` handlers neither eager-load `$with` relations, compute `$appends` accessors, nor encrypt/decrypt `encrypted` / `encrypted:array` / `encrypted:collection` payloads (`decrypt_laravel_payload` is emitted unreferenced). Go tenant/nested SQL queries try MySQL `CAST(... AS CHAR)` and fall back to PostgreSQL `CAST(... AS TEXT)` inside the same handler flow, which aborts active PostgreSQL transactions (`25P02`) on failure.
+  - Rust validation attribute emission omits `unique:`, `exclude_if:`, `exclude_unless:`, multi-value `required_if:status,paid,shipped` parameters, and file-size KB `min`/`max` semantics (`file` / `image`). Web/Inertia rendering in Go and Rust hardcodes `auth: {"user": nil}`, leaves single quotes unescaped inside `data-page='...'`, ignores `public/build/manifest.json` asset versioning, and only registers `.Get` routes for Inertia/redirect actions.
+- **Acceptance Criteria**:
+  - Eager-load `$with` relations, serialize `$appends` fields, enforce Laravel `APP_KEY` AES-CBC encryption/decryption for `encrypted*` casts, and select dialect-specific `CAST` / parameter SQL directly from the active driver without error-triggered Postgres fallbacks.
+  - Support full validation parity in Rust and Go (`unique` with scoped ignore, `exclude_*`, multi-value `required_if`, `sometimes` partial updates, file KB `min`/`max`), populate real `auth.user` and `public/build/manifest.json` versions in escaped `data-page` HTML, and register full HTTP methods for web/Inertia routes.
+
+---
+
+## Phase 28: Database ETL Scale, Live Parity Probes & Dual-Target Cutover Governance (`M128 - M130`)
+
+### 138. M128 - P1: Cross-Engine Coordinated Snapshots & High-Throughput Bulk ETL
+- **Status**: `[x]` Completed
+- **Priority**: P1 (High)
+- **Target Files**:
+  - `engine/database-comparator/compare_database.py`
+- **Practical Gaps Identified**:
+  - `_execute_etl_target_batch` in `compare_database.py` builds large multi-row `INSERT INTO ... VALUES (...)` SQL scripts via string formatting piped into `psql` and `mysql` CLIs, creating high quoting/packet-limit (`max_allowed_packet`) fragility and slow throughput on large BLOBs, `JSONB`, enums, and high-volume tables.
+  - `_StreamSession` opens independent repeatable-read transactions on source and target without an optional coordinated write-freeze, LSN, or binlog synchronization point during live zero-downtime backfill verification.
+- **Acceptance Criteria**:
+  - Upgrade ETL ingestion to dialect-native bulk streaming (`PostgreSQL COPY` and chunked/packet-bounded parametrized SQL batches for MySQL) with safe large-BLOB, JSONB, enum, and trigger/sequence handling.
+  - Add coordinated write-freeze / LSN / binlog synchronization barrier hooks to `stream_compare_tables` and `etl_sync_tables` for consistent live-cutover verification, plus end-to-end squashed schema dump parity coverage.
+
+### 139. M129 - P0: Complete Behavioral Spec Synthesis, Live Broadcast Pub/Sub, Livewire & Request-Body VCR
+- **Status**: `[x]` Completed
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/behaviour-capture/capture.py`
+  - `engine/differential-runner/runner.py`
+- **Practical Gaps Identified**:
+  - `capture.py` (`generate_three_way_spec_from_audit`) only generates unauthenticated/basic GET and JSON CRUD handoff specs (`POST -> PATCH -> DELETE`), hardcodes `/api/login` (`email`/`password`), `/api/logout`, and JSON `"id"` key capture, matches `$hidden` columns and FormRequests via loose URI substrings (`users` matching `/api/superusers`), and never synthesizes parity specs for web session + CSRF flows, `verified` middleware, Policy/RBAC `403` denials, file upload + signed-URL expiry rejection, or inbound webhook replay/idempotency.
+  - Live parity probes in `runner.py` leave runtime gaps: `verify_websocket_handshake_and_broadcast_parity` only asserts HTTP `101 Switching Protocols` without testing `/broadcasting/auth`, private channel subscription, or delivered broadcast payloads; `verify_livewire_snapshot_parity` only diffs static pre-captured dicts without executing live `GET` hydration -> `/livewire/update` round-trips; `verify_outbound_vcr_cassette_parity` compares only HTTP method and URL while ignoring headers, query strings, bodies, and call order.
+- **Acceptance Criteria**:
+  - Extend `generate_three_way_spec_from_audit` to use exact route/controller/model bindings and synthesize specs for session/CSRF continuity, custom auth guards/route-keys, Policy/RBAC denials, file uploads and signed-URL expiry, and webhook HMAC + idempotency across `PHP <-> Go <-> Rust`.
+  - Upgrade `runner.py` probes to execute authenticated WebSocket pub/sub broadcast delivery checks, live signed `/livewire/update` state transitions, and full outbound VCR assertions covering method, URL, query, headers, JSON/form body, and sequence order.
+
+### 140. M130 - P0: Dual-Target Switch-Readiness Enforcement & Drift Governance
+- **Status**: `[x]` Completed
+- **Priority**: P0 (Critical)
+- **Target Files**:
+  - `engine/reporting/parity_report.py`
+  - `engine/checkpoint-manager/state_manager.py`
+- **Practical Gaps Identified**:
+  - `_compute_dual_target_summary` in `parity_report.py` marks `dual_target_status = "verified"` as long as `verified_features_count > 0` (even if 9 of 10 features remain unverified), skips checking missing audited PHP routes against `route-mapping.json`, ignores `intentionally_removed_with_approval` discrepancies, and omits per-target `database_parity`, `state_compatibility`, rollback, cutover, and latency/query-budget checks.
+  - `_evaluate_switch_readiness` sets `checks["state_compatibility"] = "verified"` when `audit/inventory.json` itself is absent, only inspects a single `active_target` even in dual Go+Rust deployments, and ignores `check_target_drift`, `rehearse_full_production_rollback`, `verify_cutover_rehearsal`, and `verify_latency_and_query_budget_gates` before certifying `ready_to_switch = True`.
+- **Acceptance Criteria**:
+  - Require `verified_features_count == features_count` (when features exist), zero missing audited PHP routes, and fail-closed `state_compatibility` when `audit/inventory.json` is missing.
+  - Enforce dual-target (`go` and `rust`) gate parity inside `_evaluate_switch_readiness` when both targets are configured, requiring clean `check_source_drift` and `check_target_drift`, passing `database_parity`, `rehearse_full_production_rollback`, `verify_cutover_rehearsal`, and latency/N+1 query budget gates before `ready_to_switch` can become `True`.
+

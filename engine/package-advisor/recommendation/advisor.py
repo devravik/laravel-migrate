@@ -274,7 +274,7 @@ def evaluate_single_package(
             "requires_developer_decision": bool(core["requires_developer_decision"]),
             "summary": core["summary"],
             "detected_functionality": [core["summary"]],
-            "required_capabilities": [],
+            "required_capabilities": list(core.get("required_capabilities") or []),
             "source_evidence": usage,
             "recommended_approach": {
                 "tier": core["recommended_tier"],
@@ -286,8 +286,8 @@ def evaluate_single_package(
             "fallback_strategies": list(core["fallback_strategies"]),
             "compatibility_checks": [],
             "developer_decisions": [core["summary"]] if core["requires_developer_decision"] else [],
-            "verification_status": "verified",
-            "confidence": "high",
+            "verification_status": "partially_verified" if core["requires_developer_decision"] else "verified",
+            "confidence": "medium" if core["requires_developer_decision"] else "high",
             "discovery_timestamp": ts,
             "unresolved_questions": [],
         }
