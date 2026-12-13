@@ -7469,7 +7469,7 @@ def _emit_rust_auth_handler(
         f'        return Ok((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({{ "message": "The provided credentials are incorrect.", "errors": {{ "{login_col}": ["The provided credentials are incorrect."] }} }}))).into_response());',
         "    }",
         "    if let Ok(sess) = request.session() {",
-        f'        sess.put("_auth.web.id", &u.{u_pk_col});',
+        f'        sess.put("_auth.web.id", u.{u_pk_col}{".as_str()" if rs_uid_t == "String" else ""});',
         "    }",
         "    let plain_secret = laravel::str::random(40);",
         "    let hashed = sha256_hex_raw(plain_secret.as_bytes());",
