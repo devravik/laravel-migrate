@@ -1041,8 +1041,17 @@ return Application::configure(basePath: dirname(__DIR__))
             rs_dir = ws / "rs-app"
             (rs_dir / "src" / "http" / "handlers").mkdir(parents=True)
             (rs_dir / "src" / "routes").mkdir(parents=True)
+            (rs_dir / "src" / "console").mkdir(parents=True)
+            (rs_dir / "src" / "console" / "inspire.rs").write_text(
+                'use laravel::console::command;\n#[command("inspire")]\npub async fn inspire() -> laravel::Result<()> { Ok(()) }\n',
+                encoding="utf-8",
+            )
+            (rs_dir / "src" / "console" / "mod.rs").write_text("pub mod inspire;\n", encoding="utf-8")
             (rs_dir / "Cargo.toml").write_text('[package]\nname = "cmd_dedup"\nversion = "0.1.0"\n', encoding="utf-8")
             scaffold_mod.generate_from_audit(audit_dir, rs_dir, "rust", allow_overwrite=True)
+            rs_cmds = (rs_dir / "src" / "console" / "generated.rs").read_text(encoding="utf-8")
+            self.assertNotIn("pub async fn inspire()", rs_cmds)
+            self.assertIn("pub async fn reports_sync()", rs_cmds)
             storage_rs = (rs_dir / "src" / "http" / "handlers" / "storage_compat.rs").read_text(encoding="utf-8")
             self.assertIn("const HEX: &[u8; 16]", storage_rs)
             sec_res = sec_mod.scan_target(rs_dir, "rust")

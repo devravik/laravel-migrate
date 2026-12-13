@@ -4633,7 +4633,7 @@ def generate_from_audit(
                 ]
                 rh_lines.extend(nested_rs_helper)
 
-            def _rs_base_query(var_name: str = "q", include_request_tenant: bool = True, *, skip_soft_delete: bool = False) -> list[str]:
+            def _rs_base_query(var_name: str = "q", include_request_tenant: bool = True, *, skip_soft_delete: bool = False, force_mut: bool = False) -> list[str]:
                 rl: list[str] = []
                 if has_tenant_rs and tenant_col_rs and include_request_tenant:
                     rl.extend([
@@ -4649,7 +4649,14 @@ def generate_from_audit(
                         "        Err(resp) => return Ok(resp),",
                         "    };",
                     ])
-                rl.append(f"    let mut {var_name} = {m_name}::query();")
+                has_filters = bool(
+                    force_mut
+                    or (soft_deletes_rs and not skip_soft_delete)
+                    or (has_tenant_rs and tenant_col_rs)
+                    or nested_p_rs
+                )
+                kw = "mut " if has_filters else ""
+                rl.append(f"    let {kw}{var_name} = {m_name}::query();")
                 if soft_deletes_rs and not skip_soft_delete:
                     rl.append(f'    {var_name} = {var_name}.filter(col("deleted_at").is_null());')
                 if has_tenant_rs and tenant_col_rs:
@@ -4703,7 +4710,7 @@ def generate_from_audit(
                 f'        _ => q = q.order_by("{order_col}"),',
                 "    }",
             ]
-            rs_index_query_init = _rs_base_query("q", include_request_tenant=True, skip_soft_delete=soft_deletes_rs)
+            rs_index_query_init = _rs_base_query("q", include_request_tenant=True, skip_soft_delete=soft_deletes_rs, force_mut=True)
             rh_lines.extend([
                 "#[allow(clippy::collapsible_if)]\nfn decode_query_component(raw: &str) -> String {",
                 "    let replaced = raw.replace('+', \" \");",
@@ -4871,7 +4878,7 @@ def generate_from_audit(
                 ]
                 rh_lines.extend([
                     "pub async fn show(Params(params): Params<HashMap<String, String>>, request: Request) -> laravel::Result<Response> {",
-                    *_rs_base_query("q", include_request_tenant=True),
+                    *_rs_base_query("q", include_request_tenant=True, force_mut=True),
                     *comp_filters_rs,
                     f"    let item: {m_name} = q.first().await?.or_abort(404)?;",
                     *_rs_policy_check("view", has_pol_view_rs),
@@ -5144,13 +5151,13 @@ def generate_from_audit(
                     rh_lines.extend([
                         "",
                         "pub async fn update(Params(params): Params<HashMap<String, String>>, mut request: Request) -> laravel::Result<Response> {",
-                        *_rs_base_query("q", include_request_tenant=True),
+                        *_rs_base_query("q", include_request_tenant=True, force_mut=True),
                         *comp_filters_rs,
                         f"    let mut item: {m_name} = q.first().await?.or_abort(404)?;",
                         *_rs_policy_check("update", has_pol_upd_rs),
                         f"    let form: Update{m_name} = request.validate::<Update{m_name}>().await?;",
                         "    item.update().fill(&form).await?;",
-                        *_rs_base_query("q_ref", include_request_tenant=False),
+                        *_rs_base_query("q_ref", include_request_tenant=False, force_mut=True),
                         *comp_filters_ref_rs,
                         f"    let refreshed: {m_name} = q_ref.first().await?.or_abort(404)?;",
                         *_rs_lifecycle_lines("updated", "refreshed"),
@@ -5161,7 +5168,7 @@ def generate_from_audit(
                     rh_lines.extend([
                         "",
                         "pub async fn update(Params(params): Params<HashMap<String, String>>, request: Request) -> laravel::Result<Response> {",
-                        *_rs_base_query("q", include_request_tenant=True),
+                        *_rs_base_query("q", include_request_tenant=True, force_mut=True),
                         *comp_filters_rs,
                         f"    let item: {m_name} = q.first().await?.or_abort(404)?;",
                         *_rs_policy_check("update", has_pol_upd_rs),
@@ -5171,7 +5178,7 @@ def generate_from_audit(
                 rh_lines.extend([
                     "",
                     "pub async fn destroy(Params(params): Params<HashMap<String, String>>, request: Request) -> laravel::Result<Response> {",
-                    *_rs_base_query("q", include_request_tenant=True),
+                    *_rs_base_query("q", include_request_tenant=True, force_mut=True),
                     *comp_filters_rs,
                     f"    let item: {m_name} = q.first().await?.or_abort(404)?;",
                     *_rs_policy_check("delete", has_pol_del_rs),
@@ -6626,8 +6633,8 @@ def _emit_rust_compat_artifacts(
             '    for (prov, env_k) in [("stripe", "STRIPE_WEBHOOK_SECRET"), ("github", "GITHUB_WEBHOOK_SECRET"), ("shopify", "SHOPIFY_WEBHOOK_SECRET"), ("svix", "SVIX_WEBHOOK_SECRET"), ("slack", "SLACK_SIGNING_SECRET"), ("paddle", "PADDLE_WEBHOOK_SECRET"), ("lemon", "LEMON_SQUEEZY_WEBHOOK_SECRET")] {',
             "        if uri_low.contains(prov) {",
             "            provider = prov;",
-            "            if let Ok(pv) = std::env::var(env_k) {",
-            "                if !pv.trim().is_empty() { secret = pv.trim().to_string(); }",
+            "            if let Some(pv) = std::env::var(env_k).ok().filter(|s| !s.trim().is_empty()) {",
+            "                secret = pv.trim().to_string();",
             "            }",
             "            break;",
             "        }",
@@ -6668,10 +6675,8 @@ def _emit_rust_compat_artifacts(
             '        provider = "stripe";',
             "        verify_stripe_sig(raw_bytes, stripe_sig, &secret, now_unix)",
             "    } else {",
-            '        if let Some(ts_hdr) = request.header("x-webhook-timestamp").map(str::trim).filter(|s| !s.is_empty()) {',
-            "            if !ts_hdr.parse::<i64>().is_ok_and(|t| (now_unix - t).abs() <= 300) {",
-            '                return Ok((StatusCode::UNAUTHORIZED, Json(json!({ "message": "Webhook timestamp expired." }))).into_response());',
-            "            }",
+            '        if request.header("x-webhook-timestamp").map(str::trim).filter(|s| !s.is_empty()).is_some_and(|ts_hdr| !ts_hdr.parse::<i64>().is_ok_and(|t| (now_unix - t).abs() <= 300)) {',
+            '            return Ok((StatusCode::UNAUTHORIZED, Json(json!({ "message": "Webhook timestamp expired." }))).into_response());',
             "        }",
             '        let sig_raw = request.header("x-webhook-signature").or_else(|| request.header("x-hub-signature-256")).or_else(|| request.header("paddle-signature")).unwrap_or("");',
             '        let provided = sig_raw.trim().strip_prefix("sha256=").unwrap_or(sig_raw.trim());',
@@ -8692,8 +8697,8 @@ def _emit_rust_storage_handler(_write) -> None:
         "    }",
         "    if clean_parts.as_os_str().is_empty() { return None; }",
         '    let root = std::env::var("STORAGE_PUBLIC_ROOT").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("storage/app/public"));',
-        "    let Ok(canon_root) = std::fs::canonicalize(&root) else { return None; };",
-        "    let Ok(canon_full) = std::fs::canonicalize(root.join(&clean_parts)) else { return None; };",
+        "    let Ok(canon_root) = std::fs::canonicalize(root.as_path()) else { return None; };",
+        "    let Ok(canon_full) = std::fs::canonicalize(root.join(clean_parts)) else { return None; };",
         "    if !canon_full.starts_with(&canon_root) || !canon_full.is_file() {",
         "        return None;",
         "    }",
@@ -8805,14 +8810,11 @@ def _emit_rust_storage_handler(_write) -> None:
         '    let driver = std::env::var("FILESYSTEM_DISK").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "public".to_string());',
         '    let visibility = std::env::var("FILESYSTEM_VISIBILITY").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "public".to_string());',
         "    let encoded_rel = encode_storage_rel(&rel_clean);",
-        '    if driver.eq_ignore_ascii_case("s3") {',
-        '        if let Ok(s3_base) = std::env::var("AWS_URL") {',
-        "            let base = s3_base.trim().trim_end_matches('/');",
-        "            if !base.is_empty() {",
-        '                let s3_url = fallback_signed_url(&format!("{base}/{encoded_rel}"), expires);',
-        '                return Json(json!({ "url": s3_url, "expires": expires, "driver": driver, "visibility": visibility })).into_response();',
-        "            }",
-        "        }",
+        '    let s3_base = if driver.eq_ignore_ascii_case("s3") { std::env::var("AWS_URL").unwrap_or_default() } else { String::new() };',
+        "    let base = s3_base.trim().trim_end_matches('/');",
+        "    if !base.is_empty() {",
+        '        let s3_url = fallback_signed_url(&format!("{base}/{encoded_rel}"), expires);',
+        '        return Json(json!({ "url": s3_url, "expires": expires, "driver": driver, "visibility": visibility })).into_response();',
         "    }",
         '    let url = laravel::url::temporary_signed_route(download_public, 15.minutes(), [("path", rel_clean.as_str())])',
         '        .unwrap_or_else(|_| fallback_signed_url(&format!("/storage/download/{encoded_rel}"), expires));',
@@ -9269,18 +9271,37 @@ def _emit_rust_async_artifacts(inventory: dict[str, Any], _write, *, existing_ro
     notifications_list = [n for n in (inventory.get("notifications") or []) if n]
     channels_list_rs = [b for b in (inventory.get("broadcast_channels") or []) if b]
 
+    existing_cmd_names: set[str] = set()
+    seen_fn: set[str] = set()
+    if existing_root is not None and (existing_root / "src" / "console").is_dir():
+        for existing_rs in sorted((existing_root / "src" / "console").rglob("*.rs")):
+            if existing_rs.name in ("generated.rs", "mod.rs"):
+                continue
+            try:
+                existing_txt = existing_rs.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for m_cmd in re.finditer(r'#\[\s*command\s*\((?:[^)]*?\bname\s*=\s*)?["\']([^"\']+)["\']', existing_txt):
+                existing_cmd_names.add(m_cmd.group(1).strip().lower())
+            for m_fn in re.finditer(r"\bpub\s+(?:async\s+)?fn\s+([a-zA-Z0-9_]+)\b", existing_txt):
+                seen_fn.add(m_fn.group(1))
+            if "#[command" in existing_txt:
+                seen_fn.add(re.sub(r"[^a-z0-9_]+", "_", existing_rs.stem.lower()).strip("_"))
+
+    emitted_cmd_count = 0
     if cmds or schedules:
-        c_lines = ["use laravel::console::command;", ""]
+        c_lines = ["use laravel::console::command;", ""] if cmds else []
         if schedules:
             c_lines.append("use laravel::schedule::Schedule;")
             c_lines.append("")
-        seen_fn: set[str] = set()
         for cmd in cmds:
             raw_name = str(cmd.get("name") or Path(str(cmd.get("file") or "task")).stem).strip()
             fn_name = re.sub(r"[^a-z0-9_]+", "_", raw_name.lower()).strip("_") or "migrated_command"
-            if fn_name in seen_fn:
+            if raw_name.lower() in existing_cmd_names or fn_name in seen_fn:
                 continue
+            existing_cmd_names.add(raw_name.lower())
             seen_fn.add(fn_name)
+            emitted_cmd_count += 1
             c_lines.extend([
                 f'#[command("{raw_name}")]',
                 f"pub async fn {fn_name}() -> laravel::Result<()> {{",
@@ -9289,7 +9310,11 @@ def _emit_rust_async_artifacts(inventory: dict[str, Any], _write, *, existing_ro
                 "}",
                 "",
             ])
+        if emitted_cmd_count == 0 and not schedules:
+            c_lines = []
         if schedules:
+            if emitted_cmd_count == 0:
+                c_lines = ["use laravel::schedule::Schedule;", ""]
             c_lines.extend(["pub fn register_generated_schedule(schedule: &mut Schedule) {"])
             for idx, sch in enumerate(schedules, start=1):
                 kind_s = str(sch.get("kind") or "command")
@@ -9300,22 +9325,23 @@ def _emit_rust_async_artifacts(inventory: dict[str, Any], _write, *, existing_ro
                 else:
                     c_lines.append(f"    schedule.call(|| async {{ Ok::<(), laravel::Error>(()) }}){f_chain};")
             c_lines.append("}")
-        _write("src/console/generated.rs", "\n".join(c_lines) + "\n")
-        _ensure_rust_pub_mod(_write, existing_root, "src/console/mod.rs", "generated")
-        if (existing_root / "src" / "lib.rs").is_file():
-            _ensure_rust_pub_mod(_write, existing_root, "src/lib.rs", "console")
-        app_rs_path = existing_root / "src" / "app.rs"
-        if schedules and app_rs_path.is_file():
-            app_rs_txt = app_rs_path.read_text(encoding="utf-8")
-            if "register_generated_schedule" not in app_rs_txt and ".with_schedule(" not in app_rs_txt and "Application::configure()" in app_rs_txt:
-                patched_app = re.sub(
-                    r"(Application::configure\s*\(\s*\))",
-                    lambda m: m.group(1) + "\n        .with_schedule(|schedule, _| {\n            crate::console::generated::register_generated_schedule(schedule);\n        })",
-                    app_rs_txt,
-                    count=1,
-                )
-                if patched_app != app_rs_txt:
-                    _write("src/app.rs", patched_app)
+        if c_lines:
+            _write("src/console/generated.rs", "\n".join(c_lines) + "\n")
+            _ensure_rust_pub_mod(_write, existing_root, "src/console/mod.rs", "generated")
+            if (existing_root / "src" / "lib.rs").is_file():
+                _ensure_rust_pub_mod(_write, existing_root, "src/lib.rs", "console")
+            app_rs_path = existing_root / "src" / "app.rs"
+            if schedules and app_rs_path.is_file():
+                app_rs_txt = app_rs_path.read_text(encoding="utf-8")
+                if "register_generated_schedule" not in app_rs_txt and ".with_schedule(" not in app_rs_txt and "Application::configure()" in app_rs_txt:
+                    patched_app = re.sub(
+                        r"(Application::configure\s*\(\s*\))",
+                        lambda m: m.group(1) + "\n        .with_schedule(|schedule, _| {\n            crate::console::generated::register_generated_schedule(schedule);\n        })",
+                        app_rs_txt,
+                        count=1,
+                    )
+                    if patched_app != app_rs_txt:
+                        _write("src/app.rs", patched_app)
 
     if jobs:
         j_lines = ["use laravel::queue::{Queueable, job};", ""]
