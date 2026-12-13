@@ -137,6 +137,23 @@ CORE_FRAMEWORK_RULES: dict[str, dict[str, Any]] = {
         "summary": "Laravel Folio file-based page routing; convert page paths and route model bindings into explicit Go/Rust controller/template routes.",
         "fallback_strategies": ["Register explicit target routes mirroring resources/views/pages/* directory hierarchy."],
     },
+    "doctrine/dbal": {
+        "classification": "not_required",
+        "requires_developer_decision": False,
+        "recommended_tier": "existing_target_framework_capability",
+        "summary": "Legacy PHP schema-alteration dependency (`->change()` / `renameColumn()`); superseded by target SQL migrations.",
+        "fallback_strategies": ["Ensure all schema modifications from PHP migrations are preserved in generated target DDL migrations."],
+    },
+    "fruitcake/laravel-cors": {
+        "classification": "native_builtin",
+        "requires_developer_decision": False,
+        "recommended_tier": "existing_target_framework_capability",
+        "required_capabilities": ["http_cors_headers", "preflight_options_handling"],
+        "summary": "Legacy CORS middleware; handled natively by generated target CORS middleware matching `config/cors.php`.",
+        "go_builtin": {"package": "go.laravel.com", "purpose": "Native CORS middleware"},
+        "rust_builtin": {"package": "laravel-rust", "purpose": "Native CORS middleware"},
+        "fallback_strategies": ["Preserve `allowed_origins`, `supports_credentials`, and exposed headers in target CORS configuration."],
+    },
 }
 
 # Conventional PHP root namespaces derived from Composer package names when composer.lock

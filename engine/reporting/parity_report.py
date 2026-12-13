@@ -15,7 +15,7 @@ from typing import Any
 ENGINE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ENGINE_DIR / "checkpoint-manager"))
 
-from state_manager import ROLLBACK_CONTRACTS, _validate_evidence_artifact, check_source_drift, update_feature  # noqa: E402
+from state_manager import ROLLBACK_CONTRACTS, _validate_evidence_artifact, check_source_drift, check_target_drift, update_feature  # noqa: E402
 
 
 def _load_optional(path: Path) -> dict[str, Any] | None:
@@ -267,10 +267,16 @@ def build_compatibility_ledger(
             }
         )
 
+    eff_raw = audit_db.get("effective_schema") or {}
+    eff_table_map = (
+        eff_raw.get("tables")
+        if isinstance(eff_raw.get("tables"), dict)
+        else {k: v for k, v in eff_raw.items() if isinstance(v, dict) and not str(k).startswith("__")}
+    )
     src_tables = sorted(
         {
             *(audit_db.get("created_tables") or []),
-            *(((audit_db.get("effective_schema") or {}).get("tables") or {}).keys()),
+            *(eff_table_map or {}).keys(),
         }
     )
     missing_tables = set(db_cmp.get("missing_tables") or [])
@@ -321,7 +327,12 @@ def build_compatibility_ledger(
     queue_diff = by_feature.get("queues", []) + by_feature.get("queue", [])
     queue_diff_ok = bool(queue_diff) and _aggregate_contract_entries(queue_diff)[0] == "verified"
 
-    for j in audit_inv.get("job_details") or []:
+    job_items = list(audit_inv.get("job_details") or [])
+    known_job_files = {str(j.get("file")) for j in job_items if isinstance(j, dict) and j.get("file")}
+    for j_rel in audit_inv.get("jobs") or []:
+        if j_rel and str(j_rel) not in known_job_files:
+            job_items.append({"file": str(j_rel), "name": Path(str(j_rel)).stem})
+    for j in job_items:
         j_id = str(j.get("file") or j.get("name") or "job")
         q_ok = bool(obs.get("queue_work_subcommand_detected"))
         j_st = "verified" if (q_ok and (queue_diff_ok or queue_state_ok)) else ("partially_verified" if q_ok else "unverified")
@@ -575,6 +586,178 @@ def build_compatibility_ledger(
     }
 
 
+def _evaluate_target_drift_gate(
+    ws: Path,
+    mig: Path,
+    target_kind: str | None,
+    *,
+    allow_unscoped_fallback: bool = True,
+) -> str:
+    """Evaluate check_target_drift fail-closed for a specific target when fingerprinted."""
+    tk = str(target_kind or "").strip()
+    fp_file = (mig / f"target-fingerprint.{tk}.json") if tk else (mig / "target-fingerprint.json")
+    if not fp_file.is_file() and allow_unscoped_fallback:
+        fp_file = mig / "target-fingerprint.json"
+    if not fp_file.is_file():
+        return "unverified"
+    try:
+        drift_res = check_target_drift(ws, kind=tk or None, fail_closed=True)
+        return "failed" if drift_res.get("has_drift") else "verified"
+    except (OSError, json.JSONDecodeError, FileNotFoundError, ValueError):
+        return "failed"
+
+
+def _evaluate_database_parity_gate(mig: Path, target_kind: str | None) -> str:
+    db_cmp = _resolve_ver_json(mig, "database-parity.json", target_kind)
+    cat_info = (db_cmp or {}).get("catalog_inspection") or {}
+    cat_incomplete = bool(db_cmp) and cat_info.get("status") in ("partial", "fallback", "failed")
+    if cat_info.get("status") == "failed":
+        return "failed"
+    if cat_incomplete:
+        return "unverified"
+    if db_cmp and db_cmp.get("parity") is True and db_cmp.get("compatible", True):
+        return "verified"
+    if db_cmp and db_cmp.get("status") == "unverified":
+        return "unverified"
+    if db_cmp:
+        return "failed"
+    return "unverified"
+
+
+def _evaluate_rollback_rehearsal_gate(mig: Path, target_kind: str | None) -> str:
+    doc = (
+        _resolve_ver_json(mig, "rollback-rehearsal.json", target_kind)
+        or _resolve_ver_json(mig, "production-rollback.json", target_kind)
+        or _resolve_ver_json(mig, "coexist-rollback.json", target_kind)
+    )
+    if doc is None:
+        return "unverified"
+    st = str(doc.get("status") or "").lower()
+    if st in ("failed", "blocked") or doc.get("missing_callbacks") or doc.get("rollback_tested") is False:
+        return "failed"
+    if "coexistence_verified" in doc and doc.get("coexistence_verified") is False:
+        return "failed"
+    if st == "verified" and doc.get("rollback_tested", True):
+        return "verified"
+    if doc.get("coexistence_verified") is True:
+        return "verified"
+    if st == "unverified":
+        return "unverified"
+    return "unverified"
+
+
+def _evaluate_cutover_rehearsal_gate(mig: Path, target_kind: str | None) -> str:
+    doc = _resolve_ver_json(mig, "cutover-rehearsal.json", target_kind)
+    if doc is None:
+        return "unverified"
+    st = str(doc.get("status") or "").lower()
+    if st == "verified" and doc.get("cutover_ready") is not False:
+        return "verified"
+    if st in ("failed", "blocked") or doc.get("cutover_ready") is False:
+        return "failed"
+    return "unverified"
+
+
+def _evaluate_latency_budget_gate(mig: Path, target_kind: str | None) -> str:
+    doc = (
+        _resolve_ver_json(mig, "latency-query-gates.json", target_kind)
+        or _resolve_ver_json(mig, "performance-gates.json", target_kind)
+    )
+    if doc is None:
+        return "unverified"
+    st = str(doc.get("status") or "").lower()
+    if doc.get("passed") is True or st in ("verified", "passed"):
+        return "verified"
+    if doc.get("passed") is False or st in ("failed", "blocked"):
+        return "failed"
+    return "unverified"
+
+
+def _evaluate_route_mapping_gate(
+    mig: Path,
+    t_root: Path | None,
+    target_kind: str | None,
+    audit_inv: dict[str, Any] | None,
+) -> tuple[str, list[str], dict[str, Any]]:
+    """Evaluate route-mapping coverage, audited route completeness, and intentionally_removed_with_approval justification."""
+    blockers: list[str] = []
+    cands: list[Path] = []
+    if target_kind:
+        cands.append(mig / "generated" / str(target_kind) / "route-mapping.json")
+    if t_root is not None:
+        if target_kind:
+            cands.append(t_root.parent / ".laravel-migrate-generated" / str(target_kind) / "route-mapping.json")
+        cands.append(t_root / ".laravel-migrate-generated" / "route-mapping.json")
+    cands.extend([mig / "contracts" / "route-mapping.json", mig / "contracts" / "route-mappings.json"])
+
+    rm_doc: dict[str, Any] | None = None
+    for cand in cands:
+        rm_doc = _load_optional(cand)
+        if rm_doc is not None:
+            break
+
+    meta: dict[str, Any] = {
+        "route_mapping_present": rm_doc is not None,
+        "routes_implemented": 0,
+        "routes_total": 0,
+        "removed_with_approval_count": 0,
+        "unapproved_removals": [],
+        "missing_audited_routes": [],
+    }
+    if not rm_doc or not isinstance(rm_doc.get("routes"), list):
+        blockers.append(f"missing target route-mapping.json ({target_kind or 'default'})")
+        return "unverified", blockers, meta
+
+    rm_list = [r for r in rm_doc["routes"] if isinstance(r, dict)]
+    meta["routes_total"] = len(rm_list)
+    non_impl: list[str] = []
+    unapproved_rem: list[str] = []
+    impl_cnt = 0
+    rem_ok_cnt = 0
+    for r in rm_list:
+        rst = str(r.get("status") or "").lower()
+        lbl = f"{r.get('method')} {r.get('uri')} ({r.get('status')})"
+        if rst in ("implemented", "verified"):
+            impl_cnt += 1
+        elif rst == "intentionally_removed_with_approval":
+            has_just = bool(str(r.get("approved_by") or r.get("approver") or "").strip()) and bool(str(r.get("reason") or r.get("rationale") or "").strip())
+            if has_just:
+                rem_ok_cnt += 1
+            else:
+                unapproved_rem.append(lbl)
+                non_impl.append(lbl)
+        else:
+            non_impl.append(lbl)
+    meta["routes_implemented"] = impl_cnt + rem_ok_cnt
+    meta["removed_with_approval_count"] = rem_ok_cnt
+    meta["unapproved_removals"] = unapproved_rem
+
+    mapped_keys = {
+        (str(r.get("method") or "GET").upper(), "/" + str(r.get("uri") or "/").strip("/"))
+        for r in rm_list
+    }
+    audited_missing = [
+        f"{str(ar.get('method') or 'GET').upper()} /{str(ar.get('uri') or '/').strip('/')}"
+        for ar in ((audit_inv or {}).get("routes") or [])
+        if isinstance(ar, dict)
+        and (str(ar.get("method") or "GET").upper(), "/" + str(ar.get("uri") or "/").strip("/")) not in mapped_keys
+    ]
+    meta["missing_audited_routes"] = audited_missing
+
+    if unapproved_rem:
+        blockers.append(f"intentionally_removed_with_approval missing approved_by/reason: {unapproved_rem[:5]}")
+        return "partially_verified", blockers, meta
+    if non_impl:
+        blockers.append(f"unimplemented routes in target mapping: {non_impl[:5]}")
+        return "partially_verified", blockers, meta
+    if audited_missing:
+        blockers.append(f"audited routes missing from route-mapping.json: {audited_missing[:5]}")
+        return "partially_verified", blockers, meta
+    if rm_list:
+        return "verified", blockers, meta
+    return "unverified", blockers, meta
+
+
 def _compute_switch_readiness(
     ws: Path,
     mig: Path,
@@ -584,8 +767,9 @@ def _compute_switch_readiness(
     three_way: dict[str, Any] | None,
     component_statuses: dict[str, str],
     merged_boundaries: list[dict[str, Any]],
+    dual_target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate practical customer-identical PHP <-> Go <-> Rust switch readiness."""
+    """Evaluate fail-closed customer-identical PHP <-> Go <-> Rust switch readiness across all mandatory single/dual-target gates."""
     blockers: list[str] = []
     checks: dict[str, str] = {}
 
@@ -593,52 +777,9 @@ def _compute_switch_readiness(
     t_meta = (state.get("targets") or {}).get(active) if active else None
     t_root = Path(t_meta["path"]) if isinstance(t_meta, dict) and t_meta.get("path") else None
 
-    route_map_candidates: list[Path] = []
-    if active:
-        route_map_candidates.append(mig / "generated" / str(active) / "route-mapping.json")
-    if t_root is not None:
-        if active:
-            route_map_candidates.append(t_root.parent / ".laravel-migrate-generated" / str(active) / "route-mapping.json")
-        route_map_candidates.append(t_root / ".laravel-migrate-generated" / "route-mapping.json")
-    route_map_candidates.extend([mig / "contracts" / "route-mapping.json", mig / "contracts" / "route-mappings.json"])
-
-    route_map_doc: dict[str, Any] | None = None
-    for cand in route_map_candidates:
-        route_map_doc = _load_optional(cand)
-        if route_map_doc is not None:
-            break
-
-    if route_map_doc and isinstance(route_map_doc.get("routes"), list):
-        rm_list = route_map_doc["routes"]
-        non_impl = [
-            f"{r.get('method')} {r.get('uri')} ({r.get('status')})"
-            for r in rm_list
-            if str(r.get("status") or "").lower() not in ("implemented", "verified", "intentionally_removed_with_approval")
-        ]
-        mapped_keys = {
-            (str(r.get("method") or "GET").upper(), "/" + str(r.get("uri") or "/").strip("/"))
-            for r in rm_list
-            if isinstance(r, dict)
-        }
-        audited_missing = [
-            f"{str(ar.get('method') or 'GET').upper()} /{str(ar.get('uri') or '/').strip('/')}"
-            for ar in ((audit_inv or {}).get("routes") or [])
-            if isinstance(ar, dict)
-            and (str(ar.get("method") or "GET").upper(), "/" + str(ar.get("uri") or "/").strip("/")) not in mapped_keys
-        ]
-        if non_impl:
-            checks["route_crud_coverage"] = "partially_verified"
-            blockers.append(f"unimplemented routes in target mapping: {non_impl[:5]}")
-        elif audited_missing:
-            checks["route_crud_coverage"] = "partially_verified"
-            blockers.append(f"audited routes missing from route-mapping.json: {audited_missing[:5]}")
-        elif rm_list:
-            checks["route_crud_coverage"] = "verified"
-        else:
-            checks["route_crud_coverage"] = "unverified"
-    else:
-        checks["route_crud_coverage"] = "unverified"
-        blockers.append("missing target route-mapping.json")
+    route_st, route_blockers, _ = _evaluate_route_mapping_gate(mig, t_root, str(active) if active else None, audit_inv)
+    checks["route_crud_coverage"] = route_st
+    blockers.extend(route_blockers)
 
     hidden_models: list[dict[str, Any]] = []
     for hm in (audit_inv or {}).get("models") or []:
@@ -695,6 +836,8 @@ def _compute_switch_readiness(
             checks["model_hidden_redaction"] = "verified"
     elif hidden_models:
         checks["model_hidden_redaction"] = "unverified"
+    elif audit_inv is None:
+        checks["model_hidden_redaction"] = "unverified"
     else:
         checks["model_hidden_redaction"] = "verified"
 
@@ -727,22 +870,37 @@ def _compute_switch_readiness(
         if checks["three_way_runtime_parity"] != "verified":
             blockers.append("three-way or differential contract parity not yet verified")
 
-    if not (audit_inv or {}).get("state_compatibility"):
+    if audit_inv is None:
+        checks["state_compatibility"] = "unverified"
+        blockers.append("audit/inventory.json missing; state_compatibility cannot be verified")
+    elif not audit_inv.get("state_compatibility"):
         checks["state_compatibility"] = "verified"
     else:
         checks["state_compatibility"] = component_statuses.get("state_compatibility", "unverified")
-        if checks["state_compatibility"] in ("failed", "blocked"):
+        if checks["state_compatibility"] != "verified":
             blockers.append(f"state_compatibility gate is {checks['state_compatibility']}")
 
     checks["database_parity"] = component_statuses.get("database_parity", "unverified")
-    if checks["database_parity"] == "failed":
-        blockers.append("database_parity gate failed")
+    if checks["database_parity"] != "verified":
+        blockers.append(f"database_parity gate is {checks['database_parity']}")
 
-    for extra_gate in ("native_gates", "security_scan", "migration_history", "applied_migrations", "source_drift", "deployment_readiness", "compatibility_ledger"):
-        if extra_gate in component_statuses:
-            checks[extra_gate] = component_statuses[extra_gate]
-            if component_statuses[extra_gate] in ("failed", "blocked"):
-                blockers.append(f"{extra_gate} gate is {component_statuses[extra_gate]}")
+    for extra_gate in (
+        "native_gates",
+        "security_scan",
+        "migration_history",
+        "applied_migrations",
+        "source_drift",
+        "target_drift",
+        "rollback_rehearsal",
+        "cutover_rehearsal",
+        "latency_query_gates",
+        "deployment_readiness",
+        "compatibility_ledger",
+    ):
+        val = component_statuses.get(extra_gate, "unverified")
+        checks[extra_gate] = val
+        if val not in ("verified", "passed"):
+            blockers.append(f"{extra_gate} gate is {val}")
 
     cors_creds_req = bool(((audit_inv or {}).get("config_policies") or {}).get("cors_supports_credentials"))
     if cors_creds_req:
@@ -758,6 +916,20 @@ def _compute_switch_readiness(
             checks["cors_credential_safety"] = "verified"
         else:
             checks["cors_credential_safety"] = "unverified"
+
+    if dual_target and dual_target.get("both_targets_configured"):
+        checks["dual_target_parity"] = str(dual_target.get("dual_target_status") or "unverified")
+        if checks["dual_target_parity"] != "verified":
+            blockers.append(f"dual_target_parity gate is {checks['dual_target_parity']}")
+            for dk, d_info in (dual_target.get("targets") or {}).items():
+                for gk in ("native_gates", "security_scan", "database_parity", "state_compatibility", "target_drift", "rollback_rehearsal", "cutover_rehearsal", "latency_query_gates"):
+                    gst = str(d_info.get(gk) or "unverified")
+                    if gst not in ("verified", "passed"):
+                        blockers.append(f"{dk} target {gk} gate is {gst}")
+                if d_info.get("features_count", 0) > 0 and d_info.get("verified_features_count", 0) < d_info["features_count"]:
+                    blockers.append(f"{dk} target features verified {d_info['verified_features_count']}/{d_info['features_count']}")
+                if d_info.get("missing_audited_routes"):
+                    blockers.append(f"{dk} target missing audited routes: {d_info['missing_audited_routes'][:3]}")
 
     vals = set(checks.values())
     if "failed" in vals:
@@ -785,12 +957,13 @@ def _compute_dual_target_summary(
     state: dict[str, Any],
     three_way: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Summarize parallel PHP <-> Go <-> Rust readiness when migrating to both Go and Rust."""
+    """Summarize parallel PHP <-> Go <-> Rust readiness enforcing full feature, route, DB, drift, and rehearsal parity."""
     targets_cfg = state.get("targets") or {}
     approvals = state.get("plan_approvals") or {}
     legacy_approval = state.get("plan_approval") or {}
     features = state.get("features") or {}
     features_by_target = state.get("features_by_target") or {}
+    audit_inv = _load_optional(mig / "audit" / "inventory.json")
     per_target: dict[str, dict[str, Any]] = {}
 
     for kind in ("go", "rust"):
@@ -807,11 +980,7 @@ def _compute_dual_target_summary(
             app_rec = {}
         approved = bool(app_rec.get("approved") or app_rec.get("status") == "approved")
 
-        rm_doc = _load_optional(mig / "generated" / kind / "route-mapping.json")
-        if rm_doc is None and t_path is not None:
-            rm_doc = _load_optional(t_path.parent / ".laravel-migrate-generated" / kind / "route-mapping.json")
-        rm_routes = list(rm_doc.get("routes") or []) if isinstance(rm_doc, dict) else []
-        impl_routes = sum(1 for r in rm_routes if str(r.get("status") or "").lower() in ("implemented", "verified"))
+        rm_gate_st, _, rm_meta = _evaluate_route_mapping_gate(mig, t_path, kind, audit_inv)
 
         t_feats_map = features_by_target.get(kind) if isinstance(features_by_target.get(kind), dict) else None
         if t_feats_map:
@@ -821,16 +990,46 @@ def _compute_dual_target_summary(
         ver_feats = sum(1 for v in t_feats if v.get("status") == "verified")
         gates_doc = _resolve_ver_json(mig, "native-gates.json", kind) or {}
         sec_doc = _resolve_ver_json(mig, "security-scan.json", kind) or {}
+        sec_st = sec_doc.get("status") or ("verified" if sec_doc.get("passed") else ("failed" if sec_doc else "unverified"))
+        db_st = _evaluate_database_parity_gate(mig, kind)
+        state_ver_t = _resolve_ver_json(mig, "state-compatibility.json", kind)
+        if audit_inv is None:
+            state_st = "unverified"
+        elif not audit_inv.get("state_compatibility"):
+            state_st = "verified"
+        elif state_ver_t and isinstance(state_ver_t.get("boundaries"), dict):
+            b_vals = [str(v.get("verification_status") or "unverified") for v in state_ver_t["boundaries"].values() if isinstance(v, dict)]
+            state_st = "failed" if "failed" in b_vals else ("verified" if b_vals and all(b == "verified" for b in b_vals) else "unverified")
+        else:
+            state_st = "unverified"
+        drift_st = (
+            _evaluate_target_drift_gate(ws, mig, kind, allow_unscoped_fallback=(str(state.get("active_target") or "") == kind))
+            if configured
+            else "unverified"
+        )
+        rb_st = _evaluate_rollback_rehearsal_gate(mig, kind)
+        cut_st = _evaluate_cutover_rehearsal_gate(mig, kind)
+        lat_st = _evaluate_latency_budget_gate(mig, kind)
+
         per_target[kind] = {
             "configured": configured,
             "path": str(t_path) if t_path else None,
             "plan_present": plan_ok,
             "plan_approved": approved,
             "native_gates": gates_doc.get("overall_status") or "unverified",
-            "security_scan": sec_doc.get("status") or ("verified" if sec_doc.get("passed") else ("failed" if sec_doc else "unverified")),
-            "route_mapping_present": rm_doc is not None,
-            "routes_implemented": impl_routes,
-            "routes_total": len(rm_routes),
+            "security_scan": sec_st,
+            "database_parity": db_st,
+            "state_compatibility": state_st,
+            "target_drift": drift_st,
+            "rollback_rehearsal": rb_st,
+            "cutover_rehearsal": cut_st,
+            "latency_query_gates": lat_st,
+            "route_mapping_present": rm_meta["route_mapping_present"],
+            "route_mapping_status": rm_gate_st,
+            "routes_implemented": rm_meta["routes_implemented"],
+            "routes_total": rm_meta["routes_total"],
+            "missing_audited_routes": rm_meta["missing_audited_routes"],
+            "unapproved_removals": rm_meta["unapproved_removals"],
             "features_count": len(t_feats),
             "verified_features_count": ver_feats,
         }
@@ -841,9 +1040,11 @@ def _compute_dual_target_summary(
         and three_way.get("overall_status") == "verified"
         and (bool(three_way.get("handoff_verified", True)) if three_way.get("handoff_results") else True)
     )
+    gate_keys = ("native_gates", "security_scan", "database_parity", "state_compatibility", "target_drift", "rollback_rehearsal", "cutover_rehearsal", "latency_query_gates")
     any_target_failed = any(
-        per_target[k]["native_gates"] == "failed" or per_target[k]["security_scan"] == "failed"
+        per_target[k][gk] == "failed"
         for k in ("go", "rust")
+        for gk in gate_keys
     )
     if not both_configured:
         dual_status = "single_target_only"
@@ -851,18 +1052,10 @@ def _compute_dual_target_summary(
         dual_status = "failed"
     elif (
         tw_ok
-        and per_target["go"]["plan_approved"]
-        and per_target["rust"]["plan_approved"]
-        and per_target["go"]["native_gates"] in ("passed", "verified")
-        and per_target["rust"]["native_gates"] in ("passed", "verified")
-        and per_target["go"]["security_scan"] in ("verified", "passed")
-        and per_target["rust"]["security_scan"] in ("verified", "passed")
-        and (per_target["go"]["features_count"] == 0 or per_target["go"]["verified_features_count"] > 0)
-        and (per_target["rust"]["features_count"] == 0 or per_target["rust"]["verified_features_count"] > 0)
-        and per_target["go"]["route_mapping_present"]
-        and per_target["rust"]["route_mapping_present"]
-        and per_target["go"]["routes_implemented"] == per_target["go"]["routes_total"] > 0
-        and per_target["rust"]["routes_implemented"] == per_target["rust"]["routes_total"] > 0
+        and all(per_target[k]["plan_approved"] for k in ("go", "rust"))
+        and all(per_target[k][gk] in ("verified", "passed") for k in ("go", "rust") for gk in gate_keys)
+        and all(per_target[k]["features_count"] == 0 or per_target[k]["verified_features_count"] == per_target[k]["features_count"] for k in ("go", "rust"))
+        and all(per_target[k]["route_mapping_present"] and per_target[k]["route_mapping_status"] == "verified" for k in ("go", "rust"))
     ):
         dual_status = "verified"
     elif tw_ok or per_target["go"]["route_mapping_present"] or per_target["rust"]["route_mapping_present"]:
@@ -1195,6 +1388,10 @@ def build_parity_report(
         "state_compatibility": state_comp_status,
         "deployment_readiness": (dep or {}).get("status", "unverified"),
         "source_drift": source_drift_status,
+        "target_drift": _evaluate_target_drift_gate(ws, mig, active_target_str),
+        "rollback_rehearsal": _evaluate_rollback_rehearsal_gate(mig, active_target_str),
+        "cutover_rehearsal": _evaluate_cutover_rehearsal_gate(mig, active_target_str),
+        "latency_query_gates": _evaluate_latency_budget_gate(mig, active_target_str),
     }
     cutover_checks: dict[str, Any] = {
         "migration_history": component_statuses["migration_history"],
@@ -1202,6 +1399,10 @@ def build_parity_report(
         "state_compatibility": component_statuses["state_compatibility"],
         "security_scan": component_statuses["security_scan"],
         "source_drift": component_statuses["source_drift"],
+        "target_drift": component_statuses["target_drift"],
+        "rollback_rehearsal": component_statuses["rollback_rehearsal"],
+        "cutover_rehearsal": component_statuses["cutover_rehearsal"],
+        "latency_query_gates": component_statuses["latency_query_gates"],
     }
     if dep and isinstance(dep.get("observability"), dict):
         cutover_checks["observability"] = dep["observability"]
@@ -1225,6 +1426,9 @@ def build_parity_report(
     component_statuses["compatibility_ledger"] = ledger["summary"]["ledger_gate_status"]
     cutover_checks["compatibility_ledger"] = component_statuses["compatibility_ledger"]
 
+    dual_target = _compute_dual_target_summary(ws, mig, state, three_way)
+    ledger["summary"]["dual_target_status"] = dual_target["dual_target_status"]
+
     switch_readiness = _compute_switch_readiness(
         ws=ws,
         mig=mig,
@@ -1234,13 +1438,11 @@ def build_parity_report(
         three_way=three_way,
         component_statuses=component_statuses,
         merged_boundaries=merged_boundaries,
+        dual_target=dual_target,
     )
     cutover_checks["switch_readiness"] = switch_readiness["status"]
     ledger["summary"]["switch_readiness"] = switch_readiness["status"]
     ledger["summary"]["ready_to_switch"] = switch_readiness["ready_to_switch"]
-
-    dual_target = _compute_dual_target_summary(ws, mig, state, three_way)
-    ledger["summary"]["dual_target_status"] = dual_target["dual_target_status"]
     pkg_decision_audit = _audit_package_decisions(mig, state, active_target_str)
     if pkg_decision_audit.get("discovery_evidence_present"):
         cutover_checks["package_decisions"] = pkg_decision_audit["status"]

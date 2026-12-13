@@ -171,8 +171,26 @@ def extract_version_info(target_dir: Path, kind: str, workspace: Path | None = N
             parsed = tomllib.loads(cargo_text) if cargo_text.strip() else {}
             pkg = parsed.get("package") or {}
             ws_pkg = (parsed.get("workspace") or {}).get("package") or {}
-            edition = pkg.get("edition") or ws_pkg.get("edition")
-            msrv = pkg.get("rust-version") or ws_pkg.get("rust-version")
+            if not ws_pkg:
+                for anc in target_dir.parents:
+                    anc_cargo = anc / "Cargo.toml"
+                    if anc_cargo.is_file():
+                        try:
+                            anc_parsed = tomllib.loads(_read_text(anc_cargo))
+                            anc_ws = (anc_parsed.get("workspace") or {}).get("package")
+                            if isinstance(anc_ws, dict):
+                                ws_pkg = anc_ws
+                                break
+                        except tomllib.TOMLDecodeError:
+                            pass
+
+            def _resolve_cargo_pkg_field(val: Any, ws_key: str) -> Any:
+                if isinstance(val, dict) and val.get("workspace"):
+                    return ws_pkg.get(ws_key)
+                return val if val is not None else ws_pkg.get(ws_key)
+
+            edition = _resolve_cargo_pkg_field(pkg.get("edition"), "edition")
+            msrv = _resolve_cargo_pkg_field(pkg.get("rust-version"), "rust-version")
             dep_tables: list[dict[str, Any]] = []
             for key in ("dependencies", "dev-dependencies", "build-dependencies"):
                 if isinstance(parsed.get(key), dict):

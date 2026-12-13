@@ -237,6 +237,196 @@ class TestOfflineStreamingAndLegacyCorpus(unittest.TestCase):
             self.assertFalse(res_bad["parity"])
             self.assertEqual(res_bad["mismatches"][0]["pk"], ["t-3", 42])
 
+    def test_postgres_copy_mysql_packet_chunked_etl_write_freeze_and_squashed_schema_parity(self) -> None:
+        from unittest import mock
+
+        captured_pg_inputs: list[str] = []
+        captured_mysql_inputs: list[str] = []
+
+        def fake_which(cmd: str) -> str | None:
+            if cmd in ("psql", "mysql"):
+                return f"/usr/bin/{cmd}"
+            return None
+
+        def fake_sub_run(cmd, **kwargs):
+            inp = str(kwargs.get("input") or "")
+            if cmd and Path(cmd[0]).name == "psql":
+                captured_pg_inputs.append(inp)
+            elif cmd and Path(cmd[0]).name == "mysql" and "--help" not in cmd:
+                captured_mysql_inputs.append(inp)
+            return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+        rows = [
+            {
+                "id": 1,
+                "payload": {"k": "v\\path", "n": 1},
+                "raw_blob": {"__blob_base64__": "AQID/w=="},
+                "status": "active",
+                "note": "line1\nquote\"here",
+                "optional_tag": None,
+            },
+            {
+                "id": 2,
+                "payload": {"k": "second", "n": 2},
+                "raw_blob": b"\xde\xad\xbe\xef" * 1200,
+                "status": "pending",
+                "note": "plain",
+                "optional_tag": "ok",
+            },
+        ]
+        cols = ["id", "payload", "raw_blob", "status", "note", "optional_tag"]
+
+        with mock.patch.object(db_mod.shutil, "which", side_effect=fake_which), mock.patch.object(db_mod.subprocess, "run", side_effect=fake_sub_run):
+            pg_res = db_mod._execute_etl_target_batch(
+                "pgsql",
+                "postgres://localhost/db",
+                "audit_blobs",
+                ["id"],
+                cols,
+                rows,
+                None,
+                use_pg_copy=True,
+                disable_triggers=True,
+            )
+            self.assertEqual(pg_res["mode"], "pgsql_copy")
+            self.assertEqual(len(captured_pg_inputs), 1)
+            pg_sql = captured_pg_inputs[0]
+            self.assertIn("SET LOCAL session_replication_role = replica;", pg_sql)
+            self.assertIn("FROM STDIN WITH (FORMAT csv, NULL '__LM_SQL_NULL__'", pg_sql)
+            self.assertIn("ON CONFLICT (\"id\") DO UPDATE SET", pg_sql)
+            self.assertIn("__LM_SQL_NULL__", pg_sql)
+            self.assertIn('"\\\\x010203ff"', pg_sql)
+
+            my_res = db_mod._execute_etl_target_batch(
+                "mysql",
+                "mysql://root@localhost/db",
+                "audit_blobs",
+                ["id"],
+                cols,
+                rows,
+                None,
+                max_packet_bytes=4096,
+                disable_triggers=True,
+            )
+            self.assertEqual(my_res["mode"], "mysql_packet_chunked")
+            self.assertGreaterEqual(my_res["sub_batches"], 2)
+            self.assertGreaterEqual(len(captured_mysql_inputs), 2)
+            self.assertIn("SET FOREIGN_KEY_CHECKS = 0;", captured_mysql_inputs[0])
+            self.assertIn("SET FOREIGN_KEY_CHECKS = 1;", captured_mysql_inputs[0])
+            self.assertIn("X'010203ff'", captured_mysql_inputs[0])
+            self.assertIn("ON DUPLICATE KEY UPDATE", captured_mysql_inputs[0])
+
+        # Verify coordinated write-freeze barrier hooks + watermarks on stream_compare_tables & etl_sync_tables
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            src_db = ws / "src.sqlite"
+            dst_db = ws / "dst.sqlite"
+            c_src = sqlite3.connect(src_db)
+            c_src.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL)")
+            c_src.executemany("INSERT INTO items VALUES (?, ?)", [(1, "A"), (2, "B")])
+            c_src.commit()
+            c_src.close()
+
+            c_dst = sqlite3.connect(dst_db)
+            c_dst.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL)")
+            c_dst.commit()
+            c_dst.close()
+
+            phases: list[str] = []
+            barrier_calls: list[dict] = []
+
+            def freeze_hook(phase: str, info: dict) -> str:
+                phases.append(f"{phase}:{info['operation']}")
+                return "frozen_ok"
+
+            def barrier_hook(payload: dict) -> str:
+                barrier_calls.append(payload)
+                return "lsn_checked"
+
+            sync_res = db_mod.etl_sync_tables(
+                src_db,
+                dst_db,
+                ["items"],
+                source_driver="sqlite",
+                target_driver="sqlite",
+                write_freeze_hook=freeze_hook,
+                cutover_barrier_hook=barrier_hook,
+            )
+            self.assertEqual(sync_res["status"], "verified")
+            self.assertTrue(sync_res["write_freeze"]["acquired"])
+            self.assertTrue(sync_res["write_freeze"]["released"])
+            self.assertEqual(sync_res["write_freeze"]["cutover_barrier_result"], "lsn_checked")
+            self.assertIn("acquire:etl_sync_tables", phases)
+            self.assertIn("release:etl_sync_tables", phases)
+            self.assertEqual(barrier_calls[-1]["snapshot_watermarks"]["source"]["driver"], "sqlite")
+
+            cmp_res = db_mod.stream_compare_tables(
+                src_db,
+                dst_db,
+                ["items"],
+                driver="sqlite",
+                write_freeze_hook=freeze_hook,
+                cutover_barrier_hook=barrier_hook,
+            )
+            self.assertTrue(cmp_res["parity"])
+            self.assertTrue(cmp_res["write_freeze"]["acquired"])
+            self.assertTrue(cmp_res["write_freeze"]["released"])
+            self.assertIn("data_version", cmp_res["snapshot_watermarks"]["source"])
+            self.assertIn("data_version", cmp_res["snapshot_watermarks"]["target"])
+
+            # Verify squashed schema dump parsing and schema parity for pgsql & mysql DDL
+            squashed_pg = db_mod.parse_sql_ddl_schema(
+                'CREATE TABLE "ledgers" ("id" bigint PRIMARY KEY, "meta" jsonb NOT NULL, "state" varchar(32) NOT NULL);\n'
+                'CREATE TABLE "migrations" ("id" integer PRIMARY KEY, "migration" varchar(255) NOT NULL, "batch" integer NOT NULL);\n',
+                dialect="pgsql",
+            )
+            target_pg = db_mod.parse_sql_ddl_schema(
+                'CREATE TABLE "ledgers" ("id" bigint PRIMARY KEY, "meta" jsonb NOT NULL, "state" varchar(32) NOT NULL);\n'
+                'CREATE TABLE "migrations" ("id" integer PRIMARY KEY, "migration" varchar(255) NOT NULL, "batch" integer NOT NULL);\n',
+                dialect="pgsql",
+            )
+            self.assertIn("ledgers", squashed_pg)
+            self.assertIn("migrations", squashed_pg)
+            self.assertEqual(squashed_pg["ledgers"]["columns"]["meta"]["type"], "JSONB")
+            sch_cmp = db_mod.compare_schemas(squashed_pg, target_pg)
+            self.assertTrue(sch_cmp["compatible"], sch_cmp)
+
+            squashed_my = db_mod.parse_sql_ddl_schema(
+                "CREATE TABLE `ledgers` (`id` bigint PRIMARY KEY, `meta` json NOT NULL, `state` enum('open','closed') NOT NULL);",
+                dialect="mysql",
+            )
+            self.assertIn("ledgers", squashed_my)
+            self.assertIn("ENUM", squashed_my["ledgers"]["columns"]["state"]["type"])
+
+    def test_mysql_stream_session_exposes_send_helper_and_safe_watermark(self) -> None:
+        import io
+        from unittest.mock import patch
+
+        sess = db_mod._StreamSession("mysql://root:root@127.0.0.1:3306/app", "mysql")
+        self.assertTrue(callable(getattr(sess, "_mysql_send_until", None)))
+        self.assertTrue(callable(getattr(sess, "capture_sync_watermark", None)))
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO("|42\n__LM_WM_END__\n")
+                self.stderr = io.StringIO("")
+
+        fake_proc = _FakeProc()
+        sess._proc = fake_proc
+        sess.isolation_mode = "mysql_repeatable_read_consistent_snapshot"
+        with patch.object(
+            db_mod.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["mysql"], 1, stdout="", stderr="disabled"),
+        ):
+            wm = sess.capture_sync_watermark()
+        self.assertEqual(wm["driver"], "mysql")
+        self.assertEqual(wm["connection_id"], 42)
+        sent_sql = fake_proc.stdin.getvalue()
+        self.assertNotIn("SHOW BINARY LOG STATUS", sent_sql)
+        self.assertNotIn("SHOW MASTER STATUS", sent_sql)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -649,86 +649,207 @@ def _synthesize_sample_value(col_name: str, col_meta: dict[str, Any], rule_str: 
     return f"SYNTH-{col_name[:8].upper()}"
 
 
+def _spec_auth_profile(inventory: dict[str, Any], eff_tables: dict[str, Any]) -> dict[str, Any]:
+    """Resolve auth table, login field, PK column, and login/logout URIs from audit artifacts."""
+    cfg_p = inventory.get("config_policies") or {}
+    auth_cfg = cfg_p.get("auth_config") or {}
+    default_guard = str(auth_cfg.get("default_guard") or "web").strip()
+    guards = auth_cfg.get("guards") if isinstance(auth_cfg.get("guards"), dict) else {}
+    providers = auth_cfg.get("providers") if isinstance(auth_cfg.get("providers"), dict) else {}
+    prov_name = str((guards.get(default_guard) or {}).get("provider") or "users")
+    prov_meta = providers.get(prov_name) if isinstance(providers.get(prov_name), dict) else {}
+    auth_table = str((prov_meta or {}).get("table") or "users")
+    if auth_table not in eff_tables and isinstance(prov_meta, dict) and prov_meta.get("model"):
+        m_cls = str(prov_meta["model"]).strip().split("\\")[-1].lower()
+        for cand in (m_cls + "s", m_cls):
+            if cand in eff_tables:
+                auth_table = cand
+                break
+    t_meta = eff_tables.get(auth_table) if isinstance(eff_tables.get(auth_table), dict) else {}
+    cols = (t_meta or {}).get("columns") or {}
+    pk_col = str(((t_meta or {}).get("primary_key") or ["id"])[0] or "id")
+    login_col = "email" if ("email" in cols or not cols) else next(
+        (c for c in ("username", "login", "phone", "email") if c in cols),
+        "email",
+    )
+    login_uri = "/api/login"
+    logout_uri = "/api/logout"
+    for rt in inventory.get("routes") or []:
+        if not isinstance(rt, dict):
+            continue
+        r_m = str(rt.get("method") or "GET").upper()
+        r_u = "/" + str(rt.get("uri") or "").strip("/")
+        if r_m == "POST" and r_u.endswith("/login") and "/api" in r_u:
+            login_uri = r_u
+        elif r_m == "POST" and r_u.endswith("/logout") and "/api" in r_u:
+            logout_uri = r_u
+    return {
+        "auth_table": auth_table,
+        "pk_col": pk_col,
+        "login_col": login_col,
+        "login_uri": login_uri,
+        "logout_uri": logout_uri,
+    }
+
+
+def _resolve_exact_route_table(
+    rt: dict[str, Any],
+    eff_tables: dict[str, Any],
+    table_by_model: dict[str, str],
+    table_by_controller: dict[str, str],
+) -> str | None:
+    """Resolve an exact table from a route's controller/model metadata or exact URI segment (no loose substring matches)."""
+    ctrl_raw = str(rt.get("controller") or rt.get("action") or "")
+    if ctrl_raw:
+        ctrl_cls = ctrl_raw.split("@", 1)[0].strip().split("\\")[-1].lower()
+        if ctrl_cls in table_by_controller:
+            return table_by_controller[ctrl_cls]
+        stem = re.sub(r"(controller|resource)$", "", ctrl_cls)
+        if stem in table_by_model:
+            return table_by_model[stem]
+        for cand in (stem, stem + "s", stem + "es"):
+            if cand in eff_tables:
+                return cand
+    uri_segs = [s.lower() for s in str(rt.get("uri") or "").strip("/").split("/") if s and not s.startswith("{")]
+    for seg in reversed(uri_segs):
+        if seg in ("api", "v1", "v2"):
+            continue
+        if seg in eff_tables:
+            return seg
+        if seg in table_by_model:
+            return table_by_model[seg]
+    return None
+
+
 def generate_three_way_spec_from_audit(
     audit_dir: Path,
     output_path: Path | None = None,
 ) -> dict[str, Any]:
-    """M77: Synthesize a runnable PHP <-> Go <-> Rust 3-way parity & handoff spec from audit artifacts."""
+    """M77/M129: Synthesize a complete PHP <-> Go <-> Rust 3-way parity, session/CSRF, RBAC/Policy, storage, and webhook spec from audit artifacts."""
     a_root = Path(audit_dir).resolve()
     inventory = json.loads((a_root / "inventory.json").read_text(encoding="utf-8"))
     db_info = json.loads((a_root / "database.json").read_text(encoding="utf-8"))
 
     hidden_by_table: dict[str, list[str]] = {}
-    for m_rel, md in (inventory.get("model_details") or {}).items():
-        if isinstance(md, dict) and md.get("hidden"):
-            key = str(md.get("table") or Path(str(m_rel)).stem.lower())
-            hidden_by_table[key] = [str(c) for c in md["hidden"]]
-
+    route_key_by_table: dict[str, str] = {}
+    table_by_model: dict[str, str] = {}
+    table_by_controller: dict[str, str] = {}
     eff_tables = (db_info.get("effective_schema") or {}).get("tables") or db_info.get("effective_schema") or {}
+    for tbl_k, tmeta in eff_tables.items():
+        if isinstance(tmeta, dict) and tmeta.get("primary_key"):
+            route_key_by_table[str(tbl_k)] = str(tmeta["primary_key"][0])
+        sing = str(tbl_k).rstrip("s").lower()
+        table_by_model[sing] = str(tbl_k)
+        table_by_controller[f"{sing}controller"] = str(tbl_k)
+
+    for m_rel, md in (inventory.get("model_details") or {}).items():
+        if not isinstance(md, dict):
+            continue
+        cls_name = str(md.get("class") or Path(str(m_rel)).stem).strip()
+        tbl_name = str(md.get("table") or (cls_name.lower() + "s"))
+        table_by_model[cls_name.lower()] = tbl_name
+        table_by_controller[f"{cls_name.lower()}controller"] = tbl_name
+        if md.get("hidden"):
+            hidden_by_table[tbl_name] = [str(c) for c in md["hidden"]]
+        if md.get("route_key_name"):
+            route_key_by_table[tbl_name] = str(md["route_key_name"])
+        elif md.get("primary_key") and tbl_name not in route_key_by_table:
+            route_key_by_table[tbl_name] = str(md["primary_key"])
+
+    policy_tables: set[str] = set()
+    for pol in inventory.get("policies") or []:
+        if isinstance(pol, dict):
+            p_cls = str(pol.get("model") or pol.get("class") or "")
+            p_stem = re.sub(r"policy$", "", p_cls.strip().split("\\")[-1].lower())
+            if p_stem in table_by_model:
+                policy_tables.add(table_by_model[p_stem])
+
+    auth_prof = _spec_auth_profile(inventory, eff_tables)
     requests: list[dict[str, Any]] = [
         {"name": "health_parity", "method": "GET", "uri": "/api/health", "expected_status": 200},
     ]
-    seen_req: set[tuple[str, str, int]] = {("GET", "/api/health", 200)}
+    seen_req: set[tuple[str, str, str]] = {("GET", "/api/health", "200")}
     handoff_steps: list[dict[str, Any]] = []
+
+    def _add_req(item: dict[str, Any]) -> None:
+        st_k = ",".join(str(x) for x in item["expected_status"]) if isinstance(item.get("expected_status"), list) else str(item.get("expected_status"))
+        k = (str(item.get("method") or "GET").upper(), str(item.get("uri") or "/"), f"{item.get('name')}:{st_k}")
+        if k not in seen_req:
+            seen_req.add(k)
+            requests.append(item)
+
+    dc = inventory.get("data_compatibility") or {}
+    sanctum_detected = bool((dc.get("auth_tokens") or {}).get("sanctum_detected"))
+    has_web_mutating = any(
+        isinstance(rt, dict)
+        and str(rt.get("method") or "GET").upper() in ("POST", "PUT", "PATCH", "DELETE")
+        and not str(rt.get("uri") or "").strip("/").startswith("api/")
+        and "webhook" not in str(rt.get("uri") or "").lower()
+        for rt in (inventory.get("routes") or [])
+    )
+    if sanctum_detected or has_web_mutating:
+        _add_req(
+            {
+                "name": "session_csrf_cookie_parity",
+                "method": "GET",
+                "uri": "/sanctum/csrf-cookie",
+                "expected_status": [200, 204],
+                "expect_cookies": ["XSRF-TOKEN"],
+            }
+        )
 
     for rt in inventory.get("routes") or []:
         if not isinstance(rt, dict):
             continue
         method = str(rt.get("method") or "GET").upper()
-        uri = str(rt.get("uri") or "/")
+        uri = "/" + str(rt.get("uri") or "/").strip("/") if str(rt.get("uri") or "/").strip("/") else "/"
         mws = [str(m).lower() for m in (rt.get("middleware") or [])]
-        is_auth = any("sanctum" in m or m == "auth" or m.startswith("auth:") for m in mws)
+        is_verified = any(m == "verified" or m.startswith("verified:") for m in mws)
+        rbac_rules = [m for m in mws if m.startswith(("role:", "permission:", "role_or_permission:", "can:", "ability:", "abilities:"))]
+        is_auth = any("sanctum" in m or m == "auth" or m.startswith("auth:") for m in mws) or is_verified or bool(rbac_rules)
         is_inertia = bool(rt.get("inertia_component"))
 
-        forbid_cols: list[str] = []
-        for tbl_k, h_cols in hidden_by_table.items():
-            if tbl_k in uri.lower() or tbl_k.rstrip("s") in uri.lower():
-                forbid_cols.extend(h_cols)
-        forbid_cols = sorted(set(forbid_cols))
+        matched_tbl = _resolve_exact_route_table(rt, eff_tables, table_by_model, table_by_controller)
+        forbid_cols = sorted(set(hidden_by_table.get(matched_tbl or "", [])))
+        sample_id = "1"
+        if matched_tbl and route_key_by_table.get(matched_tbl) in ("uuid", "slug"):
+            sample_id = "11111111-1111-4111-8111-111111111111" if route_key_by_table[matched_tbl] == "uuid" else "sample-slug"
 
         if rt.get("route_kind") == "redirect" and rt.get("redirect_to") is not None:
             red_status = int(rt.get("status_code") or 302)
-            key = ("GET", uri, red_status)
-            if key not in seen_req:
-                seen_req.add(key)
-                requests.append(
-                    {
-                        "name": f"redirect_{_slug_feature(uri)}",
-                        "method": "GET",
-                        "uri": uri,
-                        "expected_status": red_status,
-                    }
-                )
-        elif is_auth and method == "GET" and "{" not in uri:
-            key = (method, uri, 401)
-            if key not in seen_req:
-                seen_req.add(key)
-                requests.append(
-                    {
-                        "name": f"unauth_{_slug_feature(uri)}_401",
-                        "method": method,
-                        "uri": uri,
-                        "headers": {"Accept": "application/json"},
-                        "expected_status": 401,
-                    }
-                )
-            auth_key = (method, uri, 200)
-            if auth_key not in seen_req:
-                seen_req.add(auth_key)
-                auth_item: dict[str, Any] = {
-                    "name": f"auth_{_slug_feature(uri)}_200",
+            _add_req(
+                {
+                    "name": f"redirect_{_slug_feature(uri)}",
                     "method": "GET",
                     "uri": uri,
-                    "headers": {"Accept": "application/json", "Authorization": "Bearer {{TEST_AUTH_TOKEN}}"},
-                    "volatile_fields": ["created_at", "updated_at", "deleted_at", "version"],
-                    "expected_status": 200,
+                    "expected_status": red_status,
                 }
-                if forbid_cols:
-                    auth_item["forbid_fields"] = forbid_cols
-                requests.append(auth_item)
-            if not uri.startswith("/api") and (method, uri, 302) not in seen_req:
-                seen_req.add((method, uri, 302))
-                requests.append(
+            )
+            continue
+
+        if is_auth and method == "GET" and "{" not in uri:
+            _add_req(
+                {
+                    "name": f"unauth_{_slug_feature(uri)}_401",
+                    "method": method,
+                    "uri": uri,
+                    "headers": {"Accept": "application/json"},
+                    "expected_status": 401,
+                }
+            )
+            auth_item: dict[str, Any] = {
+                "name": f"auth_{_slug_feature(uri)}_200",
+                "method": "GET",
+                "uri": uri,
+                "headers": {"X-Inertia": "true", "Authorization": "Bearer {{TEST_AUTH_TOKEN}}"} if is_inertia else {"Accept": "application/json", "Authorization": "Bearer {{TEST_AUTH_TOKEN}}"},
+                "volatile_fields": ["created_at", "updated_at", "deleted_at", "version"],
+                "expected_status": 200,
+            }
+            if forbid_cols:
+                auth_item["forbid_fields"] = forbid_cols
+            _add_req(auth_item)
+            if not uri.startswith("/api"):
+                _add_req(
                     {
                         "name": f"unauth_web_redirect_{_slug_feature(uri)}_302",
                         "method": method,
@@ -738,57 +859,114 @@ def generate_three_way_spec_from_audit(
                     }
                 )
         elif method == "GET" and "{" not in uri and uri not in ("/up", "/health", "/api/health"):
-            key = (method, uri, 200)
-            if key not in seen_req:
-                seen_req.add(key)
-                req_item: dict[str, Any] = {
-                    "name": f"get_{_slug_feature(uri)}",
-                    "method": "GET",
-                    "uri": uri,
-                    "headers": {"X-Inertia": "true"} if is_inertia else {"Accept": "application/json"},
-                    "volatile_fields": ["created_at", "updated_at", "deleted_at", "version"],
-                    "expected_status": 200,
-                }
-                if forbid_cols:
-                    req_item["forbid_fields"] = forbid_cols
-                requests.append(req_item)
+            req_item: dict[str, Any] = {
+                "name": f"get_{_slug_feature(uri)}",
+                "method": "GET",
+                "uri": uri,
+                "headers": {"X-Inertia": "true"} if is_inertia else {"Accept": "application/json"},
+                "volatile_fields": ["created_at", "updated_at", "deleted_at", "version"],
+                "expected_status": 200,
+            }
+            if forbid_cols:
+                req_item["forbid_fields"] = forbid_cols
+            _add_req(req_item)
         elif method == "GET" and "{" in uri:
             missing_uri = re.sub(r"\{[^}]+\}", "999999999", uri)
-            key = ("GET", missing_uri, 404)
-            if key not in seen_req:
-                seen_req.add(key)
-                hdrs_404 = {"Accept": "application/json"}
-                if is_auth:
-                    hdrs_404["Authorization"] = "Bearer {{TEST_AUTH_TOKEN}}"
-                requests.append(
-                    {
-                        "name": f"missing_{_slug_feature(uri)}_404",
-                        "method": "GET",
-                        "uri": missing_uri,
-                        "headers": hdrs_404,
-                        "expected_status": 404,
-                    }
-                )
+            hdrs_404 = {"Accept": "application/json"}
+            if is_auth:
+                hdrs_404["Authorization"] = "Bearer {{TEST_AUTH_TOKEN}}"
+            _add_req(
+                {
+                    "name": f"missing_{_slug_feature(uri)}_404",
+                    "method": "GET",
+                    "uri": missing_uri,
+                    "headers": hdrs_404,
+                    "expected_status": 404,
+                }
+            )
         elif method == "POST" and not is_auth and "{" not in uri and "webhook" not in uri.lower() and "login" not in uri.lower():
-            key = ("POST", uri, 422)
-            if key not in seen_req:
-                seen_req.add(key)
-                requests.append(
-                    {
-                        "name": f"invalid_{_slug_feature(uri)}_422",
-                        "method": "POST",
-                        "uri": uri,
-                        "headers": {"Accept": "application/json"},
-                        "json_body": {},
-                        "expected_status": 422,
-                    }
-                )
+            _add_req(
+                {
+                    "name": f"invalid_{_slug_feature(uri)}_422",
+                    "method": "POST",
+                    "uri": uri,
+                    "headers": {"Accept": "application/json"},
+                    "json_body": {},
+                    "expected_status": 422,
+                }
+            )
 
-    # Synthesize a sample cross-backend handoff sequence for resource tables (including nested routes)
+        target_probe_uri = re.sub(r"\{[^}]+\}", sample_id, uri)
+        if is_verified:
+            _add_req(
+                {
+                    "name": f"unverified_{_slug_feature(uri)}_{method.lower()}_403",
+                    "method": method if method in ("GET", "POST", "PUT", "PATCH", "DELETE") else "GET",
+                    "uri": target_probe_uri,
+                    "headers": {"Accept": "application/json", "Authorization": "Bearer {{TEST_UNVERIFIED_TOKEN}}"},
+                    "expected_status": [403, 409],
+                }
+            )
+        if rbac_rules or (matched_tbl and matched_tbl in policy_tables and method in ("GET", "POST", "PUT", "PATCH", "DELETE") and "{" in uri):
+            _add_req(
+                {
+                    "name": f"forbidden_policy_rbac_{_slug_feature(uri)}_{method.lower()}_403",
+                    "method": method if method in ("GET", "POST", "PUT", "PATCH", "DELETE") else "GET",
+                    "uri": target_probe_uri,
+                    "headers": {"Accept": "application/json", "Authorization": "Bearer {{TEST_NON_OWNER_TOKEN}}"},
+                    "expected_status": 403,
+                }
+            )
+
+    # Signed storage URL expiry rejection + upload/filename safety probes
+    storage_meta = (inventory.get("filesystems") or {}) if isinstance(inventory.get("filesystems"), dict) else {}
+    has_storage = bool(storage_meta.get("disks") or (dc.get("auth_tokens") or {}).get("signed_url_files"))
+    if has_storage:
+        _add_req(
+            {
+                "name": "storage_expired_signature_403",
+                "method": "GET",
+                "uri": "/storage/download/folder/report..v2.pdf?expires=1&signature=tampered",
+                "headers": {"Accept": "application/json"},
+                "expected_status": 403,
+            }
+        )
+        _add_req(
+            {
+                "name": "storage_presign_dotted_nested_200",
+                "method": "GET",
+                "uri": "/storage/presign/folder/report..v2.pdf",
+                "headers": {"Accept": "application/json"},
+                "expected_status": [200, 404],
+            }
+        )
+
+    # Webhook signature rejection + idempotent replay probes
+    for wh_idx, wh in enumerate((inventory.get("webhooks") or {}).get("inbound_routes") or [], start=1):
+        if not isinstance(wh, dict) or not wh.get("uri"):
+            continue
+        wh_uri = "/" + str(wh["uri"]).strip("/")
+        prov = str(wh.get("provider") or "generic").lower()
+        sig_hdr = (
+            "Stripe-Signature"
+            if prov == "stripe"
+            else ("X-Shopify-Hmac-Sha256" if prov == "shopify" else ("svix-signature" if prov == "svix" else ("X-Slack-Signature" if prov == "slack" else "X-Webhook-Signature")))
+        )
+        _add_req(
+            {
+                "name": f"webhook_{wh_idx}_bad_sig_rejected",
+                "method": "POST",
+                "uri": wh_uri,
+                "headers": {"Accept": "application/json", sig_hdr: "invalid-signature"},
+                "json_body": {"id": f"evt_bad_{wh_idx}", "type": "test.event"},
+                "expected_status": [400, 401, 403],
+            }
+        )
+
+    # Synthesize cross-backend handoff sequence using exact controller/table bindings and resolved auth/PK fields
     req_rules_map = inventory.get("request_rules") or {}
-    sanctum_detected = bool(((inventory.get("data_compatibility") or {}).get("auth_tokens") or {}).get("sanctum_detected"))
     for tbl, tmeta in sorted(eff_tables.items()):
-        if tbl in ("users", "migrations", "personal_access_tokens", "sessions", "jobs", "failed_jobs", "cache"):
+        if tbl in ("users", "admins", "migrations", "personal_access_tokens", "sessions", "jobs", "failed_jobs", "cache", "webhook_events"):
             continue
         post_route = next(
             (
@@ -796,7 +974,7 @@ def generate_three_way_spec_from_audit(
                 for r in (inventory.get("routes") or [])
                 if isinstance(r, dict)
                 and str(r.get("method", "")).upper() == "POST"
-                and (str(r.get("uri", "")).strip("/").split("/")[-1:] == [tbl])
+                and _resolve_exact_route_table(r, eff_tables, table_by_model, table_by_controller) == tbl
             ),
             None,
         )
@@ -809,9 +987,15 @@ def generate_three_way_spec_from_audit(
         cols = (tmeta.get("columns") or {}) if isinstance(tmeta, dict) else {}
         pk_set = set(tmeta.get("primary_key") or ["id"])
         tbl_rules: dict[str, str] = {}
-        singular_tbl = tbl.rstrip("s")
+        sing_norm = re.sub(r"[^a-z0-9]+", "", tbl.rstrip("s").lower())
+        tbl_norm = re.sub(r"[^a-z0-9]+", "", tbl.lower())
         for req_rel, r_dict in req_rules_map.items():
-            if isinstance(r_dict, dict) and singular_tbl in str(req_rel).lower():
+            if not isinstance(r_dict, dict):
+                continue
+            req_stem = re.sub(r"^(store|update|create|patch)", "", Path(str(req_rel)).stem.lower())
+            req_stem = re.sub(r"request$", "", req_stem)
+            req_norm = re.sub(r"[^a-z0-9]+", "", req_stem)
+            if req_norm in (sing_norm, tbl_norm):
                 for rk, rv in r_dict.items():
                     tbl_rules[str(rk)] = str(rv)
         sample_body: dict[str, Any] = {}
@@ -828,21 +1012,30 @@ def generate_three_way_spec_from_audit(
                     sample_body[f"{cn}_confirmation"] = val
         if sample_body:
             forbid_c = hidden_by_table.get(tbl, [])
+            capture_key = route_key_by_table.get(tbl) or str((tmeta.get("primary_key") or ["id"])[0])
             if sanctum_detected and requires_auth_post and not any(s.get("name") == "login_on_php" for s in handoff_steps):
+                login_col = auth_prof["login_col"]
+                login_body: dict[str, Any] = {
+                    login_col: "{{TEST_AUTH_LOGIN}}" if login_col != "email" else "{{TEST_AUTH_EMAIL}}",
+                    "password": "{{TEST_AUTH_PASSWORD}}",
+                    "device_name": "parity-probe",
+                }
+                if login_col != "email":
+                    login_body["email"] = "{{TEST_AUTH_EMAIL}}"
                 handoff_steps.append(
                     {
                         "name": "login_on_php",
                         "backend": "php",
                         "method": "POST",
-                        "uri": "/api/login",
-                        "json_body": {"email": "{{TEST_AUTH_EMAIL}}", "password": "{{TEST_AUTH_PASSWORD}}", "device_name": "parity-probe"},
+                        "uri": auth_prof["login_uri"],
+                        "json_body": login_body,
                         "expected_status": 200,
                         "capture_token_from_json": "token",
                     }
                 )
             handoff_steps.extend(
                 [
-                    {"name": f"create_{tbl}_on_php", "backend": "php", "method": "POST", "uri": api_base, "json_body": sample_body, "expected_status": 201, "capture_id_from_json": "id", **({"forbid_fields": forbid_c} if forbid_c else {})},
+                    {"name": f"create_{tbl}_on_php", "backend": "php", "method": "POST", "uri": api_base, "json_body": sample_body, "expected_status": 201, "capture_id_from_json": capture_key, **({"forbid_fields": forbid_c} if forbid_c else {})},
                     {"name": f"read_{tbl}_on_go", "backend": "go", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 200, **({"forbid_fields": forbid_c} if forbid_c else {})},
                     {"name": f"read_{tbl}_on_rust", "backend": "rust", "method": "GET", "uri": f"{api_base}/{{id}}", "expected_status": 200, **({"forbid_fields": forbid_c} if forbid_c else {})},
                     {"name": f"update_{tbl}_on_go", "backend": "go", "method": "PATCH", "uri": f"{api_base}/{{id}}", "json_body": sample_body, "expected_status": 200, **({"forbid_fields": forbid_c} if forbid_c else {})},
@@ -852,10 +1045,10 @@ def generate_three_way_spec_from_audit(
                 ]
             )
     if handoff_steps and any(s.get("name") == "login_on_php" for s in handoff_steps):
-        first_auth_base = next((s["uri"] for s in handoff_steps if s.get("method") == "POST" and s.get("uri") != "/api/login"), "/api")
+        first_auth_base = next((s["uri"] for s in handoff_steps if s.get("method") == "POST" and s.get("uri") != auth_prof["login_uri"]), "/api")
         handoff_steps.extend(
             [
-                {"name": "logout_on_rust", "backend": "rust", "method": "POST", "uri": "/api/logout", "expected_status": 200, "clear_bearer": True},
+                {"name": "logout_on_rust", "backend": "rust", "method": "POST", "uri": auth_prof["logout_uri"], "expected_status": 200, "clear_bearer": True},
                 {"name": "confirm_unauth_on_go", "backend": "go", "method": "GET", "uri": first_auth_base, "expected_status": 401},
             ]
         )
@@ -863,6 +1056,7 @@ def generate_three_way_spec_from_audit(
     spec = {
         "schema_version": 1,
         "generated_from": str(a_root),
+        "auth_profile": auth_prof,
         "requests": requests,
         "handoff_steps": handoff_steps,
     }

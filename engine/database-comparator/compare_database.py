@@ -6,9 +6,11 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -19,8 +21,9 @@ import subprocess
 import sys
 import unicodedata
 import urllib.parse
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 DEFAULT_VOLATILE_COLS: tuple[str, ...] = ()
@@ -3970,6 +3973,19 @@ def _decode_blob_value(val: Any) -> bytes | None:
     return None
 
 
+def _stream_quote_str(s: str, dialect: str = "pgsql") -> str:
+    if dialect == "mysql":
+        escaped = (
+            s.replace("\\", "\\\\")
+            .replace("\0", "\\0")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+            .replace("'", "\\'")
+        )
+        return f"'{escaped}'"
+    return "'" + s.replace("'", "''") + "'"
+
+
 def _stream_sql_literal(val: Any, dialect: str = "pgsql") -> str:
     if val is None:
         return "NULL"
@@ -3993,8 +4009,8 @@ def _stream_sql_literal(val: Any, dialect: str = "pgsql") -> str:
         return repr(val)
     if isinstance(val, (dict, list)):
         encoded = json.dumps(val, ensure_ascii=False, sort_keys=True)
-        return "'" + encoded.replace("'", "''") + "'"
-    return "'" + str(val).replace("'", "''") + "'"
+        return _stream_quote_str(encoded, dialect=dialect)
+    return _stream_quote_str(str(val), dialect=dialect)
 
 
 def _stream_keyset_predicate(
@@ -4161,6 +4177,74 @@ class _StreamSession:
                 return lines
             if stripped:
                 lines.append(stripped)
+
+    def capture_sync_watermark(self) -> dict[str, Any]:
+        """Capture dialect-native consistent snapshot position without risking errors on the active stream pipe."""
+        if self.driver in STREAMING_DRIVER_REGISTRY:
+            fn = getattr(self, "capture_watermark", None)
+            if callable(fn):
+                return dict(fn())
+            return {"driver": self.driver, "isolation_mode": self.isolation_mode}
+        if self.driver == "sqlite":
+            assert self._sqlite_conn is not None
+            dv_row = self._sqlite_conn.execute("PRAGMA data_version;").fetchone()
+            return {
+                "driver": "sqlite",
+                "isolation_mode": self.isolation_mode,
+                "data_version": int(dv_row[0]) if dv_row else None,
+            }
+        if self.driver == "pgsql":
+            info: dict[str, Any] = {"driver": "pgsql", "isolation_mode": self.isolation_mode}
+            try:
+                out = self._psql_send_until(
+                    "SELECT COALESCE(txid_current_snapshot()::text, '');\n\\echo __LM_WM_END__\n",
+                    "__LM_WM_END__",
+                )
+                info["txid_snapshot"] = (out[0].strip() if out else "") or None
+            except Exception as exc:
+                info["watermark_error"] = str(exc)
+            psql_bin = shutil.which("psql")
+            if psql_bin:
+                lsn_proc = subprocess.run(
+                    [psql_bin, str(self.conn_or_dsn), "-X", "-t", "-A", "-c", "SELECT COALESCE(pg_current_wal_lsn()::text, '');"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if lsn_proc.returncode == 0:
+                    info["wal_lsn"] = (lsn_proc.stdout or "").strip() or None
+            return info
+        if self.driver == "mysql":
+            info = {"driver": "mysql", "isolation_mode": self.isolation_mode}
+            try:
+                g_out = self._mysql_send_until(
+                    "SELECT CONCAT(COALESCE(@@global.gtid_executed, ''), '|', COALESCE(CONNECTION_ID(), 0));\n"
+                    "SELECT '__LM_WM_END__';\n",
+                    "__LM_WM_END__",
+                )
+                if g_out:
+                    gtid, conn_id = (g_out[0].split("|", 1) + [""])[:2]
+                    info["gtid_executed"] = gtid or None
+                    info["connection_id"] = int(conn_id) if conn_id.isdigit() else None
+            except Exception as exc:
+                info["gtid_error"] = str(exc)
+            if shutil.which("mysql"):
+                m_args, _, _, m_env = _mysql_cli_conn(str(self.conn_or_dsn))
+                for stmt in ("SHOW BINARY LOG STATUS;", "SHOW MASTER STATUS;"):
+                    b_proc = subprocess.run(
+                        ["mysql", "--batch", "-N", *m_args, "-e", stmt],
+                        env=m_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if b_proc.returncode == 0 and (b_proc.stdout or "").strip():
+                        parts = b_proc.stdout.strip().splitlines()[0].split("\t")
+                        info["binlog_file"] = parts[0] if len(parts) > 0 and parts[0] else None
+                        info["binlog_position"] = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+                        break
+            return info
+        return {"driver": self.driver, "isolation_mode": self.isolation_mode}
 
     def fetch_chunk(
         self,
@@ -4412,6 +4496,89 @@ def _resolve_schema_table_hints(
     return bcols, ci_cols, nn_cols, pks
 
 
+@contextmanager
+def _coordinated_write_freeze(
+    hook: Any | None,
+    meta: dict[str, Any],
+) -> Any:
+    """Coordinate an optional source/target write-freeze barrier around snapshot acquisition."""
+    if hook is None:
+        yield {"enabled": False, "acquired": False, "released": True}
+        return
+
+    state: dict[str, Any] = {"enabled": True, "acquired": False, "released": False}
+    ctx_obj = None
+    two_arg = False
+    if hasattr(hook, "__enter__") and hasattr(hook, "__exit__"):
+        ctx_obj = hook
+    elif callable(hook):
+        try:
+            sig = inspect.signature(hook)
+            pos_params = [
+                p for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            two_arg = len(pos_params) >= 2
+        except (TypeError, ValueError):
+            two_arg = False
+        res = hook("acquire", dict(meta)) if two_arg else hook(dict(meta))
+        if res is not None and hasattr(res, "__enter__") and hasattr(res, "__exit__"):
+            ctx_obj = res
+        else:
+            state["acquired"] = True
+            state["acquire_result"] = res
+    else:
+        raise TypeError("write_freeze_hook must be callable or a context manager")
+
+    if ctx_obj is not None:
+        entered = ctx_obj.__enter__()
+        state["acquired"] = True
+        state["acquire_result"] = entered
+        try:
+            yield state
+        except BaseException as exc:
+            ctx_obj.__exit__(type(exc), exc, exc.__traceback__)
+            state["released"] = True
+            raise
+        ctx_obj.__exit__(None, None, None)
+        state["released"] = True
+        return
+
+    try:
+        yield state
+    finally:
+        if two_arg and callable(hook):
+            hook("release", dict(meta))
+        elif callable(state.get("acquire_result")):
+            state["acquire_result"]()
+        state["released"] = True
+
+
+def _postgres_copy_csv_cell(val: Any) -> str:
+    """Format a single value for PostgreSQL COPY ... FROM STDIN WITH (FORMAT csv, NULL '__LM_SQL_NULL__')."""
+    if val is None:
+        return "__LM_SQL_NULL__"
+    blob_bytes = _decode_blob_value(val)
+    if blob_bytes is not None:
+        return '"\\\\x' + blob_bytes.hex() + '"'
+    if isinstance(val, bool):
+        return '"true"' if val else '"false"'
+    if isinstance(val, (int, float, Decimal)):
+        return f'"{val}"'
+    if isinstance(val, (dict, list)):
+        encoded = json.dumps(val, ensure_ascii=False, sort_keys=True)
+        return '"' + encoded.replace('"', '""') + '"'
+    s = str(val)
+    return '"' + s.replace('"', '""') + '"'
+
+
+def _safe_session_watermark(sess: Any, driver: str) -> dict[str, Any]:
+    fn = getattr(sess, "capture_sync_watermark", None) or getattr(sess, "capture_watermark", None)
+    if callable(fn):
+        return dict(fn())
+    return {"driver": driver, "isolation_mode": getattr(sess, "isolation_mode", f"custom_{driver}")}
+
+
 def stream_compare_tables(
     source_target: str | Path,
     dest_target: str | Path,
@@ -4428,6 +4595,9 @@ def stream_compare_tables(
     boolean_columns: set[str] | None = None,
     case_insensitive_columns: set[str] | None = None,
     source_schema: dict[str, Any] | None = None,
+    write_freeze_hook: Any | None = None,
+    cutover_barrier_hook: Callable[[dict[str, Any]], Any] | None = None,
+    hold_freeze_during_sync: bool = False,
 ) -> dict[str, Any]:
     """Bounded-memory, snapshot-consistent, cross-engine & composite-PK streaming row parity comparison."""
     if not tables:
@@ -4471,178 +4641,202 @@ def stream_compare_tables(
             )
         return out
 
-    with _StreamSession(source_target, src_drv) as src_sess, _StreamSession(dest_target, dst_drv) as dst_sess:
-        snapshot_iso = {"source": src_sess.isolation_mode, "target": dst_sess.isolation_mode}
-        for tbl in tables:
-            sch_bools, sch_cis, _, sch_pks = _resolve_schema_table_hints(tbl, source_schema)
-            tbl_bool_cols = base_bool_cols | sch_bools
-            tbl_ci_cols = base_ci_cols | sch_cis
-            if table_pks is not None and tbl in table_pks:
-                t_pks = list(table_pks[tbl])
-            elif pk_columns is None and pk_column == "id" and sch_pks is not None:
-                t_pks = list(sch_pks)
-            else:
-                t_pks = list(default_pks)
+    barrier_meta = {"operation": "stream_compare_tables", "source_driver": src_drv, "target_driver": dst_drv, "tables": list(tables)}
+    freeze_cm = _coordinated_write_freeze(write_freeze_hook, barrier_meta)
+    freeze_state = freeze_cm.__enter__()
+    freeze_released_early = False
+    snapshot_watermarks: dict[str, Any] = {}
+    barrier_hook_result: Any = None
+    try:
+        with _StreamSession(source_target, src_drv) as src_sess, _StreamSession(dest_target, dst_drv) as dst_sess:
+            snapshot_iso = {"source": src_sess.isolation_mode, "target": dst_sess.isolation_mode}
+            snapshot_watermarks = {
+                "source": _safe_session_watermark(src_sess, src_drv),
+                "target": _safe_session_watermark(dst_sess, dst_drv),
+            }
+            if cutover_barrier_hook is not None:
+                barrier_hook_result = cutover_barrier_hook({
+                    "operation": "stream_compare_tables",
+                    "snapshot_isolation": snapshot_iso,
+                    "snapshot_watermarks": snapshot_watermarks,
+                    "write_freeze": dict(freeze_state),
+                })
+            if not hold_freeze_during_sync:
+                freeze_cm.__exit__(None, None, None)
+                freeze_released_early = True
+            for tbl in tables:
+                sch_bools, sch_cis, _, sch_pks = _resolve_schema_table_hints(tbl, source_schema)
+                tbl_bool_cols = base_bool_cols | sch_bools
+                tbl_ci_cols = base_ci_cols | sch_cis
+                if table_pks is not None and tbl in table_pks:
+                    t_pks = list(table_pks[tbl])
+                elif pk_columns is None and pk_column == "id" and sch_pks is not None:
+                    t_pks = list(sch_pks)
+                else:
+                    t_pks = list(default_pks)
 
-            tbl_rows = 0
-            tbl_chunks = 0
-            tbl_mismatch = 0
-            src_hasher = hashlib.sha256()
-            dst_hasher = hashlib.sha256()
+                tbl_rows = 0
+                tbl_chunks = 0
+                tbl_mismatch = 0
+                src_hasher = hashlib.sha256()
+                dst_hasher = hashlib.sha256()
 
-            def _record_mm(pk_val: Any, src_present: bool, dst_present: bool) -> None:
-                nonlocal tbl_mismatch
-                tbl_mismatch += 1
-                if len(mismatches) < 25:
-                    mismatches.append(
-                        {
-                            "table": tbl,
-                            "pk": list(pk_val) if isinstance(pk_val, tuple) else pk_val,
-                            "chunk": max(1, tbl_chunks),
-                            "source_present": src_present,
-                            "target_present": dst_present,
-                        }
-                    )
+                def _record_mm(pk_val: Any, src_present: bool, dst_present: bool) -> None:
+                    nonlocal tbl_mismatch
+                    tbl_mismatch += 1
+                    if len(mismatches) < 25:
+                        mismatches.append(
+                            {
+                                "table": tbl,
+                                "pk": list(pk_val) if isinstance(pk_val, tuple) else pk_val,
+                                "chunk": max(1, tbl_chunks),
+                                "source_present": src_present,
+                                "target_present": dst_present,
+                            }
+                        )
 
-            if not t_pks:
-                # PK-less table: deterministic offset streaming
-                offset = 0
-                while True:
-                    cur = (offset,) if offset > 0 else None
-                    src_chunk = src_sess.fetch_chunk(tbl, [], cur, chunk_lim)
-                    dst_chunk = dst_sess.fetch_chunk(tbl, [], cur, chunk_lim)
-                    peak_chunk = max(peak_chunk, len(src_chunk), len(dst_chunk))
-                    if not src_chunk and not dst_chunk:
-                        break
-                    tbl_chunks += 1
-                    total_chunks += 1
-                    src_norm = sorted((_canon(r, tbl_bool_cols, tbl_ci_cols) for r in src_chunk), key=lambda r: json.dumps(r, sort_keys=True, default=str))
-                    dst_norm = sorted((_canon(r, tbl_bool_cols, tbl_ci_cols) for r in dst_chunk), key=lambda r: json.dumps(r, sort_keys=True, default=str))
-                    for r in src_norm:
-                        src_hasher.update(json.dumps(r, sort_keys=True, default=str).encode("utf-8"))
-                    for r in dst_norm:
-                        dst_hasher.update(json.dumps(r, sort_keys=True, default=str).encode("utf-8"))
-                    if src_norm != dst_norm:
-                        s_cnt = Counter(json.dumps(r, sort_keys=True, default=str) for r in src_norm)
-                        d_cnt = Counter(json.dumps(r, sort_keys=True, default=str) for r in dst_norm)
-                        for k_str in sorted(set(s_cnt) | set(d_cnt)):
-                            diff_n = abs(s_cnt[k_str] - d_cnt[k_str])
-                            for _ in range(diff_n):
-                                _record_mm(f"offset:{offset}", s_cnt[k_str] > d_cnt[k_str], d_cnt[k_str] > s_cnt[k_str])
-                    step_n = max(len(src_chunk), len(dst_chunk))
-                    tbl_rows += step_n
-                    total_rows += step_n
-                    offset += chunk_lim
-                    if len(src_chunk) < chunk_lim and len(dst_chunk) < chunk_lim:
-                        break
-            else:
-                # Keyset two-pointer merge prevents cursor desynchronization on missing/extra rows
-                src_cursor: tuple[Any, ...] | None = None
-                dst_cursor: tuple[Any, ...] | None = None
-                src_buf: list[dict[str, Any]] = []
-                dst_buf: list[dict[str, Any]] = []
-                src_more = True
-                dst_more = True
-
-                while src_buf or dst_buf or src_more or dst_more:
-                    fetched_any = False
-                    if not src_buf and src_more:
-                        s_batch = src_sess.fetch_chunk(tbl, t_pks, src_cursor, chunk_lim)
-                        if s_batch:
-                            src_buf.extend(s_batch)
-                            src_cursor = tuple(s_batch[-1].get(c) for c in t_pks)
-                            fetched_any = True
-                        if len(s_batch) < chunk_lim:
-                            src_more = False
-                    if not dst_buf and dst_more:
-                        d_batch = dst_sess.fetch_chunk(tbl, t_pks, dst_cursor, chunk_lim)
-                        if d_batch:
-                            dst_buf.extend(d_batch)
-                            dst_cursor = tuple(d_batch[-1].get(c) for c in t_pks)
-                            fetched_any = True
-                        if len(d_batch) < chunk_lim:
-                            dst_more = False
-
-                    if not src_buf and not dst_buf:
-                        break
-                    if fetched_any:
+                if not t_pks:
+                    # PK-less table: deterministic offset streaming
+                    offset = 0
+                    while True:
+                        cur = (offset,) if offset > 0 else None
+                        src_chunk = src_sess.fetch_chunk(tbl, [], cur, chunk_lim)
+                        dst_chunk = dst_sess.fetch_chunk(tbl, [], cur, chunk_lim)
+                        peak_chunk = max(peak_chunk, len(src_chunk), len(dst_chunk))
+                        if not src_chunk and not dst_chunk:
+                            break
                         tbl_chunks += 1
                         total_chunks += 1
-                    peak_chunk = max(peak_chunk, len(src_buf), len(dst_buf))
+                        src_norm = sorted((_canon(r, tbl_bool_cols, tbl_ci_cols) for r in src_chunk), key=lambda r: json.dumps(r, sort_keys=True, default=str))
+                        dst_norm = sorted((_canon(r, tbl_bool_cols, tbl_ci_cols) for r in dst_chunk), key=lambda r: json.dumps(r, sort_keys=True, default=str))
+                        for r in src_norm:
+                            src_hasher.update(json.dumps(r, sort_keys=True, default=str).encode("utf-8"))
+                        for r in dst_norm:
+                            dst_hasher.update(json.dumps(r, sort_keys=True, default=str).encode("utf-8"))
+                        if src_norm != dst_norm:
+                            s_cnt = Counter(json.dumps(r, sort_keys=True, default=str) for r in src_norm)
+                            d_cnt = Counter(json.dumps(r, sort_keys=True, default=str) for r in dst_norm)
+                            for k_str in sorted(set(s_cnt) | set(d_cnt)):
+                                diff_n = abs(s_cnt[k_str] - d_cnt[k_str])
+                                for _ in range(diff_n):
+                                    _record_mm(f"offset:{offset}", s_cnt[k_str] > d_cnt[k_str], d_cnt[k_str] > s_cnt[k_str])
+                        step_n = max(len(src_chunk), len(dst_chunk))
+                        tbl_rows += step_n
+                        total_rows += step_n
+                        offset += chunk_lim
+                        if len(src_chunk) < chunk_lim and len(dst_chunk) < chunk_lim:
+                            break
+                else:
+                    # Keyset two-pointer merge prevents cursor desynchronization on missing/extra rows
+                    src_cursor: tuple[Any, ...] | None = None
+                    dst_cursor: tuple[Any, ...] | None = None
+                    src_buf: list[dict[str, Any]] = []
+                    dst_buf: list[dict[str, Any]] = []
+                    src_more = True
+                    dst_more = True
 
-                    si = 0
-                    di = 0
-                    s_len = len(src_buf)
-                    d_len = len(dst_buf)
-                    while si < s_len and di < d_len:
-                        sr = src_buf[si]
-                        dr = dst_buf[di]
-                        s_pk_t = tuple(sr.get(c) for c in t_pks)
-                        d_pk_t = tuple(dr.get(c) for c in t_pks)
-                        s_key = _pk_compare_key(s_pk_t)
-                        d_key = _pk_compare_key(d_pk_t)
-                        pk_disp = s_pk_t[0] if len(t_pks) == 1 else s_pk_t
-                        dpk_disp = d_pk_t[0] if len(t_pks) == 1 else d_pk_t
+                    while src_buf or dst_buf or src_more or dst_more:
+                        fetched_any = False
+                        if not src_buf and src_more:
+                            s_batch = src_sess.fetch_chunk(tbl, t_pks, src_cursor, chunk_lim)
+                            if s_batch:
+                                src_buf.extend(s_batch)
+                                src_cursor = tuple(s_batch[-1].get(c) for c in t_pks)
+                                fetched_any = True
+                            if len(s_batch) < chunk_lim:
+                                src_more = False
+                        if not dst_buf and dst_more:
+                            d_batch = dst_sess.fetch_chunk(tbl, t_pks, dst_cursor, chunk_lim)
+                            if d_batch:
+                                dst_buf.extend(d_batch)
+                                dst_cursor = tuple(d_batch[-1].get(c) for c in t_pks)
+                                fetched_any = True
+                            if len(d_batch) < chunk_lim:
+                                dst_more = False
 
-                        if s_key == d_key:
-                            s_c = _canon(sr, tbl_bool_cols, tbl_ci_cols)
-                            d_c = _canon(dr, tbl_bool_cols, tbl_ci_cols)
-                            src_hasher.update(json.dumps(s_c, sort_keys=True, default=str).encode("utf-8"))
-                            dst_hasher.update(json.dumps(d_c, sort_keys=True, default=str).encode("utf-8"))
-                            if s_c != d_c:
-                                _record_mm(pk_disp, True, True)
-                            si += 1
-                            di += 1
-                            tbl_rows += 1
-                            total_rows += 1
-                        elif s_key < d_key:
-                            s_c = _canon(sr, tbl_bool_cols, tbl_ci_cols)
-                            src_hasher.update(json.dumps(s_c, sort_keys=True, default=str).encode("utf-8"))
-                            _record_mm(pk_disp, True, False)
-                            si += 1
-                            tbl_rows += 1
-                            total_rows += 1
-                        else:
-                            d_c = _canon(dr, tbl_bool_cols, tbl_ci_cols)
-                            dst_hasher.update(json.dumps(d_c, sort_keys=True, default=str).encode("utf-8"))
-                            _record_mm(dpk_disp, False, True)
-                            di += 1
-                            tbl_rows += 1
-                            total_rows += 1
+                        if not src_buf and not dst_buf:
+                            break
+                        if fetched_any:
+                            tbl_chunks += 1
+                            total_chunks += 1
+                        peak_chunk = max(peak_chunk, len(src_buf), len(dst_buf))
 
-                    src_buf = src_buf[si:]
-                    dst_buf = dst_buf[di:]
-
-                    if src_buf and not dst_buf and not dst_more:
-                        for sr in src_buf:
+                        si = 0
+                        di = 0
+                        s_len = len(src_buf)
+                        d_len = len(dst_buf)
+                        while si < s_len and di < d_len:
+                            sr = src_buf[si]
+                            dr = dst_buf[di]
                             s_pk_t = tuple(sr.get(c) for c in t_pks)
-                            pk_disp = s_pk_t[0] if len(t_pks) == 1 else s_pk_t
-                            s_c = _canon(sr, tbl_bool_cols, tbl_ci_cols)
-                            src_hasher.update(json.dumps(s_c, sort_keys=True, default=str).encode("utf-8"))
-                            _record_mm(pk_disp, True, False)
-                            tbl_rows += 1
-                            total_rows += 1
-                        src_buf = []
-                    elif dst_buf and not src_buf and not src_more:
-                        for dr in dst_buf:
                             d_pk_t = tuple(dr.get(c) for c in t_pks)
+                            s_key = _pk_compare_key(s_pk_t)
+                            d_key = _pk_compare_key(d_pk_t)
+                            pk_disp = s_pk_t[0] if len(t_pks) == 1 else s_pk_t
                             dpk_disp = d_pk_t[0] if len(t_pks) == 1 else d_pk_t
-                            d_c = _canon(dr, tbl_bool_cols, tbl_ci_cols)
-                            dst_hasher.update(json.dumps(d_c, sort_keys=True, default=str).encode("utf-8"))
-                            _record_mm(dpk_disp, False, True)
-                            tbl_rows += 1
-                            total_rows += 1
-                        dst_buf = []
 
-            per_table[tbl] = {
-                "pk_columns": t_pks,
-                "rows_compared": tbl_rows,
-                "chunks": tbl_chunks,
-                "mismatch_count": tbl_mismatch,
-                "source_stream_sha256": src_hasher.hexdigest(),
-                "target_stream_sha256": dst_hasher.hexdigest(),
-                "parity": tbl_mismatch == 0 and src_hasher.hexdigest() == dst_hasher.hexdigest(),
-            }
+                            if s_key == d_key:
+                                s_c = _canon(sr, tbl_bool_cols, tbl_ci_cols)
+                                d_c = _canon(dr, tbl_bool_cols, tbl_ci_cols)
+                                src_hasher.update(json.dumps(s_c, sort_keys=True, default=str).encode("utf-8"))
+                                dst_hasher.update(json.dumps(d_c, sort_keys=True, default=str).encode("utf-8"))
+                                if s_c != d_c:
+                                    _record_mm(pk_disp, True, True)
+                                si += 1
+                                di += 1
+                                tbl_rows += 1
+                                total_rows += 1
+                            elif s_key < d_key:
+                                s_c = _canon(sr, tbl_bool_cols, tbl_ci_cols)
+                                src_hasher.update(json.dumps(s_c, sort_keys=True, default=str).encode("utf-8"))
+                                _record_mm(pk_disp, True, False)
+                                si += 1
+                                tbl_rows += 1
+                                total_rows += 1
+                            else:
+                                d_c = _canon(dr, tbl_bool_cols, tbl_ci_cols)
+                                dst_hasher.update(json.dumps(d_c, sort_keys=True, default=str).encode("utf-8"))
+                                _record_mm(dpk_disp, False, True)
+                                di += 1
+                                tbl_rows += 1
+                                total_rows += 1
+
+                        src_buf = src_buf[si:]
+                        dst_buf = dst_buf[di:]
+
+                        if src_buf and not dst_buf and not dst_more:
+                            for sr in src_buf:
+                                s_pk_t = tuple(sr.get(c) for c in t_pks)
+                                pk_disp = s_pk_t[0] if len(t_pks) == 1 else s_pk_t
+                                s_c = _canon(sr, tbl_bool_cols, tbl_ci_cols)
+                                src_hasher.update(json.dumps(s_c, sort_keys=True, default=str).encode("utf-8"))
+                                _record_mm(pk_disp, True, False)
+                                tbl_rows += 1
+                                total_rows += 1
+                            src_buf = []
+                        elif dst_buf and not src_buf and not src_more:
+                            for dr in dst_buf:
+                                d_pk_t = tuple(dr.get(c) for c in t_pks)
+                                dpk_disp = d_pk_t[0] if len(t_pks) == 1 else d_pk_t
+                                d_c = _canon(dr, tbl_bool_cols, tbl_ci_cols)
+                                dst_hasher.update(json.dumps(d_c, sort_keys=True, default=str).encode("utf-8"))
+                                _record_mm(dpk_disp, False, True)
+                                tbl_rows += 1
+                                total_rows += 1
+                            dst_buf = []
+
+                per_table[tbl] = {
+                    "pk_columns": t_pks,
+                    "rows_compared": tbl_rows,
+                    "chunks": tbl_chunks,
+                    "mismatch_count": tbl_mismatch,
+                    "source_stream_sha256": src_hasher.hexdigest(),
+                    "target_stream_sha256": dst_hasher.hexdigest(),
+                    "parity": tbl_mismatch == 0 and src_hasher.hexdigest() == dst_hasher.hexdigest(),
+                }
+    finally:
+        if not freeze_released_early:
+            freeze_cm.__exit__(*sys.exc_info())
 
     all_ok = bool(per_table) and all(info["parity"] for info in per_table.values()) and len(mismatches) == 0
     return {
@@ -4652,6 +4846,14 @@ def stream_compare_tables(
         "source_driver": src_drv,
         "target_driver": dst_drv,
         "snapshot_isolation": snapshot_iso,
+        "snapshot_watermarks": snapshot_watermarks,
+        "write_freeze": {
+            "enabled": bool(freeze_state.get("enabled")),
+            "acquired": bool(freeze_state.get("acquired")),
+            "released": bool(freeze_state.get("released")),
+            "held_during_scan": bool(hold_freeze_during_sync and freeze_state.get("enabled")),
+            "cutover_barrier_result": barrier_hook_result,
+        },
         "chunk_size": chunk_lim,
         "peak_chunk_rows": peak_chunk,
         "bounded_memory_verified": peak_chunk <= chunk_lim,
@@ -4743,9 +4945,14 @@ def _execute_etl_target_batch(
     cols: list[str],
     rows: list[dict[str, Any]],
     sqlite_dest_conn: sqlite3.Connection | None,
-) -> None:
+    *,
+    use_pg_copy: bool = True,
+    max_packet_bytes: int = 1_048_576,
+    disable_triggers: bool = False,
+) -> dict[str, Any]:
+    """Stream ETL rows to target via native SQLite executemany, PostgreSQL COPY staging, or packet-bounded MySQL batches."""
     if not rows:
-        return
+        return {"mode": "noop", "sub_batches": 0}
     non_pk_cols = [c for c in cols if c not in t_pks]
     if sqlite_dest_conn is not None:
         q_cols = ", ".join(f'"{c}"' for c in cols)
@@ -4776,26 +4983,54 @@ def _execute_etl_target_batch(
                     for row in rows
                 ],
             )
-        return
+        return {"mode": "sqlite_executemany", "sub_batches": 1}
 
     if dst_drv == "pgsql":
         psql_bin = shutil.which("psql")
         if psql_bin is None:
             raise RuntimeError("Required PostgreSQL CLI 'psql' not installed for pgsql ETL sync")
         q_cols = ", ".join(f'"{c}"' for c in cols)
-        val_rows = [
-            "(" + ", ".join(_stream_sql_literal(row.get(c), dialect="pgsql") for c in cols) + ")"
-            for row in rows
-        ]
-        if not t_pks:
-            pg_sql = f'BEGIN;\nINSERT INTO "{t_name}" ({q_cols}) VALUES {", ".join(val_rows)};\nCOMMIT;\n'
-        elif non_pk_cols:
-            q_pks = ", ".join(f'"{c}"' for c in t_pks)
-            set_clause = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in non_pk_cols)
-            pg_sql = f'BEGIN;\nINSERT INTO "{t_name}" ({q_cols}) VALUES {", ".join(val_rows)} ON CONFLICT ({q_pks}) DO UPDATE SET {set_clause};\nCOMMIT;\n'
+        sel_cols = ", ".join(f'"{c}"' for c in cols)
+        trig_on = "SET LOCAL session_replication_role = replica;\n" if disable_triggers else ""
+        if use_pg_copy:
+            stage_tbl = f"_lm_etl_{re.sub(r'[^a-zA-Z0-9_]', '_', t_name)[:28]}_{uuid.uuid4().hex[:8]}"
+            csv_rows = [",".join(_postgres_copy_csv_cell(row.get(c)) for c in cols) for row in rows]
+            copy_payload = "\n".join(csv_rows) + "\n\\.\n"
+            if not t_pks:
+                upsert_stmt = f'INSERT INTO "{t_name}" ({q_cols}) SELECT {sel_cols} FROM "{stage_tbl}";'
+            elif non_pk_cols:
+                q_pks = ", ".join(f'"{c}"' for c in t_pks)
+                set_clause = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in non_pk_cols)
+                upsert_stmt = f'INSERT INTO "{t_name}" ({q_cols}) SELECT {sel_cols} FROM "{stage_tbl}" ON CONFLICT ({q_pks}) DO UPDATE SET {set_clause};'
+            else:
+                q_pks = ", ".join(f'"{c}"' for c in t_pks)
+                upsert_stmt = f'INSERT INTO "{t_name}" ({q_cols}) SELECT {sel_cols} FROM "{stage_tbl}" ON CONFLICT ({q_pks}) DO NOTHING;'
+            pg_sql = (
+                "BEGIN;\n"
+                f"{trig_on}"
+                f'CREATE TEMP TABLE "{stage_tbl}" AS SELECT {sel_cols} FROM "{t_name}" WHERE 1 = 0;\n'
+                f'COPY "{stage_tbl}" ({q_cols}) FROM STDIN WITH (FORMAT csv, NULL \'__LM_SQL_NULL__\', ENCODING \'UTF8\');\n'
+                f"{copy_payload}"
+                f"{upsert_stmt}\n"
+                f'DROP TABLE IF EXISTS "{stage_tbl}";\n'
+                "COMMIT;\n"
+            )
+            mode_used = "pgsql_copy"
         else:
-            q_pks = ", ".join(f'"{c}"' for c in t_pks)
-            pg_sql = f'BEGIN;\nINSERT INTO "{t_name}" ({q_cols}) VALUES {", ".join(val_rows)} ON CONFLICT ({q_pks}) DO NOTHING;\nCOMMIT;\n'
+            val_rows = [
+                "(" + ", ".join(_stream_sql_literal(row.get(c), dialect="pgsql") for c in cols) + ")"
+                for row in rows
+            ]
+            if not t_pks:
+                pg_sql = f'BEGIN;\n{trig_on}INSERT INTO "{t_name}" ({q_cols}) VALUES {", ".join(val_rows)};\nCOMMIT;\n'
+            elif non_pk_cols:
+                q_pks = ", ".join(f'"{c}"' for c in t_pks)
+                set_clause = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in non_pk_cols)
+                pg_sql = f'BEGIN;\n{trig_on}INSERT INTO "{t_name}" ({q_cols}) VALUES {", ".join(val_rows)} ON CONFLICT ({q_pks}) DO UPDATE SET {set_clause};\nCOMMIT;\n'
+            else:
+                q_pks = ", ".join(f'"{c}"' for c in t_pks)
+                pg_sql = f'BEGIN;\n{trig_on}INSERT INTO "{t_name}" ({q_cols}) VALUES {", ".join(val_rows)} ON CONFLICT ({q_pks}) DO NOTHING;\nCOMMIT;\n'
+            mode_used = "pgsql_values"
         subprocess.run(
             [psql_bin, str(dest_target), "-v", "ON_ERROR_STOP=1", "-f", "-"],
             input=pg_sql,
@@ -4803,33 +5038,61 @@ def _execute_etl_target_batch(
             text=True,
             check=True,
         )
-        return
+        return {"mode": mode_used, "sub_batches": 1}
 
     if dst_drv == "mysql":
         if shutil.which("mysql") is None:
             raise RuntimeError("Required MySQL CLI 'mysql' not installed for mysql ETL sync")
         m_args, _, _, m_env = _mysql_cli_conn(str(dest_target))
         q_cols = ", ".join(f"`{c}`" for c in cols)
-        val_rows = [
+        pkt_cap = max(4096, int(max_packet_bytes))
+        val_tuples = [
             "(" + ", ".join(_stream_sql_literal(row.get(c), dialect="mysql") for c in cols) + ")"
             for row in rows
         ]
         if not t_pks:
-            my_sql = f"START TRANSACTION;\nINSERT INTO `{t_name}` ({q_cols}) VALUES {', '.join(val_rows)};\nCOMMIT;\n"
+            hdr_sql = f"INSERT INTO `{t_name}` ({q_cols}) VALUES "
+            tail_sql = ";"
         elif non_pk_cols:
             set_clause = ", ".join(f"`{c}` = VALUES(`{c}`)" for c in non_pk_cols)
-            my_sql = f"START TRANSACTION;\nINSERT INTO `{t_name}` ({q_cols}) VALUES {', '.join(val_rows)} ON DUPLICATE KEY UPDATE {set_clause};\nCOMMIT;\n"
+            hdr_sql = f"INSERT INTO `{t_name}` ({q_cols}) VALUES "
+            tail_sql = f" ON DUPLICATE KEY UPDATE {set_clause};"
         else:
-            my_sql = f"START TRANSACTION;\nINSERT IGNORE INTO `{t_name}` ({q_cols}) VALUES {', '.join(val_rows)};\nCOMMIT;\n"
-        subprocess.run(
-            ["mysql", *m_args],
-            input=my_sql,
-            env=m_env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return
+            hdr_sql = f"INSERT IGNORE INTO `{t_name}` ({q_cols}) VALUES "
+            tail_sql = ";"
+
+        sub_batches: list[list[str]] = []
+        cur_batch: list[str] = []
+        cur_bytes = len(hdr_sql.encode("utf-8")) + len(tail_sql.encode("utf-8")) + 64
+        for tup_sql in val_tuples:
+            tup_bytes = len(tup_sql.encode("utf-8")) + 2
+            if cur_batch and (cur_bytes + tup_bytes > pkt_cap):
+                sub_batches.append(cur_batch)
+                cur_batch = [tup_sql]
+                cur_bytes = len(hdr_sql.encode("utf-8")) + len(tail_sql.encode("utf-8")) + 64 + tup_bytes
+            else:
+                cur_batch.append(tup_sql)
+                cur_bytes += tup_bytes
+        if cur_batch:
+            sub_batches.append(cur_batch)
+
+        for chunk_vals in sub_batches:
+            stmts = ["START TRANSACTION;"]
+            if disable_triggers:
+                stmts.append("SET FOREIGN_KEY_CHECKS = 0;")
+            stmts.append(hdr_sql + ", ".join(chunk_vals) + tail_sql)
+            if disable_triggers:
+                stmts.append("SET FOREIGN_KEY_CHECKS = 1;")
+            stmts.append("COMMIT;")
+            subprocess.run(
+                ["mysql", *m_args],
+                input="\n".join(stmts) + "\n",
+                env=m_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        return {"mode": "mysql_packet_chunked", "sub_batches": len(sub_batches)}
 
     raise ValueError(f"Unsupported target driver for etl_sync_tables: {dst_drv}")
 
@@ -4966,8 +5229,14 @@ def etl_sync_tables(
     sync_sequences: bool = True,
     validate_target: bool = True,
     topological_sort: bool = True,
+    use_pg_copy: bool = True,
+    max_packet_bytes: int = 1_048_576,
+    disable_triggers: bool = False,
+    write_freeze_hook: Any | None = None,
+    cutover_barrier_hook: Callable[[dict[str, Any]], Any] | None = None,
+    hold_freeze_during_sync: bool = False,
 ) -> dict[str, Any]:
-    """Chunked, crash-resumable zero-downtime keyset ETL backfill/sync with topological FK sort, stdin batching, CDC, and validation."""
+    """Chunked, crash-resumable zero-downtime keyset ETL backfill/sync with PG COPY / MySQL packet chunking, write-freeze barriers, and validation."""
     if not tables:
         raise ValueError("tables list cannot be empty for etl_sync_tables.")
     src_drv = source_driver.strip().lower()
@@ -5007,9 +5276,32 @@ def etl_sync_tables(
     zero_dates_sanitized = 0
     sequences_synced = False
     all_validations_ok = True
+    etl_batch_mode = (
+        "sqlite_executemany"
+        if dst_drv == "sqlite"
+        else ("pgsql_copy" if (dst_drv == "pgsql" and use_pg_copy) else ("pgsql_values" if dst_drv == "pgsql" else "mysql_packet_chunked"))
+    )
+    snapshot_watermarks: dict[str, Any] = {}
+    barrier_hook_result: Any = None
+    freeze_cm = _coordinated_write_freeze(
+        write_freeze_hook,
+        {"operation": "etl_sync_tables", "source_driver": src_drv, "target_driver": dst_drv, "tables": ordered_tables},
+    )
+    freeze_state = freeze_cm.__enter__()
+    freeze_released_early = False
 
     try:
         with _StreamSession(source_target, src_drv) as src_sess:
+            snapshot_watermarks["source"] = _safe_session_watermark(src_sess, src_drv)
+            if cutover_barrier_hook is not None:
+                barrier_hook_result = cutover_barrier_hook({
+                    "operation": "etl_sync_tables",
+                    "snapshot_watermarks": dict(snapshot_watermarks),
+                    "write_freeze": dict(freeze_state),
+                })
+            if not hold_freeze_during_sync:
+                freeze_cm.__exit__(None, None, None)
+                freeze_released_early = True
             for tbl in ordered_tables:
                 t_name = _stream_validate_ident(tbl, "table")
                 sch_bools, _, sch_nns, sch_pks = _resolve_schema_table_hints(tbl, source_schema, target_schema)
@@ -5058,7 +5350,7 @@ def etl_sync_tables(
 
                     if not dry_run and sanitized:
                         cols = [_stream_validate_ident(c, "column") for c in sanitized[0].keys()]
-                        _execute_etl_target_batch(
+                        batch_res = _execute_etl_target_batch(
                             dst_drv,
                             dest_target,
                             t_name,
@@ -5066,7 +5358,11 @@ def etl_sync_tables(
                             cols,
                             sanitized,
                             sqlite_dest_conn,
+                            use_pg_copy=use_pg_copy,
+                            max_packet_bytes=max_packet_bytes,
+                            disable_triggers=disable_triggers,
                         )
+                        etl_batch_mode = str(batch_res.get("mode") or etl_batch_mode)
 
                     rows_synced += len(sanitized)
                     total_rows_synced += len(sanitized)
@@ -5108,7 +5404,19 @@ def etl_sync_tables(
 
                 if not dry_run and cdc_upserts:
                     u_cols = [_stream_validate_ident(c, "column") for c in cdc_upserts[0].keys()]
-                    _execute_etl_target_batch(dst_drv, dest_target, t_name, t_pks, u_cols, cdc_upserts, sqlite_dest_conn)
+                    cdc_res = _execute_etl_target_batch(
+                        dst_drv,
+                        dest_target,
+                        t_name,
+                        t_pks,
+                        u_cols,
+                        cdc_upserts,
+                        sqlite_dest_conn,
+                        use_pg_copy=use_pg_copy,
+                        max_packet_bytes=max_packet_bytes,
+                        disable_triggers=disable_triggers,
+                    )
+                    etl_batch_mode = str(cdc_res.get("mode") or etl_batch_mode)
                     rows_synced += len(cdc_upserts)
                     total_rows_synced += len(cdc_upserts)
 
@@ -5162,6 +5470,8 @@ def etl_sync_tables(
                 )
                 sequences_synced = True
     finally:
+        if not freeze_released_early:
+            freeze_cm.__exit__(*sys.exc_info())
         if sqlite_dest_conn is not None:
             sqlite_dest_conn.close()
 
@@ -5170,6 +5480,16 @@ def etl_sync_tables(
         "dry_run": dry_run,
         "source_driver": src_drv,
         "target_driver": dst_drv,
+        "etl_batch_mode": etl_batch_mode,
+        "triggers_disabled": disable_triggers,
+        "snapshot_watermarks": snapshot_watermarks,
+        "write_freeze": {
+            "enabled": bool(freeze_state.get("enabled")),
+            "acquired": bool(freeze_state.get("acquired")),
+            "released": bool(freeze_state.get("released")),
+            "held_during_sync": bool(hold_freeze_during_sync and freeze_state.get("enabled")),
+            "cutover_barrier_result": barrier_hook_result,
+        },
         "table_order": ordered_tables,
         "chunk_size": chunk_lim,
         "total_rows_synced": total_rows_synced,

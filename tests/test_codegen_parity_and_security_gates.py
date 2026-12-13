@@ -566,6 +566,497 @@ return Application::configure(basePath: dirname(__DIR__))
             approved = [m for m in cli_out["route_mappings"] if m["uri"].endswith("/invoices/{invoice}") and m["method"] == "PUT"]
             self.assertEqual(approved[0]["status"], "intentionally_removed_with_approval")
 
+    def test_session_csrf_custom_guard_verified_rbac_and_crud_policy_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_dir = ws / "custom-guard-php"
+            for d in (
+                "app/Http/Controllers",
+                "app/Models",
+                "app/Policies",
+                "config",
+                "database/migrations",
+                "routes",
+            ):
+                (php_dir / d).mkdir(parents=True, exist_ok=True)
+            (php_dir / "composer.json").write_text('{"require":{"laravel/framework":"^11.0","laravel/sanctum":"^4.0"}}', encoding="utf-8")
+            (php_dir / "config" / "auth.php").write_text(
+                "<?php\nreturn [\n"
+                "  'defaults' => ['guard' => 'admin'],\n"
+                "  'guards' => ['web' => ['driver' => 'session', 'provider' => 'users'], 'admin' => ['driver' => 'session', 'provider' => 'admins']],\n"
+                "  'providers' => ['admins' => ['driver' => 'eloquent', 'table' => 'admins']],\n"
+                "];\n",
+                encoding="utf-8",
+            )
+            (php_dir / "config" / "session.php").write_text(
+                "<?php\nreturn ['driver' => 'cookie', 'path' => '/app', 'domain' => '.example.com', 'same_site' => 'strict'];\n",
+                encoding="utf-8",
+            )
+            (php_dir / "config" / "sanctum.php").write_text("<?php\nreturn ['stateful' => ['localhost']];\n", encoding="utf-8")
+            (php_dir / "database" / "migrations" / "2024_01_01_000001_create_admins_and_orders.php").write_text(
+                "<?php\nuse Illuminate\\Database\\Migrations\\Migration;\nuse Illuminate\\Database\\Schema\\Blueprint;\nuse Illuminate\\Support\\Facades\\Schema;\n"
+                "return new class extends Migration {\n  public function up(): void {\n"
+                "    Schema::create('admins', function (Blueprint $table) { $table->uuid('id')->primary(); $table->string('username')->unique(); $table->string('password'); $table->string('role'); $table->timestamp('email_verified_at')->nullable(); });\n"
+                "    Schema::create('orders', function (Blueprint $table) { $table->id(); $table->uuid('user_id'); $table->string('code'); });\n"
+                "    Schema::create('personal_access_tokens', function (Blueprint $table) { $table->id(); $table->morphs('tokenable'); $table->string('name'); $table->string('token', 64)->unique(); $table->text('abilities')->nullable(); $table->timestamp('last_used_at')->nullable(); $table->timestamp('expires_at')->nullable(); });\n"
+                "  }\n};\n",
+                encoding="utf-8",
+            )
+            (php_dir / "app" / "Policies" / "OrderPolicy.php").write_text(
+                "<?php\nnamespace App\\Policies;\nclass OrderPolicy {\n"
+                "  public function view($user, $order): bool { return $user->id === $order->user_id; }\n"
+                "  public function update($user, $order): bool { return $user->id === $order->user_id; }\n"
+                "  public function delete($user, $order): bool { return $user->id === $order->user_id; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (php_dir / "app" / "Http" / "Controllers" / "OrderController.php").write_text(
+                "<?php\nnamespace App\\Http\\Controllers;\nclass OrderController extends Controller {\n"
+                "  public function index() { return []; }\n  public function show($id) { return []; }\n  public function store() { return []; }\n  public function update($id) { return []; }\n  public function destroy($id) { return []; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (php_dir / "routes" / "api.php").write_text(
+                "<?php\nuse App\\Http\\Controllers\\OrderController;\nuse Illuminate\\Support\\Facades\\Route;\n"
+                "Route::apiResource('orders', OrderController::class)->middleware(['auth:admin', 'verified', 'role:manager']);\n",
+                encoding="utf-8",
+            )
+            (php_dir / "routes" / "web.php").write_text(
+                "<?php\nuse Illuminate\\Support\\Facades\\Route;\n"
+                "Route::get('/dashboard', fn () => view('dashboard'))->middleware(['auth:admin', 'verified']);\n",
+                encoding="utf-8",
+            )
+
+            audit_dir = ws / ".laravel-migrate" / "audit"
+            audit_mod.audit_laravel_app(php_dir, audit_dir)
+
+            go_dir = ws / "custom-guard-go"
+            (go_dir / "routes").mkdir(parents=True)
+            (go_dir / "handlers").mkdir(parents=True)
+            (go_dir / "database" / "migrations").mkdir(parents=True)
+            (go_dir / "database" / "migrations" / "migrations.go").write_text("package migrations\n", encoding="utf-8")
+            (go_dir / "go.mod").write_text("module example.com/customguard\n\ngo 1.25\n", encoding="utf-8")
+            scaffold_mod.generate_from_audit(audit_dir, go_dir, "go", allow_overwrite=True)
+
+            go_auth = (go_dir / "handlers" / "auth" / "auth.go").read_text(encoding="utf-8")
+            self.assertIn("FROM admins WHERE LOWER(username)", go_auth)
+            self.assertIn('r.Session().Put("_auth.web.id"', go_auth)
+            self.assertIn("resolveSessionActorID", go_auth)
+
+            go_sanctum = (go_dir / "middleware" / "sanctum.go").read_text(encoding="utf-8")
+            self.assertIn("FROM admins WHERE id = ?", go_sanctum)
+            self.assertIn("RequireVerifiedEmail", go_sanctum)
+
+            go_rbac = (go_dir / "middleware" / "rbac.go").read_text(encoding="utf-8")
+            self.assertIn("ResolveAuthActor(r)", go_rbac)
+            self.assertIn("FROM admins WHERE id = ?", go_rbac)
+
+            go_api = (go_dir / "routes" / "laravel_migrate_generated.go").read_text(encoding="utf-8")
+            self.assertIn("middleware.RequireVerifiedEmail()", go_api)
+            self.assertIn('middleware.RequireRoleOrPermission("role:manager")', go_api)
+
+            go_web = (go_dir / "routes" / "laravel_migrate_web_generated.go").read_text(encoding="utf-8")
+            self.assertIn("r.Session().RegenerateToken()", go_web)
+            self.assertIn('Path:     "/app"', go_web)
+            self.assertIn('Domain:   ".example.com"', go_web)
+            self.assertIn("http.SameSiteStrictMode", go_web)
+            self.assertIn("middleware.RequireVerifiedEmail()", go_web)
+
+            go_orders = (go_dir / "handlers" / "orders" / "orders.go").read_text(encoding="utf-8")
+            self.assertIn("(&policies.OrderPolicy{}).View(r.Context(), uid, item)", go_orders)
+            self.assertIn("(&policies.OrderPolicy{}).Update(r.Context(), uid, item)", go_orders)
+            self.assertIn("(&policies.OrderPolicy{}).Delete(r.Context(), uid, item)", go_orders)
+
+            rs_dir = ws / "custom-guard-rust"
+            (rs_dir / "src" / "models").mkdir(parents=True)
+            (rs_dir / "src" / "http" / "handlers").mkdir(parents=True)
+            (rs_dir / "src" / "routes").mkdir(parents=True)
+            (rs_dir / "database" / "migrations").mkdir(parents=True)
+            (rs_dir / "Cargo.toml").write_text('[package]\nname = "custom_guard_rust"\nversion = "0.1.0"\n', encoding="utf-8")
+            (rs_dir / "src" / "app.rs").write_text(
+                "pub fn configure() -> ApplicationBuilder {\n    Application::configure()\n        .with_routing(routes::register)\n}\n",
+                encoding="utf-8",
+            )
+            scaffold_mod.generate_from_audit(audit_dir, rs_dir, "rust", allow_overwrite=True)
+
+            rs_app = (rs_dir / "src" / "app.rs").read_text(encoding="utf-8")
+            self.assertIn("PreventRequestForgery::new()", rs_app)
+
+            rs_auth = (rs_dir / "src" / "http" / "handlers" / "auth.rs").read_text(encoding="utf-8")
+            self.assertIn("FROM admins WHERE LOWER(username)", rs_auth)
+            self.assertIn('sess.put("_auth.web.id"', rs_auth)
+            self.assertIn("auth_session_user_id", rs_auth)
+
+            rs_sanctum = (rs_dir / "src" / "http" / "middleware" / "sanctum.rs").read_text(encoding="utf-8")
+            self.assertIn("resolve_auth_actor", rs_sanctum)
+            self.assertIn("FROM admins WHERE id =", rs_sanctum)
+            self.assertIn("require_verified_email", rs_sanctum)
+
+            rs_rbac = (rs_dir / "src" / "http" / "middleware" / "rbac.rs").read_text(encoding="utf-8")
+            self.assertIn("resolve_auth_actor(request)", rs_rbac)
+            self.assertIn("FROM admins WHERE id =", rs_rbac)
+
+            rs_api = (rs_dir / "src" / "routes" / "api.rs").read_text(encoding="utf-8")
+            self.assertIn("require_verified_email", rs_api)
+            self.assertIn("require_rbac_role_manager", rs_api)
+
+            rs_web = (rs_dir / "src" / "routes" / "web.rs").read_text(encoding="utf-8")
+            self.assertIn("sess.regenerate_token()", rs_web)
+            self.assertIn("Path=/app; Domain=.example.com; SameSite=Strict", rs_web)
+            self.assertIn("require_verified_email", rs_web)
+
+            rs_orders = (rs_dir / "src" / "http" / "handlers" / "orders.rs").read_text(encoding="utf-8")
+            self.assertIn("OrderPolicy::view(", rs_orders)
+            self.assertIn("OrderPolicy::update(", rs_orders)
+            self.assertIn("OrderPolicy::delete(", rs_orders)
+
+    def test_signed_storage_multiprovider_webhooks_observers_and_broadcast_auth_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            php_dir = ws / "webhook-storage-php"
+            for d in (
+                "app/Events",
+                "app/Http/Controllers",
+                "app/Models",
+                "app/Observers",
+                "config",
+                "database/migrations",
+                "routes",
+            ):
+                (php_dir / d).mkdir(parents=True, exist_ok=True)
+            (php_dir / "composer.json").write_text('{"require":{"laravel/framework":"^11.0"}}', encoding="utf-8")
+            (php_dir / "config" / "filesystems.php").write_text(
+                "<?php\nreturn ['disks' => ['public' => ['driver' => 'local']]];\n",
+                encoding="utf-8",
+            )
+            (php_dir / "database" / "migrations" / "2024_01_01_000001_create_orders_and_webhooks.php").write_text(
+                "<?php\nuse Illuminate\\Database\\Migrations\\Migration;\nuse Illuminate\\Database\\Schema\\Blueprint;\nuse Illuminate\\Support\\Facades\\Schema;\n"
+                "return new class extends Migration {\n  public function up(): void {\n"
+                "    Schema::create('users', function (Blueprint $table) { $table->id(); $table->string('email'); $table->string('password'); });\n"
+                "    Schema::create('orders', function (Blueprint $table) { $table->id(); $table->string('code'); });\n"
+                "    Schema::create('webhook_events', function (Blueprint $table) { $table->id(); $table->string('event_id')->unique(); $table->text('payload'); $table->timestamps(); });\n"
+                "  }\n};\n",
+                encoding="utf-8",
+            )
+            (php_dir / "app" / "Models" / "Order.php").write_text(
+                "<?php\nnamespace App\\Models;\nuse App\\Observers\\OrderObserver;\nuse Illuminate\\Database\\Eloquent\\Attributes\\ObservedBy;\n"
+                "use Illuminate\\Database\\Eloquent\\Model;\n#[ObservedBy([OrderObserver::class])]\nclass Order extends Model { protected $fillable = ['code']; }\n",
+                encoding="utf-8",
+            )
+            (php_dir / "app" / "Observers" / "OrderObserver.php").write_text(
+                "<?php\nnamespace App\\Observers;\nclass OrderObserver { public function created($order): void {} }\n",
+                encoding="utf-8",
+            )
+            (php_dir / "app" / "Events" / "OrderCreated.php").write_text(
+                "<?php\nnamespace App\\Events;\nclass OrderCreated {}\n",
+                encoding="utf-8",
+            )
+            (php_dir / "app" / "Http" / "Controllers" / "OrderController.php").write_text(
+                "<?php\nnamespace App\\Http\\Controllers;\nclass OrderController extends Controller {\n"
+                "  public function index() { return []; }\n  public function show($id) { return []; }\n"
+                "  public function store() { return []; }\n  public function update($id) { return []; }\n"
+                "  public function destroy($id) { return []; }\n  public function download($id) { return response()->download('a.pdf'); }\n}\n",
+                encoding="utf-8",
+            )
+            (php_dir / "routes" / "api.php").write_text(
+                "<?php\nuse App\\Http\\Controllers\\OrderController;\nuse Illuminate\\Support\\Facades\\Route;\n"
+                "Route::apiResource('orders', OrderController::class);\n"
+                "Route::post('/webhooks/stripe', fn () => response()->json(['ok' => true]));\n"
+                "Route::post('/webhooks/shopify', fn () => response()->json(['ok' => true]));\n",
+                encoding="utf-8",
+            )
+            (php_dir / "routes" / "channels.php").write_text(
+                "<?php\nuse Illuminate\\Support\\Facades\\Broadcast;\nBroadcast::channel('orders.{orderId}', fn ($user, $orderId) => true);\n",
+                encoding="utf-8",
+            )
+
+            audit_dir = ws / ".laravel-migrate" / "audit"
+            audit_mod.audit_laravel_app(php_dir, audit_dir)
+
+            go_dir = ws / "go-target"
+            (go_dir / "routes").mkdir(parents=True)
+            (go_dir / "handlers").mkdir(parents=True)
+            (go_dir / "database" / "migrations").mkdir(parents=True)
+            (go_dir / "database" / "migrations" / "migrations.go").write_text("package migrations\n", encoding="utf-8")
+            (go_dir / "go.mod").write_text("module example.com/whapp\n\ngo 1.25\n", encoding="utf-8")
+            scaffold_mod.generate_from_audit(audit_dir, go_dir, "go", allow_overwrite=True)
+
+            go_stor = (go_dir / "handlers" / "storage_compat" / "storage_compat.go").read_text(encoding="utf-8")
+            self.assertIn("urls.TemporarySignedURL", go_stor)
+            self.assertIn("r.HasValidSignature()", go_stor)
+            self.assertIn('part == ".."', go_stor)
+            self.assertNotIn('strings.Contains(trimmed, "..")', go_stor)
+            self.assertIn("encodeStoragePath", go_stor)
+
+            go_wh = (go_dir / "handlers" / "webhooks" / "webhooks.go").read_text(encoding="utf-8")
+            self.assertIn("VerifyStripeSignature", go_wh)
+            self.assertIn("VerifySvixSignature", go_wh)
+            self.assertIn("X-Shopify-Hmac-Sha256", go_wh)
+            self.assertIn("X-Slack-Signature", go_wh)
+            self.assertIn("InsertOrIgnore", go_wh)
+            self.assertIn("events.DispatchWebhook", go_wh)
+
+            go_orders = (go_dir / "handlers" / "orders" / "orders.go").read_text(encoding="utf-8")
+            self.assertIn("(&events.OrderObserver{}).Created(", go_orders)
+            self.assertIn("events.HandleOrderCreated(", go_orders)
+
+            go_ch = (go_dir / "channels" / "laravel_migrate_generated_channels.go").read_text(encoding="utf-8")
+            self.assertIn("AuthorizeHTTP", go_ch)
+            go_api = (go_dir / "routes" / "laravel_migrate_generated.go").read_text(encoding="utf-8")
+            self.assertIn('"/broadcasting/auth"', go_api)
+
+            rs_dir = ws / "rust-target"
+            (rs_dir / "src" / "models").mkdir(parents=True)
+            (rs_dir / "src" / "http" / "handlers").mkdir(parents=True)
+            (rs_dir / "src" / "routes").mkdir(parents=True)
+            (rs_dir / "database" / "migrations").mkdir(parents=True)
+            (rs_dir / "Cargo.toml").write_text('[package]\nname = "wh_rust"\nversion = "0.1.0"\n', encoding="utf-8")
+            (rs_dir / "src" / "app.rs").write_text(
+                "pub fn configure() -> ApplicationBuilder {\n    Application::configure()\n        .with_routing(routes::register)\n}\n",
+                encoding="utf-8",
+            )
+            scaffold_mod.generate_from_audit(audit_dir, rs_dir, "rust", allow_overwrite=True)
+
+            rs_stor = (rs_dir / "src" / "http" / "handlers" / "storage_compat.rs").read_text(encoding="utf-8")
+            self.assertIn("laravel::url::temporary_signed_route", rs_stor)
+            self.assertIn("request.has_valid_signature()", rs_stor)
+            self.assertIn("encode_storage_rel", rs_stor)
+
+            rs_wh = (rs_dir / "src" / "http" / "handlers" / "webhooks.rs").read_text(encoding="utf-8")
+            self.assertIn("verify_stripe_sig", rs_wh)
+            self.assertIn("svix-signature", rs_wh)
+            self.assertIn("x-shopify-hmac-sha256", rs_wh)
+            self.assertIn("x-slack-signature", rs_wh)
+            self.assertIn("webhook_events", rs_wh)
+            self.assertIn("crate::events::generated::dispatch_webhook", rs_wh)
+
+            rs_orders = (rs_dir / "src" / "http" / "handlers" / "orders.rs").read_text(encoding="utf-8")
+            self.assertIn("crate::events::generated::OrderObserver::created(", rs_orders)
+            self.assertIn("crate::events::generated::handle_ordercreated(", rs_orders)
+
+            rs_ch = (rs_dir / "src" / "broadcasting" / "generated.rs").read_text(encoding="utf-8")
+            self.assertIn("pub async fn authorize_http", rs_ch)
+            rs_api = (rs_dir / "src" / "routes" / "api.rs").read_text(encoding="utf-8")
+            self.assertIn('"/broadcasting/auth"', rs_api)
+
+    def test_eloquent_relations_encrypted_casts_validation_and_inertia_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            audit_dir = ws / ".laravel-migrate" / "audit"
+            audit_dir.mkdir(parents=True)
+            inv = {
+                "schema_details": {
+                    "schema": {
+                        "users": {
+                            "columns": {
+                                "id": {"type": "INTEGER", "pk": 1, "notnull": True},
+                                "name": {"type": "VARCHAR", "notnull": True},
+                                "email": {"type": "VARCHAR", "notnull": True},
+                                "password": {"type": "VARCHAR", "notnull": True},
+                                "tenant_id": {"type": "INTEGER", "notnull": False},
+                            },
+                            "primary_key": ["id"],
+                            "unique_constraints": [{"name": "users_email_unique", "columns": ["email"]}],
+                            "foreign_keys": [],
+                        },
+                        "personal_access_tokens": {
+                            "columns": {
+                                "id": {"type": "INTEGER", "pk": 1, "notnull": True},
+                                "tokenable_type": {"type": "VARCHAR", "notnull": True},
+                                "tokenable_id": {"type": "INTEGER", "notnull": True},
+                                "token": {"type": "VARCHAR", "notnull": True},
+                                "abilities": {"type": "TEXT", "notnull": False},
+                                "expires_at": {"type": "DATETIME", "notnull": False},
+                                "last_used_at": {"type": "DATETIME", "notnull": False},
+                            },
+                            "primary_key": ["id"],
+                            "unique_constraints": [],
+                            "foreign_keys": [],
+                        },
+                        "profiles": {
+                            "columns": {
+                                "profile_uuid": {"type": "VARCHAR", "pk": 1, "notnull": True},
+                                "user_id": {"type": "INTEGER", "notnull": True},
+                                "tenant_id": {"type": "INTEGER", "notnull": True},
+                                "first_name": {"type": "VARCHAR", "notnull": True},
+                                "last_name": {"type": "VARCHAR", "notnull": True},
+                                "slug": {"type": "VARCHAR", "notnull": True},
+                                "status": {"type": "VARCHAR", "notnull": True},
+                                "payout_code": {"type": "VARCHAR", "notnull": False},
+                                "secret_note": {"type": "TEXT", "notnull": True},
+                                "prefs_payload": {"type": "TEXT", "notnull": False},
+                                "avatar": {"type": "VARCHAR", "notnull": False},
+                                "deleted_at": {"type": "DATETIME", "notnull": False},
+                            },
+                            "primary_key": ["profile_uuid"],
+                            "unique_constraints": [{"name": "profiles_slug_unique", "columns": ["slug"]}],
+                            "foreign_keys": [{"table": "users", "from": ["user_id"], "to": ["id"]}],
+                        },
+                    }
+                },
+                "database": {"default_driver": "pgsql"},
+                "model_details": {
+                    "app/Models/User.php": {
+                        "class": "User",
+                        "table": "users",
+                        "casts": {"password": "hashed"},
+                    },
+                    "app/Models/Profile.php": {
+                        "class": "Profile",
+                        "table": "profiles",
+                        "primary_key": "profile_uuid",
+                        "key_strategy": "uuid_string",
+                        "fillable": ["user_id", "tenant_id", "first_name", "last_name", "slug", "status", "payout_code", "secret_note", "prefs_payload", "avatar"],
+                        "with": ["user"],
+                        "appends": ["full_name"],
+                        "relationships": {"belongsTo": [{"name": "user", "model": "User", "foreign_key": "user_id", "owner_key": "id"}]},
+                        "casts": {"secret_note": "encrypted", "prefs_payload": "encrypted:array"},
+                    },
+                },
+                "request_rules": {
+                    "app/Http/Requests/StoreProfileRequest.php": {
+                        "slug": "required|string|unique:profiles,slug,NULL,profile_uuid,status,active",
+                        "status": "required|string",
+                        "payout_code": "required_if:status,paid,shipped|exclude_if:status,archived|exclude_unless:status,paid",
+                        "avatar": "sometimes|file|min:12|max:2048",
+                    },
+                    "app/Http/Requests/UpdateProfileRequest.php": {
+                        "slug": "sometimes|string|unique:profiles,slug,1,profile_uuid,status,active",
+                        "status": "sometimes|string",
+                        "payout_code": "required_if:status,paid,shipped",
+                        "avatar": "sometimes|image|min:4|max:1024",
+                    },
+                },
+                "policies": [],
+                "routes": [
+                    {"method": "GET", "uri": "api/profiles", "controller": "ProfileController@index", "middleware": ["auth:sanctum"]},
+                    {"method": "POST", "uri": "api/profiles", "controller": "ProfileController@store", "middleware": ["auth:sanctum"]},
+                    {"method": "PATCH", "uri": "api/profiles/{profile_uuid}", "controller": "ProfileController@update", "middleware": ["auth:sanctum"]},
+                    {"method": "GET", "methods": ["GET"], "uri": "dashboard", "controller": "Inertia", "inertia_component": "Dashboard", "middleware": ["web", "auth"]},
+                    {"method": "POST", "methods": ["POST"], "uri": "dashboard/actions", "controller": "Inertia", "inertia_component": "DashboardActions", "middleware": ["web", "auth"]},
+                    {"method": "GET|POST", "methods": ["GET", "POST"], "uri": "preview", "controller": "View", "view": "preview.page", "middleware": ["web"]},
+                ],
+                "webhooks": {"inbound_routes": []},
+                "broadcast_channels": [],
+                "config_policies": {"auth_config": {"default_guard": "web", "guards": {"web": {"driver": "session", "provider": "users"}}, "providers": {"users": {"table": "users", "model": "App\\Models\\User"}}}},
+                "data_compatibility": {"auth_tokens": {"sanctum_detected": True}},
+            }
+            (audit_dir / "inventory.json").write_text(json.dumps(inv, indent=2), encoding="utf-8")
+            (audit_dir / "database.json").write_text(
+                json.dumps({"default_driver": "pgsql", "effective_schema": {"tables": inv["schema_details"]["schema"]}}, indent=2),
+                encoding="utf-8",
+            )
+
+            go_dir = ws / "go-target"
+            (go_dir / "routes").mkdir(parents=True)
+            (go_dir / "handlers").mkdir(parents=True)
+            (go_dir / "database" / "migrations").mkdir(parents=True)
+            (go_dir / "database" / "migrations" / "migrations.go").write_text("package migrations\n", encoding="utf-8")
+            (go_dir / "go.mod").write_text("module example.com/m127\n\ngo 1.25\n", encoding="utf-8")
+            scaffold_mod.generate_from_audit(audit_dir, go_dir, "go", allow_overwrite=True)
+
+            go_prof = (go_dir / "handlers" / "profiles" / "profiles.go").read_text(encoding="utf-8")
+            self.assertIn("helpers.EncryptLaravelString", go_prof)
+            self.assertIn('out["user"]', go_prof)
+            self.assertIn('out["full_name"]', go_prof)
+            self.assertIn("toResourceMap(r, item)", go_prof)
+            self.assertIn('castType := "TEXT"', go_prof)
+            self.assertIn('SELECT CAST(tenant_id AS %s)', go_prof)
+            self.assertNotIn("CAST(tenant_id AS CHAR)", go_prof)
+            self.assertIn('"<>"', go_prof)
+
+            go_web = (go_dir / "routes" / "laravel_migrate_web_generated.go").read_text(encoding="utf-8")
+            self.assertIn("middleware.ResolveAuthActor(r)", go_web)
+            self.assertIn("public/build/manifest.json", go_web)
+            self.assertIn("&#39;", go_web)
+            self.assertIn('.Post("/dashboard/actions"', go_web)
+            self.assertIn('.Match([]string{"GET", "POST"}, "/preview"', go_web)
+
+            rs_dir = ws / "rust-target"
+            (rs_dir / "src" / "models").mkdir(parents=True)
+            (rs_dir / "src" / "http" / "handlers").mkdir(parents=True)
+            (rs_dir / "src" / "routes").mkdir(parents=True)
+            (rs_dir / "database" / "migrations").mkdir(parents=True)
+            (rs_dir / "Cargo.toml").write_text('[package]\nname = "m127_rust"\nversion = "0.1.0"\n', encoding="utf-8")
+            (rs_dir / "src" / "app.rs").write_text(
+                "pub fn configure() -> ApplicationBuilder {\n    Application::configure()\n        .with_routing(routes::register)\n}\n",
+                encoding="utf-8",
+            )
+            scaffold_mod.generate_from_audit(audit_dir, rs_dir, "rust", allow_overwrite=True)
+
+            rs_prof = (rs_dir / "src" / "http" / "handlers" / "profiles.rs").read_text(encoding="utf-8")
+            self.assertIn("encrypt_laravel_payload", rs_prof)
+            self.assertIn("form.secret_note.present()", rs_prof)
+            self.assertNotIn(".as_ref()", rs_prof)
+            self.assertIn('out.insert("user".to_string()', rs_prof)
+            self.assertIn('out.insert("full_name".to_string()', rs_prof)
+            self.assertIn('required_if(status, "paid"), required_if(status, "shipped")', rs_prof)
+            self.assertIn('prohibited_if(status, "archived")', rs_prof)
+            self.assertIn('prohibited_unless(status, "paid")', rs_prof)
+            self.assertIn("min_kilobytes(12), max_kilobytes(2048)", rs_prof)
+            self.assertIn('unique("profiles", "slug", ignore = route::<Profile>("profile_uuid"), filter = col("status").eq("active"))', rs_prof)
+
+            rs_web = (rs_dir / "src" / "routes" / "web.rs").read_text(encoding="utf-8")
+            self.assertIn("verify_sanctum_user_id", rs_web)
+            self.assertIn("public/build/manifest.json", rs_web)
+            self.assertIn("&#39;", rs_web)
+            self.assertIn('route.post("/dashboard/actions"', rs_web)
+            self.assertIn('route.on(&[Method::GET, Method::POST], "/preview"', rs_web)
+
+    def test_go_command_deduplication_and_rust_storage_scanner_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            audit_dir = ws / ".laravel-migrate" / "audit"
+            audit_dir.mkdir(parents=True)
+            inv = {
+                "command_details": [
+                    {"name": "inspire", "file": "app/Console/Commands/Inspire.php", "description": "Display quote"},
+                    {"name": "reports:sync", "file": "app/Console/Commands/ReportsSync.php", "description": "Sync reports"},
+                ],
+                "schema_details": {"schema": []},
+                "routes": [{"method": "GET", "uri": "api/health", "controller": "HealthController@index"}],
+                "storage_disks": ["public"],
+                "model_details": {},
+                "webhooks": {"inbound_routes": []},
+            }
+            (audit_dir / "inventory.json").write_text(json.dumps(inv), encoding="utf-8")
+            (audit_dir / "database.json").write_text(json.dumps({"default_driver": "pgsql", "effective_schema": {"tables": []}}), encoding="utf-8")
+
+            go_dir = ws / "go-app"
+            (go_dir / "commands").mkdir(parents=True)
+            (go_dir / "routes").mkdir(parents=True)
+            (go_dir / "commands" / "inspire.go").write_text("package commands\n\ntype Inspire struct{}\n", encoding="utf-8")
+            (go_dir / "commands" / "commands.go").write_text("package commands\n\nvar All = []any{}\n", encoding="utf-8")
+            (go_dir / "go.mod").write_text("module example.com/cmd_dedup\n\ngo 1.25\n\nrequire go.laravel.com v0.3.0\n", encoding="utf-8")
+            scaffold_mod.generate_from_audit(audit_dir, go_dir, "go", allow_overwrite=True)
+
+            gen_cmds = (go_dir / "commands" / "laravel_migrate_generated_commands.go").read_text(encoding="utf-8")
+            self.assertNotIn("type Inspire struct{}", gen_cmds)
+            self.assertIn("type ReportsSync struct{}", gen_cmds)
+            go_web = (go_dir / "routes" / "laravel_migrate_web_generated.go").read_text(encoding="utf-8")
+            self.assertNotIn('"/storage/{path...}"', go_web)
+            self.assertIn('"/storage/download/{path...}"', go_web)
+            self.assertIn('"/storage/presign/{path...}"', go_web)
+
+            rs_dir = ws / "rs-app"
+            (rs_dir / "src" / "http" / "handlers").mkdir(parents=True)
+            (rs_dir / "src" / "routes").mkdir(parents=True)
+            (rs_dir / "src" / "console").mkdir(parents=True)
+            (rs_dir / "src" / "console" / "inspire.rs").write_text(
+                'use laravel::console::command;\n#[command("inspire")]\npub async fn inspire() -> laravel::Result<()> { Ok(()) }\n',
+                encoding="utf-8",
+            )
+            (rs_dir / "src" / "console" / "mod.rs").write_text("pub mod inspire;\n", encoding="utf-8")
+            (rs_dir / "Cargo.toml").write_text('[package]\nname = "cmd_dedup"\nversion = "0.1.0"\n', encoding="utf-8")
+            scaffold_mod.generate_from_audit(audit_dir, rs_dir, "rust", allow_overwrite=True)
+            rs_cmds = (rs_dir / "src" / "console" / "generated.rs").read_text(encoding="utf-8")
+            self.assertNotIn("pub async fn inspire()", rs_cmds)
+            self.assertIn("pub async fn reports_sync()", rs_cmds)
+            storage_rs = (rs_dir / "src" / "http" / "handlers" / "storage_compat.rs").read_text(encoding="utf-8")
+            self.assertIn("const HEX: &[u8; 16]", storage_rs)
+            sec_res = sec_mod.scan_target(rs_dir, "rust")
+            self.assertEqual(sec_res["status"], "verified", sec_res)
+
 
 if __name__ == "__main__":
     unittest.main()

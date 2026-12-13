@@ -130,6 +130,13 @@ class TestGoToolchainCrudCompile(unittest.TestCase):
                 "});\n",
                 encoding="utf-8",
             )
+            (php_dir / "routes" / "web.php").write_text(
+                "<?php\nuse Illuminate\\Support\\Facades\\Route;\nuse Inertia\\Inertia;\n"
+                "Route::middleware(['auth'])->get('/dashboard', fn () => Inertia::render('Dashboard'));\n"
+                "Route::post('/dashboard/action', fn () => Inertia::render('DashboardAction'));\n"
+                "Route::match(['GET', 'POST'], '/preview', fn () => view('preview'));\n",
+                encoding="utf-8",
+            )
             audit_dir = ws / ".laravel-migrate" / "audit"
             audit_mod.audit_laravel_app(php_dir, audit_dir)
             go_dir = ws / "legacy-go"

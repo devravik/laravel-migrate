@@ -655,6 +655,52 @@ exclude (
             self.assertEqual(len(report["custom_repositories"]), 1)
             self.assertEqual(report["custom_repositories"][0]["type"], "vcs")
 
+    def test_prerelease_blocking_dbal_cors_and_vanity_go_license_resolution(self) -> None:
+        def _vanity_get(url: str, _headers: dict[str, str], _timeout: float) -> tuple[int, str]:
+            if url.endswith("/@latest"):
+                return 200, json.dumps({"Version": "v1.2.3-rc.1", "Time": "2026-10-01T00:00:00Z"})
+            if url.endswith(".mod"):
+                return 200, "module go.example.com/pkg\ngo 1.24\n"
+            if "pkg.go.dev/go.example.com/pkg" in url:
+                return 200, '<html><meta name="go-source" content="go.example.com/pkg https://github.com/example/pkg"><div data-test-id="UnitHeader-license"><a href="/licenses">MIT</a></div></html>'
+            return 404, ""
+
+        from discovery.go_ecosystem import fetch_go_module_metadata
+        from verification.compatibility import evaluate_mandatory_criteria
+
+        vanity_meta = fetch_go_module_metadata("go.example.com/pkg", http_get=_vanity_get)
+        self.assertEqual(vanity_meta["repository_url"], "https://github.com/example/pkg")
+        self.assertEqual(vanity_meta["license"], "MIT")
+
+        _, overall = evaluate_mandatory_criteria(
+            registry="go",
+            required_capabilities=["logging"],
+            candidate_purpose="Logging",
+            llm_feature_matrix=[],
+            maintenance_info={"status": "active", "stars": 500},
+            security_info={"status": "verified_no_known_advisories"},
+            license_info={"status": "verified", "category": "permissive"},
+            toolchain_info={"status": "compatible"},
+            registry_meta={"lookup_status": "verified_online", "latest_version": "v1.2.3-rc.1", "docs_verified": True, "dependency_count": 2},
+        )
+        self.assertEqual(overall, "partially_verified")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            php_app = Path(tmp) / "app"
+            php_app.mkdir()
+            pkgs = {
+                "composer": {
+                    "require": {"laravel/framework": "^10.0", "doctrine/dbal": "^3.0", "fruitcake/laravel-cors": "^3.0"},
+                    "require-dev": {},
+                },
+                "npm": {"dependencies": {}},
+            }
+            rep = advisor_mod.assess_packages(pkgs, source_dir=php_app, discover=False)
+            by_p = {p["package"]: p for p in rep["packages"]}
+            self.assertEqual(by_p["doctrine/dbal"]["classification"], "not_required")
+            self.assertEqual(by_p["fruitcake/laravel-cors"]["classification"], "native_builtin")
+            self.assertIn("http_cors_headers", by_p["fruitcake/laravel-cors"]["required_capabilities"])
+
 
 if __name__ == "__main__":
     unittest.main()

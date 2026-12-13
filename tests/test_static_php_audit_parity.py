@@ -632,6 +632,181 @@ DB::statement("ALTER TABLE orders ADD CONSTRAINT chk_tax CHECK (tax >= 0)");
             self.assertTrue(any("chk_tax" in str(c.get("name", "")) for c in tbl["checks"]))
             self.assertIn("tax >= 0", tbl["check_constraints"])
 
+    def test_legacy_routes_models_squashed_dumps_and_cutover_config_parity(self) -> None:
+        planner_mod = _load("planner_parity_check", "engine/migration-planner/planner.py")
+        discover_mod = _load("discover_parity_check", "engine/framework-intelligence/discover.py")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            app = ws / "legacy-php"
+            for rel in (
+                "app/Models",
+                "app/Traits",
+                "app/Http/Controllers/Api",
+                "app/Http/Controllers/Web",
+                "app/Domains/Billing/Requests",
+                "app/Domains/Billing/Policies",
+                "app/Jobs",
+                "app/Mail",
+                "app/Providers",
+                "bootstrap",
+                "config",
+                "database/migrations",
+                "database/schema",
+                "routes",
+            ):
+                (app / rel).mkdir(parents=True, exist_ok=True)
+            (app / "composer.json").write_text(json.dumps({"require": {"laravel/framework": "^11.0"}}), encoding="utf-8")
+            (app / ".env").write_text("DB_CONNECTION=mysql\nSESSION_COOKIE=erp_sess\nREDIS_PREFIX=erp_cache_\n", encoding="utf-8")
+            (app / "config" / "app.php").write_text("<?php return ['cipher' => 'AES-256-CBC', 'timezone' => 'UTC'];\n", encoding="utf-8")
+            (app / "config" / "database.php").write_text(
+                "<?php return ['default' => env('DB_CONNECTION', 'mysql'), 'connections' => ['mysql' => ['driver' => 'mysql', 'prefix' => 'erp_']], 'redis' => ['options' => ['prefix' => env('REDIS_PREFIX', 'laravel_database_')]]];\n",
+                encoding="utf-8",
+            )
+            (app / "config" / "auth.php").write_text(
+                "<?php return ['defaults' => ['guard' => 'admin'], 'guards' => ['web' => ['driver' => 'session', 'provider' => 'users'], 'admin' => ['driver' => 'session', 'provider' => 'admins']], 'providers' => ['admins' => ['driver' => 'eloquent', 'model' => App\\\\Models\\\\Admin::class]], 'passwords' => ['admins' => ['table' => 'admin_password_resets']]];\n",
+                encoding="utf-8",
+            )
+            (app / "config" / "session.php").write_text(
+                "<?php return ['driver' => 'redis', 'cookie' => env('SESSION_COOKIE', 'laravel_session'), 'domain' => '.example.com', 'serialization' => 'json'];\n",
+                encoding="utf-8",
+            )
+            (app / "config" / "cache.php").write_text("<?php return ['default' => 'redis', 'prefix' => 'erp_c_'];\n", encoding="utf-8")
+            (app / "bootstrap" / "app.php").write_text(
+                "<?php\nreturn Application::configure(basePath: dirname(__DIR__))->withRouting(web: __DIR__.'/../routes/web.php', api: __DIR__.'/../routes/api_v2.php')->withMiddleware(function ($middleware) { $middleware->statefulApi(); $middleware->throttleWithRedis(); });\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Providers" / "AppServiceProvider.php").write_text(
+                "<?php\nnamespace App\\Providers;\nuse Illuminate\\Database\\Eloquent\\Relations\\Relation;\nuse App\\Models\\User;\nclass AppServiceProvider { public function boot(): void { Relation::enforceMorphMap(['usr' => User::class]); } }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Traits" / "AuditFields.php").write_text(
+                "<?php\nnamespace App\\Traits;\ntrait AuditFields { use \\Illuminate\\Database\\Eloquent\\SoftDeletes; protected $casts = ['meta' => 'array']; }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Models" / "BaseModel.php").write_text(
+                "<?php\nnamespace App\\Models;\nclass BaseModel extends Model { protected $guarded = []; }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Models" / "Person.php").write_text(
+                "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Concerns\\HasUuids;\nclass Person extends BaseModel { use HasUuids, \\App\\Traits\\AuditFields; protected $primaryKey = 'id'; public function uniqueIds(): array { return ['public_id']; } }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Http" / "Controllers" / "Api" / "OrderController.php").write_text(
+                "<?php\nnamespace App\\Http\\Controllers\\Api;\nclass OrderController { public function show($id) { if (!$id) { return response()->json(['message' => 'Not found'], 404); } return response()->json(['order' => ['id' => $id]], 200); } }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Http" / "Controllers" / "Web" / "OrderController.php").write_text(
+                "<?php\nnamespace App\\Http\\Controllers\\Web;\nclass OrderController { public function index() { return view('orders.index'); } }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Domains" / "Billing" / "Requests" / "StoreInvoiceRequest.php").write_text(
+                "<?php\nnamespace App\\Domains\\Billing\\Requests;\nclass StoreInvoiceRequest extends FormRequest { public function rules(): array { return ['sku' => 'required|not_regex:/^(a|b)$/|max:20']; } }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Domains" / "Billing" / "Policies" / "InvoicePolicy.php").write_text(
+                "<?php\nnamespace App\\Domains\\Billing\\Policies;\nclass InvoicePolicy { public function update($u, $inv): bool { return true; } }\n",
+                encoding="utf-8",
+            )
+            (app / "app" / "Jobs" / "SyncLedger.php").write_text("<?php\nclass SyncLedger implements ShouldQueue { public function handle(): void {} }\n", encoding="utf-8")
+            (app / "app" / "Mail" / "InvoiceMail.php").write_text("<?php\nclass InvoiceMail extends Mailable { public function envelope() { return new Envelope(subject: 'Inv'); } }\n", encoding="utf-8")
+            (app / "routes" / "web.php").write_text(
+                "<?php\nRoute::get('/ping', ['as' => 'ping.check', 'middleware' => [RoleMiddleware::class . ':admin'], 'uses' => 'Web\\\\OrderController@index']);\nRoute::resource('orders', 'OrderController');\nRoute::redirect('/go-old', '/ping');\nRoute::get('/void-cb', function (): void { return; });\n",
+                encoding="utf-8",
+            )
+            (app / "routes" / "api_v2.php").write_text(
+                "<?php\nRoute::prefix('api/v2')->group(static function (): void { Route::apiResource('statuses', \\App\\Http\\Controllers\\Api\\OrderController::class); });\n",
+                encoding="utf-8",
+            )
+            (app / "routes" / "console.php").write_text(
+                "<?php\nArtisan::command('erp:reconcile {id}', function () {})->purpose('Reconcile ERP');\nSchedule::command('erp:reconcile')->twiceDailyAt(1, 13, 15);\n",
+                encoding="utf-8",
+            )
+            (app / "database" / "schema" / "mysql-schema.sql").write_text(
+                "CREATE TABLE `people` (`id` bigint NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`));\n"
+                "INSERT INTO `migrations` VALUES (1,'2020_01_01_000000_create_people_table',1);\n",
+                encoding="utf-8",
+            )
+            (app / "database" / "migrations" / "2024_01_01_000000_create_temp_table.php").write_text(
+                "<?php\nSchema::connection('billing')->create('temp_logs', static function (Blueprint $table): void { $table->id(); $table->string('legacy'); $table->string('gone'); });\n"
+                "DB::statement('ALTER TABLE temp_logs RENAME COLUMN legacy TO notes');\n",
+                encoding="utf-8",
+            )
+            (app / "database" / "migrations" / "2024_01_02_000000_drop_temp_and_build_invoices.php").write_text(
+                "<?php\nSchema::dropIfExists('temp_logs');\n"
+                "Schema::create('invoices', static function (Blueprint $table) { $table->id(); $table->unsignedBigInteger('person_id'); $table->string('dead_a'); $table->string('dead_b'); $table->dropColumns(['dead_a', 'dead_b']); $table->foreign('person_id')->on('people')->references('id')->cascadeOnDelete(); });\n",
+                encoding="utf-8",
+            )
+
+            audit_res = audit_mod.audit_laravel_app(app, ws / ".laravel-migrate" / "audit")
+            inv = audit_res["inventory"]
+            db = audit_res["database"]
+
+            self.assertIn("2020_01_01_000000_create_people_table", [m["migration_id"] for m in db["migration_history"]])
+            self.assertEqual(db["driver"], "mysql")
+            self.assertEqual(db["table_prefix"], "erp_")
+            self.assertNotIn("temp_logs", db["created_tables"])
+            inv_tbl = db["effective_schema"]["invoices"]
+            self.assertIn("person_id", inv_tbl["columns"])
+            self.assertNotIn("dead_a", inv_tbl["columns"])
+            self.assertEqual(inv_tbl["foreign_keys"][0]["table"], "people")
+            self.assertEqual(inv_tbl["foreign_keys"][0]["references"], ["id"])
+
+            self.assertEqual(inv["data_compatibility"]["morph_map"]["usr"], "App\\Models\\User")
+            self.assertTrue(inv["mailables"])
+            self.assertEqual(inv["tenancy_and_databases"]["default_driver"], "mysql")
+
+            person = inv["model_details"]["app/Models/Person.php"]
+            self.assertEqual(person["table"], "people")
+            self.assertTrue(person["soft_deletes"])
+            self.assertEqual(person["casts"]["meta"], "array")
+            self.assertEqual(person["key_strategy"], "auto_increment_int")
+
+            req_r = inv["request_rules"]["app/Domains/Billing/Requests/StoreInvoiceRequest.php"]
+            self.assertEqual(req_r["sku"], "required|not_regex:/^(a|b)$/|max:20")
+            self.assertIn("app/Domains/Billing/Policies/InvoicePolicy.php", inv["policies"])
+
+            api_show = next(r for r in inv["routes"] if r["uri"] == "/api/v2/statuses/{id}" or r["uri"] == "/api/v2/statuses/{status}")
+            self.assertFalse(api_show["uri"].startswith("/api/api/"))
+            ping_rt = next(r for r in inv["routes"] if r["uri"] == "/ping")
+            self.assertIn("RoleMiddleware:admin", ping_rt["middleware"])
+            self.assertEqual(inv["controller_actions"]["App\\Http\\Controllers\\Api\\OrderController"]["methods"]["show"]["response_wrapper"], "order")
+
+            self.assertEqual(inv["config_policies"]["auth_config"]["default_guard"], "admin")
+            self.assertEqual(inv["config_policies"]["session_config"]["cookie"], "erp_sess")
+            self.assertEqual(inv["config_policies"]["session_config"]["serialization"], "json")
+            self.assertEqual(inv["config_policies"]["redis_prefix"], "erp_cache_")
+            self.assertTrue(inv["config_policies"]["laravel11_stateful_api"])
+            self.assertTrue(inv["config_policies"]["throttle_with_redis"])
+            self.assertTrue(any(c["name"] == "erp:reconcile" for c in inv["command_details"]))
+            self.assertIn("twiceDailyAt(1, 13, 15)", inv["schedules"][0]["frequencies"])
+
+            plan_res = planner_mod.generate_migration_plan(
+                audit_dir=ws / ".laravel-migrate" / "audit",
+                target_kind="go",
+                target_path=ws / "go-target",
+                framework_intel_dir=ws / ".laravel-migrate" / "fi",
+                contracts_dir=ws / ".laravel-migrate" / "contracts",
+                output_dir=ws / ".laravel-migrate" / "plans" / "go",
+                source_dir=app,
+            )
+            plan_json = json.loads((ws / ".laravel-migrate" / "plans" / "go" / "plan.json").read_text(encoding="utf-8"))
+            self.assertIn("queues", [f["feature"] for f in plan_json["features"]])
+            statuses_feat = next(f for f in plan_json["features"] if f["feature"] == "statuses")
+            self.assertIn("app/Http/Controllers/Api/OrderController.php", statuses_feat["source"]["files"])
+            self.assertNotIn("app/Http/Controllers/Web/OrderController.php", statuses_feat["source"]["files"])
+            self.assertTrue((ws / ".laravel-migrate" / "plans" / "go" / "plan.json").is_file())
+
+            # Verify Cargo workspace inheritance resolves edition & rust-version cleanly
+            rs_ws = ws / "rust-ws"
+            rs_crate = rs_ws / "crates" / "app"
+            rs_crate.mkdir(parents=True, exist_ok=True)
+            (rs_ws / "Cargo.toml").write_text('[workspace.package]\nedition = "2024"\nrust-version = "1.87"\n', encoding="utf-8")
+            (rs_crate / "Cargo.toml").write_text('[package]\nname = "app"\nedition.workspace = true\nrust-version.workspace = true\n', encoding="utf-8")
+            v_info = discover_mod.extract_version_info(rs_crate, "rust")
+            self.assertEqual(v_info["language_edition"], "2024")
+            self.assertEqual(v_info["language_version"], "1.87")
+
 
 if __name__ == "__main__":
     unittest.main()

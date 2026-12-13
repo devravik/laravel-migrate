@@ -171,8 +171,14 @@ def _slug_from_uri(uri: str) -> str:
     if not clean:
         return "root"
     parts = [p for p in clean.split("/") if p and not p.startswith("{")]
-    while len(parts) > 1 and parts[0].lower() in ("api", "v1", "v2", "v3", "admin", "internal"):
+    while len(parts) > 1 and parts[0].lower() in ("api", "v1", "v2", "v3", "v4", "admin", "internal"):
         parts = parts[1:]
+    if len(parts) >= 2:
+        # Cluster nested resources such as /orders/{order}/items under orders_items when leaf is distinct
+        base = parts[0].lower()
+        leaf = parts[-1].lower()
+        if leaf and leaf != base and leaf not in ("index", "store", "show", "update", "destroy", "edit", "create", "restore"):
+            return re.sub(r"[^a-z0-9_]+", "_", base).strip("_") or "root"
     return re.sub(r"[^a-z0-9_]+", "_", (parts[0] if parts else "root").lower()).strip("_") or "root"
 
 
@@ -848,12 +854,19 @@ def _detect_locks_and_transactions(
     source_dir: Path | None,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
-    pre_locks = inventory.get("locks_and_transactions") or []
+    pre_locks = [
+        *(inventory.get("locks_and_transactions") or []),
+        *(inventory.get("concurrency_and_locks") or []),
+    ]
     src_set = set(matched_src)
     if isinstance(pre_locks, list):
         for item in pre_locks:
             if isinstance(item, dict) and (not item.get("file") or item.get("file") in src_set):
-                findings.append(item)
+                norm_item = dict(item)
+                if "patterns" not in norm_item and isinstance(norm_item.get("primitives"), list):
+                    norm_item["patterns"] = list(norm_item["primitives"])
+                if norm_item not in findings:
+                    findings.append(norm_item)
     if source_dir and matched_src:
         lock_re = re.compile(
             r"\b(DB::transaction|DB::beginTransaction|lockForUpdate|sharedLock|Cache::lock|withoutGlobalScope|withoutGlobalScopes)\b"
@@ -1363,21 +1376,44 @@ def generate_migration_plan(
             if _slug_from_uri(str(r.get("uri", "/"))) == feat
         ]
         matched_src = _match_files(all_source_files, feat)
+        ctrl_by_short: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for ck, cm in controller_actions.items():
+            short_ck = str(ck).split("\\")[-1]
+            ctrl_by_short.setdefault(short_ck, []).append((str(ck), cm))
+
+        matched_ctrl_fqcns: set[str] = set()
         for route in matched_routes:
             if route.get("file"):
                 matched_src.append(str(route["file"]))
+            ctrl_fqcn_h = str(route.get("controller_fqcn") or "").split("@")[0].lstrip("\\")
             ctrl_hint = str(route.get("controller") or route.get("action") or "")
-            if ctrl_hint:
+            if ctrl_fqcn_h and ctrl_fqcn_h in controller_actions and controller_actions[ctrl_fqcn_h].get("file"):
+                matched_src.append(str(controller_actions[ctrl_fqcn_h]["file"]))
+                matched_ctrl_fqcns.add(ctrl_fqcn_h)
+            elif ctrl_hint:
                 ctrl_cls = ctrl_hint.split("@")[0].split("::")[0].split("\\")[-1]
                 if ctrl_cls in controller_actions and controller_actions[ctrl_cls].get("file"):
                     matched_src.append(str(controller_actions[ctrl_cls]["file"]))
+                    matched_ctrl_fqcns.add(ctrl_cls)
+                else:
+                    cands = ctrl_by_short.get(ctrl_cls) or []
+                    if len(cands) == 1 and cands[0][1].get("file"):
+                        matched_src.append(str(cands[0][1]["file"]))
+                        matched_ctrl_fqcns.add(cands[0][0])
+                    elif cands:
+                        # Prefer controller whose file path matches feature slug or route file prefix
+                        for fq, cm in cands:
+                            cf = str(cm.get("file") or "")
+                            if cf and (_match_files([cf], feat) or any(tok in cf.lower() for tok in feat.split("_") if len(tok) >= 3)):
+                                matched_src.append(cf)
+                                matched_ctrl_fqcns.add(fq)
         matched_src = sorted(set(matched_src))
 
         # Match controllers & follow form_requests / views / api_resources references
         matched_ctrl_map: dict[str, Any] = {}
         for cname, cmeta in controller_actions.items():
             cfile = str(cmeta.get("file") or "")
-            if cfile in matched_src or _match_files([cfile], feat):
+            if cname in matched_ctrl_fqcns or cfile in matched_src or (len(ctrl_by_short.get(str(cname).split("\\")[-1], [])) <= 1 and _match_files([cfile], feat)):
                 matched_ctrl_map[cname] = cmeta
                 if cfile and cfile not in matched_src:
                     matched_src.append(cfile)
@@ -1647,6 +1683,15 @@ def generate_migration_plan(
     if has_console:
         extra_d = ["multi_tenancy"] if has_tenancy else []
         subsystem_specs.append(("console", list(inventory.get("commands", [])), ["console", "application_structure", "testing"], ["console-and-commands", "writing-laravel-go-apps", "writing-laravel-rust-apps"], extra_d))
+
+    if inventory.get("jobs") or inventory.get("job_details"):
+        q_files = sorted(
+            {
+                *(str(j) for j in (inventory.get("jobs") or []) if j),
+                *(str(j.get("file")) for j in (inventory.get("job_details") or []) if isinstance(j, dict) and j.get("file")),
+            }
+        )
+        subsystem_specs.append(("queues", q_files, ["queues_and_workflows", "testing"], ["queues-and-workflows"], []))
 
     if inventory.get("schedules"):
         src_files = sorted({str(s.get("file", "")) for s in inventory.get("schedules", []) if s.get("file")})
