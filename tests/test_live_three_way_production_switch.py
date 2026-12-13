@@ -892,7 +892,8 @@ class TestLiveThreeWayProductionSwitch(unittest.TestCase):
                     workspace=ws,
                 )
                 self.assertTrue(coex_rs["coexistence_verified"], coex_rs)
-                (mig / "verification" / "rust" / "rollback-rehearsal.json").write_text(json.dumps(coex_rs, indent=2), encoding="utf-8")
+                rb_art_path_rs = mig / "verification" / "rust" / "rollback-rehearsal.json"
+                rb_art_path_rs.write_text(json.dumps(coex_rs, indent=2), encoding="utf-8")
                 st_res = state_mod.record_state_verification(
                     ws,
                     boundary_id="state.database_records",
@@ -902,7 +903,7 @@ class TestLiveThreeWayProductionSwitch(unittest.TestCase):
                     rollback_verified=True,
                     approved=True,
                     evidence_artifact=db_art_path,
-                    rollback_artifact=rb_art_path,
+                    rollback_artifact=rb_art_path_rs,
                     test_suite="live-three-way-switch",
                     command="coexist-verify php go rust",
                     exit_code=0,
