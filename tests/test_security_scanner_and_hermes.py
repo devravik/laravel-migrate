@@ -652,6 +652,32 @@ class TestSecurityScannerAndHermes(unittest.TestCase):
             rs_down = [f for f in rs_res["blocking_findings"] if f["rule"] == "route_auth_downgrade"]
             self.assertEqual(len(rs_down), 2, rs_down)
 
+    def test_security_scanner_distinguishes_url_encoding_push_str_from_sql_builder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            clean_rs = ws / "clean-rs"
+            (clean_rs / "src" / "http" / "handlers").mkdir(parents=True)
+            (clean_rs / "src" / "http" / "handlers" / "url_encode.rs").write_text(
+                'fn pct(b: u8, out: &mut String) {\n'
+                '    out.push_str(&format!("%{b:02X}"));\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            clean_res = sec_mod.scan_target(clean_rs, "rust")
+            self.assertEqual(clean_res["status"], "verified", clean_res)
+
+            dirty_rs = ws / "dirty-rs"
+            (dirty_rs / "src" / "http" / "handlers").mkdir(parents=True)
+            (dirty_rs / "src" / "http" / "handlers" / "orders.rs").write_text(
+                'fn build_q(uid: i64, sql: &mut String) {\n'
+                '    sql.push_str(&format!(" AND user_id = {}", uid));\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            dirty_res = sec_mod.scan_target(dirty_rs, "rust")
+            self.assertEqual(dirty_res["status"], "failed", dirty_res)
+            self.assertIn("raw_sql_multiline_builder", {f["rule"] for f in dirty_res["blocking_findings"]})
+
 
 if __name__ == "__main__":
     unittest.main()

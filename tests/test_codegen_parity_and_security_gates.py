@@ -1003,6 +1003,47 @@ return Application::configure(basePath: dirname(__DIR__))
             self.assertIn('route.post("/dashboard/actions"', rs_web)
             self.assertIn('route.on(&[Method::GET, Method::POST], "/preview"', rs_web)
 
+    def test_go_command_deduplication_and_rust_storage_scanner_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            audit_dir = ws / ".laravel-migrate" / "audit"
+            audit_dir.mkdir(parents=True)
+            inv = {
+                "command_details": [
+                    {"name": "inspire", "file": "app/Console/Commands/Inspire.php", "description": "Display quote"},
+                    {"name": "reports:sync", "file": "app/Console/Commands/ReportsSync.php", "description": "Sync reports"},
+                ],
+                "schema_details": {"schema": []},
+                "routes": [{"method": "GET", "uri": "api/health", "controller": "HealthController@index"}],
+                "storage_disks": ["public"],
+                "model_details": {},
+                "webhooks": {"inbound_routes": []},
+            }
+            (audit_dir / "inventory.json").write_text(json.dumps(inv), encoding="utf-8")
+            (audit_dir / "database.json").write_text(json.dumps({"default_driver": "pgsql", "effective_schema": {"tables": []}}), encoding="utf-8")
+
+            go_dir = ws / "go-app"
+            (go_dir / "commands").mkdir(parents=True)
+            (go_dir / "routes").mkdir(parents=True)
+            (go_dir / "commands" / "inspire.go").write_text("package commands\n\ntype Inspire struct{}\n", encoding="utf-8")
+            (go_dir / "commands" / "commands.go").write_text("package commands\n\nvar All = []any{}\n", encoding="utf-8")
+            (go_dir / "go.mod").write_text("module example.com/cmd_dedup\n\ngo 1.25\n", encoding="utf-8")
+            scaffold_mod.generate_from_audit(audit_dir, go_dir, "go", allow_overwrite=True)
+
+            gen_cmds = (go_dir / "commands" / "laravel_migrate_generated_commands.go").read_text(encoding="utf-8")
+            self.assertNotIn("type Inspire struct{}", gen_cmds)
+            self.assertIn("type ReportsSync struct{}", gen_cmds)
+
+            rs_dir = ws / "rs-app"
+            (rs_dir / "src" / "http" / "handlers").mkdir(parents=True)
+            (rs_dir / "src" / "routes").mkdir(parents=True)
+            (rs_dir / "Cargo.toml").write_text('[package]\nname = "cmd_dedup"\nversion = "0.1.0"\n', encoding="utf-8")
+            scaffold_mod.generate_from_audit(audit_dir, rs_dir, "rust", allow_overwrite=True)
+            storage_rs = (rs_dir / "src" / "http" / "handlers" / "storage_compat.rs").read_text(encoding="utf-8")
+            self.assertIn("const HEX: &[u8; 16]", storage_rs)
+            sec_res = sec_mod.scan_target(rs_dir, "rust")
+            self.assertEqual(sec_res["status"], "verified", sec_res)
+
 
 if __name__ == "__main__":
     unittest.main()

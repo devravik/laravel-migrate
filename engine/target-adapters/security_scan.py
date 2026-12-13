@@ -84,7 +84,7 @@ RAW_SQL_PATTERNS = (
         "raw_sql_multiline_builder",
         re.compile(
             r'["`]\s*(?:SELECT|INSERT|UPDATE|DELETE|WITH|WHERE|AND|OR|ORDER\s+BY|GROUP\s+BY|HAVING)\b[^"`]*["`]\s*\+\s*(?!["`\s]*["`])'
-            r'|(?:\+=|\.push_str\s*\(|\.WriteString\s*\()\s*(?:&?\s*format!\s*\(|fmt\.Sprintf\s*\()',
+            r'|(?:\+=|\.push_str\s*\(|\.WriteString\s*\()\s*(?:&?\s*format!\s*\(|fmt\.Sprintf\s*\()\s*(?:r#*)?["`]\s*(?:SELECT|INSERT|UPDATE|DELETE|WITH|WHERE|AND|OR|ORDER\s+BY|GROUP\s+BY|HAVING|SET|JOIN|VALUES|LIMIT|OFFSET)\b',
             re.IGNORECASE | re.DOTALL,
         ),
     ),

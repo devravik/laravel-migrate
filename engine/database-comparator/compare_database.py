@@ -4163,7 +4163,7 @@ class _StreamSession:
                 lines.append(stripped)
 
     def capture_sync_watermark(self) -> dict[str, Any]:
-        """Capture dialect-native consistent snapshot position (WAL LSN, binlog/GTID, or SQLite data_version)."""
+        """Capture dialect-native consistent snapshot position without risking errors on the active stream pipe."""
         if self.driver in STREAMING_DRIVER_REGISTRY:
             fn = getattr(self, "capture_watermark", None)
             if callable(fn):
@@ -4178,100 +4178,28 @@ class _StreamSession:
                 "data_version": int(dv_row[0]) if dv_row else None,
             }
         if self.driver == "pgsql":
+            info: dict[str, Any] = {"driver": "pgsql", "isolation_mode": self.isolation_mode}
             try:
                 out = self._psql_send_until(
-                    "SELECT COALESCE(pg_current_wal_lsn()::text, '') || '|' || COALESCE(txid_current_snapshot()::text, '');\n"
-                    "\\echo __LM_WM_END__\n",
+                    "SELECT COALESCE(txid_current_snapshot()::text, '');\n\\echo __LM_WM_END__\n",
                     "__LM_WM_END__",
                 )
-                raw = out[0].strip() if out else ""
-                lsn, snap = (raw.split("|", 1) + [""])[:2]
-                return {
-                    "driver": "pgsql",
-                    "isolation_mode": self.isolation_mode,
-                    "wal_lsn": lsn or None,
-                    "txid_snapshot": snap or None,
-                }
+                info["txid_snapshot"] = (out[0].strip() if out else "") or None
             except Exception as exc:
-                return {"driver": "pgsql", "isolation_mode": self.isolation_mode, "watermark_error": str(exc)}
-        if self.driver == "mysql":
-            info: dict[str, Any] = {"driver": "mysql", "isolation_mode": self.isolation_mode}
-            try:
-                g_out = self._mysql_send_until(
-                    "SELECT CONCAT(COALESCE(@@global.gtid_executed, ''), '|', COALESCE(CONNECTION_ID(), 0));\n"
-                    "SELECT '__LM_WM_END__';\n",
-                    "__LM_WM_END__",
+                info["watermark_error"] = str(exc)
+            psql_bin = shutil.which("psql")
+            if psql_bin:
+                lsn_proc = subprocess.run(
+                    [psql_bin, str(self.conn_or_dsn), "-X", "-t", "-A", "-c", "SELECT COALESCE(pg_current_wal_lsn()::text, '');"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
                 )
-                if g_out:
-                    gtid, conn_id = (g_out[0].split("|", 1) + [""])[:2]
-                    info["gtid_executed"] = gtid or None
-                    info["connection_id"] = int(conn_id) if conn_id.isdigit() else None
-            except Exception as exc:
-                info["gtid_error"] = str(exc)
-            try:
-                b_out = self._mysql_send_until("SHOW BINARY LOG STATUS;\nSELECT '__LM_BINLOG_END__';\n", "__LM_BINLOG_END__")
-            except Exception:
-                try:
-                    b_out = self._mysql_send_until("SHOW MASTER STATUS;\nSELECT '__LM_BINLOG_END__';\n", "__LM_BINLOG_END__")
-                except Exception:
-                    b_out = []
-            if b_out:
-                parts = b_out[0].split("\t")
-                info["binlog_file"] = parts[0] if len(parts) > 0 and parts[0] else None
-                info["binlog_position"] = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+                if lsn_proc.returncode == 0:
+                    info["wal_lsn"] = (lsn_proc.stdout or "").strip() or None
             return info
-        return {"driver": self.driver, "isolation_mode": self.isolation_mode}
-
-    def _mysql_send_until(self, sql: str, sentinel: str) -> list[str]:
-        assert self._proc is not None and self._proc.stdin and self._proc.stdout
-        self._proc.stdin.write(sql)
-        self._proc.stdin.flush()
-        lines: list[str] = []
-        while True:
-            line = self._proc.stdout.readline()
-            if line == "":
-                err = self._proc.stderr.read() if self._proc.stderr else ""
-                raise RuntimeError(f"mysql streaming session terminated unexpectedly: {err.strip()}")
-            stripped = line.rstrip("\r\n")
-            if stripped == sentinel:
-                return lines
-            if stripped:
-                lines.append(stripped)
-
-    def capture_sync_watermark(self) -> dict[str, Any]:
-        """Capture dialect-native consistent snapshot position (WAL LSN, binlog/GTID, or SQLite data_version)."""
-        if self.driver in STREAMING_DRIVER_REGISTRY:
-            fn = getattr(self, "capture_watermark", None)
-            if callable(fn):
-                return dict(fn())
-            return {"driver": self.driver, "isolation_mode": self.isolation_mode}
-        if self.driver == "sqlite":
-            assert self._sqlite_conn is not None
-            dv_row = self._sqlite_conn.execute("PRAGMA data_version;").fetchone()
-            return {
-                "driver": "sqlite",
-                "isolation_mode": self.isolation_mode,
-                "data_version": int(dv_row[0]) if dv_row else None,
-            }
-        if self.driver == "pgsql":
-            try:
-                out = self._psql_send_until(
-                    "SELECT COALESCE(pg_current_wal_lsn()::text, '') || '|' || COALESCE(txid_current_snapshot()::text, '');\n"
-                    "\\echo __LM_WM_END__\n",
-                    "__LM_WM_END__",
-                )
-                raw = out[0].strip() if out else ""
-                lsn, snap = (raw.split("|", 1) + [""])[:2]
-                return {
-                    "driver": "pgsql",
-                    "isolation_mode": self.isolation_mode,
-                    "wal_lsn": lsn or None,
-                    "txid_snapshot": snap or None,
-                }
-            except Exception as exc:
-                return {"driver": "pgsql", "isolation_mode": self.isolation_mode, "watermark_error": str(exc)}
         if self.driver == "mysql":
-            info: dict[str, Any] = {"driver": "mysql", "isolation_mode": self.isolation_mode}
+            info = {"driver": "mysql", "isolation_mode": self.isolation_mode}
             try:
                 g_out = self._mysql_send_until(
                     "SELECT CONCAT(COALESCE(@@global.gtid_executed, ''), '|', COALESCE(CONNECTION_ID(), 0));\n"
@@ -4284,17 +4212,21 @@ class _StreamSession:
                     info["connection_id"] = int(conn_id) if conn_id.isdigit() else None
             except Exception as exc:
                 info["gtid_error"] = str(exc)
-            try:
-                b_out = self._mysql_send_until("SHOW BINARY LOG STATUS;\nSELECT '__LM_BINLOG_END__';\n", "__LM_BINLOG_END__")
-            except Exception:
-                try:
-                    b_out = self._mysql_send_until("SHOW MASTER STATUS;\nSELECT '__LM_BINLOG_END__';\n", "__LM_BINLOG_END__")
-                except Exception:
-                    b_out = []
-            if b_out:
-                parts = b_out[0].split("\t")
-                info["binlog_file"] = parts[0] if len(parts) > 0 and parts[0] else None
-                info["binlog_position"] = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+            if shutil.which("mysql"):
+                m_args, _, _, m_env = _mysql_cli_conn(str(self.conn_or_dsn))
+                for stmt in ("SHOW BINARY LOG STATUS;", "SHOW MASTER STATUS;"):
+                    b_proc = subprocess.run(
+                        ["mysql", "--batch", "-N", *m_args, "-e", stmt],
+                        env=m_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if b_proc.returncode == 0 and (b_proc.stdout or "").strip():
+                        parts = b_proc.stdout.strip().splitlines()[0].split("\t")
+                        info["binlog_file"] = parts[0] if len(parts) > 0 and parts[0] else None
+                        info["binlog_position"] = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+                        break
             return info
         return {"driver": self.driver, "isolation_mode": self.isolation_mode}
 

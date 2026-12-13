@@ -586,11 +586,17 @@ def build_compatibility_ledger(
     }
 
 
-def _evaluate_target_drift_gate(ws: Path, mig: Path, target_kind: str | None) -> str:
+def _evaluate_target_drift_gate(
+    ws: Path,
+    mig: Path,
+    target_kind: str | None,
+    *,
+    allow_unscoped_fallback: bool = True,
+) -> str:
     """Evaluate check_target_drift fail-closed for a specific target when fingerprinted."""
     tk = str(target_kind or "").strip()
     fp_file = (mig / f"target-fingerprint.{tk}.json") if tk else (mig / "target-fingerprint.json")
-    if not fp_file.is_file():
+    if not fp_file.is_file() and allow_unscoped_fallback:
         fp_file = mig / "target-fingerprint.json"
     if not fp_file.is_file():
         return "unverified"
@@ -996,7 +1002,11 @@ def _compute_dual_target_summary(
             state_st = "failed" if "failed" in b_vals else ("verified" if b_vals and all(b == "verified" for b in b_vals) else "unverified")
         else:
             state_st = "unverified"
-        drift_st = _evaluate_target_drift_gate(ws, mig, kind)
+        drift_st = (
+            _evaluate_target_drift_gate(ws, mig, kind, allow_unscoped_fallback=(str(state.get("active_target") or "") == kind))
+            if configured
+            else "unverified"
+        )
         rb_st = _evaluate_rollback_rehearsal_gate(mig, kind)
         cut_st = _evaluate_cutover_rehearsal_gate(mig, kind)
         lat_st = _evaluate_latency_budget_gate(mig, kind)

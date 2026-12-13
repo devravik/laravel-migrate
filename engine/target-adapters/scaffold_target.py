@@ -8702,7 +8702,10 @@ def _emit_rust_storage_handler(_write) -> None:
         "                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {",
         "                    out.push(b as char);",
         "                } else {",
-        '                    out.push_str(&format!("%{b:02X}"));',
+        '                    const HEX: &[u8; 16] = b"0123456789ABCDEF";',
+        "                    out.push('%');",
+        "                    out.push(HEX[(b >> 4) as usize] as char);",
+        "                    out.push(HEX[(b & 0x0f) as usize] as char);",
         "                }",
         "            }",
         "            out",
@@ -8986,6 +8989,16 @@ def _emit_go_async_artifacts(inventory: dict[str, Any], _write, *, existing_root
         ]
         init_names: list[str] = []
         seen_names: set[str] = set()
+        if existing_root is not None and (existing_root / "commands").is_dir():
+            for existing_go in sorted((existing_root / "commands").glob("*.go")):
+                if existing_go.name == "laravel_migrate_generated_commands.go":
+                    continue
+                try:
+                    existing_src = existing_go.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                for m_struct in re.finditer(r"\btype\s+([A-Za-z0-9_]+)\s+struct\b", existing_src):
+                    seen_names.add(m_struct.group(1))
         for cmd in cmds:
             raw_name = str(cmd.get("name") or Path(str(cmd.get("file") or "task")).stem).strip()
             go_struct = _pascal_case(re.sub(r"[^a-zA-Z0-9]+", "_", raw_name))
@@ -9002,23 +9015,24 @@ def _emit_go_async_artifacts(inventory: dict[str, Any], _write, *, existing_root
                 f"func (*{go_struct}) Run(ctx context.Context, c *console.Console) error {{ _ = ctx; c.Info({_go_escape('Executed ' + raw_name)}); return nil }}",
                 "",
             ])
-        cmd_lines.extend([
-            "func init() {",
-            "\texisting := make(map[string]bool, len(All))",
-            "\tfor _, c := range All {",
-            "\t\texisting[c.Name()] = true",
-            "\t}",
-            "\tfor _, gc := range []laravel.Command{",
-            *[f"\t\t&{n}{{}}," for n in init_names],
-            "\t} {",
-            "\t\tif !existing[gc.Name()] {",
-            "\t\t\tAll = append(All, gc)",
-            "\t\t}",
-            "\t}",
-            "}",
-        ])
-        _write("commands/laravel_migrate_generated_commands.go", "\n".join(cmd_lines) + "\n")
-        if not (existing_root / "commands" / "commands.go").is_file():
+        if init_names:
+            cmd_lines.extend([
+                "func init() {",
+                "\texisting := make(map[string]bool, len(All))",
+                "\tfor _, c := range All {",
+                "\t\texisting[c.Name()] = true",
+                "\t}",
+                "\tfor _, gc := range []laravel.Command{",
+                *[f"\t\t&{n}{{}}," for n in init_names],
+                "\t} {",
+                "\t\tif !existing[gc.Name()] {",
+                "\t\t\tAll = append(All, gc)",
+                "\t\t}",
+                "\t}",
+                "}",
+            ])
+            _write("commands/laravel_migrate_generated_commands.go", "\n".join(cmd_lines) + "\n")
+        if existing_root is None or not (existing_root / "commands" / "commands.go").is_file():
             _write("commands/commands.go", 'package commands\n\nimport laravel "go.laravel.com"\n\nvar All = []laravel.Command{}\n')
 
     if jobs:

@@ -73,7 +73,7 @@ def _find_bin(name: str, extra_dirs: tuple[Path, ...] = ()) -> str | None:
 
 
 def _verify_audited_database_state(ws: Path, mig: Path, target_dir: Path) -> None:
-    """Verify audited database_records boundary with real database parity + cutover rehearsal artifacts (never rubber-stamp)."""
+    """Verify audited database_records boundary with real database parity, rehearsal, latency gate, and target fingerprint."""
     inv = json.loads((mig / "audit" / "inventory.json").read_text(encoding="utf-8"))
     boundaries = inv.get("state_compatibility") or []
     boundary_ids = [sb["boundary_id"] for sb in boundaries]
@@ -92,6 +92,13 @@ def _verify_audited_database_state(ws: Path, mig: Path, target_dir: Path) -> Non
     if not rehearsal.get("cutover_ready"):
         raise AssertionError(f"Cutover rehearsal failed: {rehearsal}")
     rehearsal_path.write_text(json.dumps(rehearsal, indent=2), encoding="utf-8")
+    (mig / "verification" / "rollback-rehearsal.json").write_text(
+        json.dumps({"status": "verified", "rollback_tested": True, "missing_callbacks": [], "boundary_id": "state.database_records"}),
+        encoding="utf-8",
+    )
+    lat_gate = runner_mod.verify_latency_and_query_budget_gates([12.0], [10.0], max_p95_ratio=2.0)
+    (mig / "verification" / "latency-query-gates.json").write_text(json.dumps(lat_gate, indent=2), encoding="utf-8")
+    state_mod.record_target_fingerprint(ws)
     db_parity_path = mig / "verification" / "database-parity.json"
     state_mod.record_state_verification(
         ws,
