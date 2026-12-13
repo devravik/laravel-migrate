@@ -398,6 +398,35 @@ class TestOfflineStreamingAndLegacyCorpus(unittest.TestCase):
             self.assertIn("ledgers", squashed_my)
             self.assertIn("ENUM", squashed_my["ledgers"]["columns"]["state"]["type"])
 
+    def test_mysql_stream_session_exposes_send_helper_and_safe_watermark(self) -> None:
+        import io
+        from unittest.mock import patch
+
+        sess = db_mod._StreamSession("mysql://root:root@127.0.0.1:3306/app", "mysql")
+        self.assertTrue(callable(getattr(sess, "_mysql_send_until", None)))
+        self.assertTrue(callable(getattr(sess, "capture_sync_watermark", None)))
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO("|42\n__LM_WM_END__\n")
+                self.stderr = io.StringIO("")
+
+        fake_proc = _FakeProc()
+        sess._proc = fake_proc
+        sess.isolation_mode = "mysql_repeatable_read_consistent_snapshot"
+        with patch.object(
+            db_mod.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["mysql"], 1, stdout="", stderr="disabled"),
+        ):
+            wm = sess.capture_sync_watermark()
+        self.assertEqual(wm["driver"], "mysql")
+        self.assertEqual(wm["connection_id"], 42)
+        sent_sql = fake_proc.stdin.getvalue()
+        self.assertNotIn("SHOW BINARY LOG STATUS", sent_sql)
+        self.assertNotIn("SHOW MASTER STATUS", sent_sql)
+
 
 if __name__ == "__main__":
     unittest.main()

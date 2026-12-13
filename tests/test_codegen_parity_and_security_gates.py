@@ -1027,12 +1027,16 @@ return Application::configure(basePath: dirname(__DIR__))
             (go_dir / "routes").mkdir(parents=True)
             (go_dir / "commands" / "inspire.go").write_text("package commands\n\ntype Inspire struct{}\n", encoding="utf-8")
             (go_dir / "commands" / "commands.go").write_text("package commands\n\nvar All = []any{}\n", encoding="utf-8")
-            (go_dir / "go.mod").write_text("module example.com/cmd_dedup\n\ngo 1.25\n", encoding="utf-8")
+            (go_dir / "go.mod").write_text("module example.com/cmd_dedup\n\ngo 1.25\n\nrequire go.laravel.com v0.3.0\n", encoding="utf-8")
             scaffold_mod.generate_from_audit(audit_dir, go_dir, "go", allow_overwrite=True)
 
             gen_cmds = (go_dir / "commands" / "laravel_migrate_generated_commands.go").read_text(encoding="utf-8")
             self.assertNotIn("type Inspire struct{}", gen_cmds)
             self.assertIn("type ReportsSync struct{}", gen_cmds)
+            go_web = (go_dir / "routes" / "laravel_migrate_web_generated.go").read_text(encoding="utf-8")
+            self.assertNotIn('"/storage/{path...}"', go_web)
+            self.assertIn('"/storage/download/{path...}"', go_web)
+            self.assertIn('"/storage/presign/{path...}"', go_web)
 
             rs_dir = ws / "rs-app"
             (rs_dir / "src" / "http" / "handlers").mkdir(parents=True)

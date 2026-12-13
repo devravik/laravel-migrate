@@ -7193,8 +7193,14 @@ def _emit_go_web_routes(
             "\t\t})",
             "\t})",
         ])
+    uses_go_laravel_framework = bool(
+        existing_root is not None
+        and (existing_root / "go.mod").is_file()
+        and "go.laravel.com" in (existing_root / "go.mod").read_text(encoding="utf-8", errors="ignore")
+    )
     if has_storage_compat:
-        lines.append(f'\t{route_var}.Get("/storage/{{path...}}", storage_compat.ServePublic)')
+        if not uses_go_laravel_framework:
+            lines.append(f'\t{route_var}.Get("/storage/{{path...}}", storage_compat.ServePublic)')
         lines.append(f'\t{route_var}.Get("/storage/download/{{path...}}", storage_compat.DownloadPublic)')
         lines.append(f'\t{route_var}.Get("/storage/presign/{{path...}}", storage_compat.PresignPublic)')
     if need_broadcast_web:

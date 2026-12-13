@@ -4162,6 +4162,22 @@ class _StreamSession:
             if stripped:
                 lines.append(stripped)
 
+    def _mysql_send_until(self, sql: str, sentinel: str) -> list[str]:
+        assert self._proc is not None and self._proc.stdin and self._proc.stdout
+        self._proc.stdin.write(sql)
+        self._proc.stdin.flush()
+        lines: list[str] = []
+        while True:
+            line = self._proc.stdout.readline()
+            if line == "":
+                err = self._proc.stderr.read() if self._proc.stderr else ""
+                raise RuntimeError(f"mysql streaming session terminated unexpectedly: {err.strip()}")
+            stripped = line.rstrip("\r\n")
+            if stripped == sentinel:
+                return lines
+            if stripped:
+                lines.append(stripped)
+
     def capture_sync_watermark(self) -> dict[str, Any]:
         """Capture dialect-native consistent snapshot position without risking errors on the active stream pipe."""
         if self.driver in STREAMING_DRIVER_REGISTRY:
